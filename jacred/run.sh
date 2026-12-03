@@ -1,16 +1,22 @@
 #!/bin/sh
-# Обёртка аддона: хранит базу и конфиг JacRed в /data (постоянный том Home Assistant)
+# Обёртка аддона: JacRed работает из /data (постоянный том Home Assistant).
+# Все пути у JacRed относительные (Data/..., init.yaml, wwwroot/),
+# поэтому достаточно запустить его с рабочим каталогом /data.
 set -eu
 export TZ=Europe/Moscow
 
 OPT=/data/options.json
-mkdir -p /data/Data /data/config
+mkdir -p /data/Data
 
 # Первый запуск: перенести служебные файлы образа в постоянный том
 if [ ! -f /data/Data/.seeded ]; then
-  cp -a /app/Data/. /data/Data/
+  cp -a /app/Data/. /data/Data/ 2>/dev/null || true
   touch /data/Data/.seeded
 fi
+mkdir -p /data/Data/fdb /data/Data/temp /data/Data/log /data/Data/tracks
+
+# Веб-интерфейс берётся из образа
+ln -sfn /app/wwwroot /data/wwwroot
 
 # Список трекеров и интервал из настроек аддона
 TRACKERS=$(sed -n 's/.*"synctrackers": *\[\([^]]*\)\].*/\1/p' "$OPT" | tr -d '" ')
@@ -19,7 +25,7 @@ TIMESYNC=$(sed -n 's/.*"timesync": *\([0-9]*\).*/\1/p' "$OPT")
 [ -n "$TIMESYNC" ] || TIMESYNC=120
 
 # Конфиг пересобирается при каждом старте из настроек аддона
-cat > /data/config/init.yaml <<YAML
+cat > /data/init.yaml <<YAML
 listenip: any
 listenport: 9117
 apikey: ""
@@ -43,11 +49,8 @@ flaresolverr:
 cffetch:
   enable: false
 YAML
+rm -f /data/init.conf
 
-# Подменить каталоги образа на постоянные
-rm -rf /app/Data /app/config
-ln -s /data/Data /app/Data
-ln -s /data/config /app/config
-
-cd /app
-exec dumb-init -- /entrypoint.sh ./JacRed
+echo "JacRed: трекеры [${TRACKERS}], синхронизация каждые ${TIMESYNC} мин"
+cd /data
+exec dumb-init -- /app/JacRed
