@@ -1,0 +1,28 @@
+name: JacRed
+version: "0.1.0"
+slug: jacred
+description: Агрегатор торрент-трекеров (Kinozal, RuTracker, Rutor, NNM-Club, LostFilm). База синхронизируется с sync.jacred.stream, логины не нужны.
+url: https://github.com/jacred-fdb/jacred
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+init: false
+ports:
+  9117/tcp: 9117
+ports_description:
+  9117/tcp: Веб-интерфейс и API JacRed
+webui: "http://[HOST]:[PORT:9117]/"
+options:
+  synctrackers:
+    - kinozal
+    - rutracker
+    - rutor
+    - nnmclub
+    - lostfilm
+  timesync: 120
+schema:
+  synctrackers:
+    - str
+  timesync: int(30,1440)
