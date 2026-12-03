@@ -1,5 +1,5 @@
 name: JacRed
-version: "0.1.0"
+version: "0.1.1"
 slug: jacred
 description: Агрегатор торрент-трекеров (Kinozal, RuTracker, Rutor, NNM-Club, LostFilm). База синхронизируется с sync.jacred.stream, логины не нужны.
 url: https://github.com/jacred-fdb/jacred
