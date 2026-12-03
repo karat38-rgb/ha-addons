@@ -23,6 +23,9 @@ TRACKERS=$(sed -n 's/.*"synctrackers": *\[\([^]]*\)\].*/\1/p' "$OPT" | tr -d '" 
 [ -n "$TRACKERS" ] || TRACKERS="kinozal,rutracker,rutor,nnmclub,lostfilm"
 TIMESYNC=$(sed -n 's/.*"timesync": *\([0-9]*\).*/\1/p' "$OPT")
 [ -n "$TIMESYNC" ] || TIMESYNC=120
+SYNCAPI=$(sed -n 's/.*"syncapi": *"\([^"]*\)".*/\1/p' "$OPT")
+[ -n "$SYNCAPI" ] || SYNCAPI="https://jac.red"
+SYNCAPI=${SYNCAPI%/}
 
 # Конфиг пересобирается при каждом старте из настроек аддона
 cat > /data/init.yaml <<YAML
@@ -37,7 +40,7 @@ opensync: false
 web: true
 maxreadfile: 250
 fdbPathLevels: 2
-syncapi: "https://sync.jacred.stream"
+syncapi: "${SYNCAPI}"
 synctrackers: [${TRACKERS}]
 disable_trackers: []
 syncsport: false
@@ -51,6 +54,6 @@ cffetch:
 YAML
 rm -f /data/init.conf
 
-echo "JacRed: трекеры [${TRACKERS}], синхронизация каждые ${TIMESYNC} мин"
+echo "JacRed: источник ${SYNCAPI}, трекеры [${TRACKERS}], синхронизация каждые ${TIMESYNC} мин"
 cd /data
 exec dumb-init -- /app/JacRed
