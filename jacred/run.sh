@@ -26,6 +26,26 @@ TIMESYNC=$(sed -n 's/.*"timesync": *\([0-9]*\).*/\1/p' "$OPT")
 SYNCAPI=$(sed -n 's/.*"syncapi": *"\([^"]*\)".*/\1/p' "$OPT")
 [ -n "$SYNCAPI" ] || SYNCAPI="https://jac.red"
 SYNCAPI=${SYNCAPI%/}
+SYNCFROM=$(sed -n 's/.*"sync_from": *"\([^"]*\)".*/\1/p' "$OPT")
+
+# Глубина базы: синхронизировать только раздачи, изменённые после даты sync_from.
+# Если дата в настройках поменялась — база стирается и загружается заново с этой даты.
+STAMP=/data/Data/.sync_from
+if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$SYNCFROM" ]; then
+  echo "JacRed: глубина базы изменилась (\"$(cat "$STAMP" 2>/dev/null || echo вся)\" -> \"${SYNCFROM:-вся}\"), база стирается"
+  rm -rf /data/Data/fdb /data/Data/temp /data/Data/tracks
+  rm -f /data/Data/masterDb*.bz
+  mkdir -p /data/Data/fdb /data/Data/temp /data/Data/tracks
+  if [ -n "$SYNCFROM" ]; then
+    SECS=$(date -u -d "$SYNCFROM 00:00:00" +%s 2>/dev/null || true)
+    if [ -n "$SECS" ]; then
+      echo $(( (SECS + 11644473600) * 10000000 )) > /data/Data/temp/lastsync.txt
+    else
+      echo "JacRed: не понял дату sync_from=$SYNCFROM, загружаю всю базу"
+    fi
+  fi
+  printf '%s' "$SYNCFROM" > "$STAMP"
+fi
 
 # Конфиг пересобирается при каждом старте из настроек аддона
 cat > /data/init.yaml <<YAML
@@ -54,6 +74,6 @@ cffetch:
 YAML
 rm -f /data/init.conf
 
-echo "JacRed: источник ${SYNCAPI}, трекеры [${TRACKERS}], синхронизация каждые ${TIMESYNC} мин"
+echo "JacRed: источник ${SYNCAPI}, база с ${SYNCFROM:-начала}, трекеры [${TRACKERS}], синхронизация каждые ${TIMESYNC} мин"
 cd /data
 exec dumb-init -- /app/JacRed
