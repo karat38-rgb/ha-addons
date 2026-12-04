@@ -83,7 +83,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS tv_seasons(tmdb_id INT, season INT, episodes INT, name TEXT, overview TEXT,
           air TEXT, ts REAL, PRIMARY KEY(tmdb_id, season));
         """)
-        for col in ("seasons TEXT", "episodes TEXT", "year INT", "rv INT", "ra INT"):
+        for col in ("seasons TEXT", "episodes TEXT", "year INT", "rv INT", "ra INT", "downloaded_at REAL"):
             try:
                 c.execute("ALTER TABLE releases ADD COLUMN " + col)
             except sqlite3.OperationalError:
@@ -782,6 +782,107 @@ def rel_key(r):
     return quality_key(r) + (r["score"] or 0, 1 if (r["sid"] or 0) > 0 else 0, r["size"] or 0)
 
 
+def release_label(r):
+    """Коротко о качестве раздачи: «4K DV Remux, RUS Atmos/DTS:X»."""
+    t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"), "quality": r["quality"],
+         "videotype": r["videotype"], "size": r["size"]}
+    fl = classify(t, json.loads(r["ffprobe"] or "[]"))
+    v, a = release_rank(r)
+    return "%s%s%s, RUS %s" % ({3: "4K", 2: "1080p", 1: "720p"}.get(res_level(r["quality"] or 0), "SD"),
+                               " DV" if fl["dv"] else " HDR" if fl["hdr"] else "", " Remux" if fl["remux"] else "",
+                               {4: "Atmos/DTS:X", 3: "без потерь", 2: "5.1", 1: "стерео", 0: "?"}[a])
+
+
+def torrents_status():
+    """Состояние торрентов в Transmission по хешу; None — Transmission не ответил."""
+    try:
+        res = transmission("torrent-get", {"fields": ["hashString", "percentDone", "rateDownload", "eta", "status",
+                                                      "error", "errorString", "peersSendingToUs", "doneDate",
+                                                      "addedDate", "leftUntilDone"]})
+    except Exception as e:
+        log("Transmission:", e)
+        return None
+    return {t["hashString"].lower(): t for t in (res.get("arguments") or {}).get("torrents") or []}
+
+
+def dl_state(t):
+    """Понятное состояние загрузки и признак «что-то не так»."""
+    if t is None:
+        return "Нет в Transmission (удалена?)", True, False
+    if t.get("error"):
+        return "Ошибка: " + (t.get("errorString") or "неизвестная"), True, False
+    pct = int((t.get("percentDone") or 0) * 100)
+    if (t.get("percentDone") or 0) >= 1:
+        return "Скачано ✓", False, True
+    st = t.get("status")
+    if st == 0:
+        return "Остановлена · %d%%" % pct, True, False
+    if st in (1, 2):
+        return "Проверка файлов · %d%%" % pct, False, False
+    if st == 3:
+        return "В очереди · %d%%" % pct, False, False
+    rate = (t.get("rateDownload") or 0) / 1e6
+    if not t.get("peersSendingToUs") and rate < 0.01:
+        stalled = time.time() - (t.get("addedDate") or time.time()) > 3600
+        return "Нет раздающих · %d%%" % pct, stalled, False
+    eta = t.get("eta") or -1
+    left = (" · осталось ~%d мин" % max(1, eta // 60) if eta < 3600 else " · осталось ~%.1f ч" % (eta / 3600)) if eta > 0 else ""
+    return "Качается · %d%% · %.1f МБ/с%s" % (pct, rate, left), False, False
+
+
+def downloads_view():
+    with db() as c:
+        rows = c.execute("""SELECT r.*, f.name fname, f.orig forig, f.year fyear, f.poster fposter, f.rating frating,
+                              f.kind fkind, f.tmdb_id ftmdb FROM releases r JOIN films f ON f.key=r.film_key
+                            WHERE r.downloaded=1""").fetchall()
+        tvs = {(x["tmdb_id"], x["season"]): x for x in c.execute("SELECT * FROM tv_seasons")}
+    ts = torrents_status()
+    now = time.time()
+    out = []
+    for r in rows:
+        t = ts.get(r["hash"]) if ts is not None else None
+        added = r["downloaded_at"] or (t or {}).get("addedDate") or 0
+        if ts is None:
+            state, problem, done = "Transmission не отвечает", False, False
+        else:
+            state, problem, done = dl_state(t)
+        # скачанное держим во вкладке ещё 3 дня, пропавшее из Transmission — 3 дня с момента добавления
+        if done and now - ((t or {}).get("doneDate") or now) > 3 * 86400:
+            continue
+        if t is None and ts is not None and now - added > 3 * 86400:
+            continue
+        v = release_view(r)
+        v["tag"] = ""
+        ss = json.loads(r["seasons"] or "[]")
+        serial = r["fkind"] == "serial" or bool(ss)
+        if serial:
+            tv = tvs.get((r["ftmdb"], ss[0])) if len(ss) == 1 and r["ftmdb"] else None
+            v["episodes"] = episodes_label(json.loads(r["episodes"] or "null"), tv["episodes"] if tv else 0)
+        releases = [v]
+        if problem:
+            # другие раздачи того же фильма/сезона — можно взять вместо этой
+            with db() as c:
+                alts = c.execute("SELECT * FROM releases WHERE film_key=? AND hidden=0 AND downloaded=0",
+                                 (r["film_key"],)).fetchall()
+            alts = [a for a in alts if (json.loads(a["seasons"] or "[]") == ss if serial
+                                        else not (r["fyear"] and a["year"] and abs(a["year"] - r["fyear"]) > 1))]
+            alts.sort(key=lambda a: (1 if (a["sid"] or 0) > 0 else 0,) + rel_key(a), reverse=True)
+            for a in alts[:3]:
+                av = release_view(a)
+                av["tag"] = "Другая раздача"
+                releases.append(av)
+        out.append({
+            "key": r["film_key"], "name": r["fname"], "orig": r["forig"], "year": r["fyear"],
+            "poster": ("/poster/w342" + r["fposter"]) if r["fposter"] else "", "rating": r["frating"],
+            "directors": [], "why": [], "have": [], "overview": "",
+            "season": season_label(ss) if serial else "", "new_season": False,
+            "dl": {"state": state, "problem": problem, "done": done}, "added": added,
+            "releases": releases,
+        })
+    out.sort(key=lambda x: -x["added"])
+    return out
+
+
 def films_view(tab, kind):
     days = {"week": 7, "month": 30, "top": 30}.get(tab, 7)
     since = time.time() - days * 86400
@@ -798,6 +899,18 @@ def films_view(tab, kind):
         for x in c.execute("SELECT film_key, season FROM hidden_seasons WHERE film_key IN (%s)" % q, keys):
             hidden_s.setdefault(x["film_key"], set()).add(x["season"])
         tvs = {(x["tmdb_id"], x["season"]): x for x in c.execute("SELECT * FROM tv_seasons")}
+        dls = c.execute("SELECT * FROM releases WHERE downloaded=1 AND film_key IN (%s)" % q, keys).fetchall()
+    # скачанное через Витрину считается вашим, как фильмы на дисках
+    dl_have, dl_seasons = {}, {}
+    for r in dls:
+        f = films[r["film_key"]]
+        if kind == "movie":
+            if f["year"] and r["year"] and abs(r["year"] - f["year"]) > 1:
+                continue
+            v, a = release_rank(r)
+            dl_have.setdefault(r["film_key"], []).append({"v": v, "a": a, "label": "скачано " + release_label(r)})
+        else:
+            dl_seasons.setdefault(r["film_key"], set()).update(json.loads(r["seasons"] or "[]") or [0])
     groups = {}
     for r in rels:
         f = films[r["film_key"]]
@@ -822,7 +935,9 @@ def films_view(tab, kind):
             # скрыт сезон N — прячем и его, и более ранние; показываем только следующие
             if set(sig or (0,)) <= hs or (sig and max(sig) <= max(hs - {0}, default=0)):
                 continue
-        have = owned(f, lib) if kind == "movie" else []
+            if set(sig or (0,)) <= dl_seasons.get(key, set()):
+                continue           # этот сезон уже скачан
+        have = (owned(f, lib) + dl_have.get(key, [])) if kind == "movie" else []
         if have:
             hv = max(x["v"] for x in have)
             ha = max(x["a"] for x in have)
@@ -863,7 +978,7 @@ def films_view(tab, kind):
                 ep = json.loads(r["episodes"] or "null")
                 v["episodes"] = episodes_label(ep, tv["episodes"] if tv and len(ss) == 1 else 0)
             views.append(v)
-        hs = hidden_s.get(key, set()) - {0}
+        hs = (hidden_s.get(key, set()) | dl_seasons.get(key, set())) - {0}
         out.append({
             "key": key + ("#" + "-".join(map(str, sig)) if kind == "serial" else ""),
             "name": f["name"], "orig": f["orig"], "year": f["year"],
@@ -960,6 +1075,8 @@ class H(BaseHTTPRequestHandler):
             if u.path in ("/icon.png", "/apple-touch-icon.png"):
                 return self.send(200, ICON, "image/png", "max-age=86400")
             if u.path == "/api/films":
+                if qs.get("tab") == "dl":
+                    return self.send(200, downloads_view())
                 return self.send(200, films_view(qs.get("tab", "week"), qs.get("kind", "movie")))
             if u.path == "/api/hidden":
                 with db() as c:
@@ -1008,7 +1125,7 @@ class H(BaseHTTPRequestHandler):
                     return self.send(502, {"error": res.get("result")})
                 args = res.get("arguments") or {}
                 with LOCK, db() as c:
-                    c.execute("UPDATE releases SET downloaded=1 WHERE hash=?", (body["hash"],))
+                    c.execute("UPDATE releases SET downloaded=1, downloaded_at=? WHERE hash=?", (time.time(), body["hash"]))
                 return self.send(200, {"ok": True, "duplicate": "torrent-duplicate" in args})
             if u.path == "/api/library":
                 items = [x for x in body.get("items", []) if isinstance(x, dict) and "v" in x and "a" in x]
@@ -1099,6 +1216,8 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .tag{font-size:12px;font-weight:700;color:var(--muted);margin-bottom:4px}
 .tag.best{color:#8fd19e}
 .eps{font-size:13px;color:var(--text);margin-bottom:4px}
+.dlst{font-size:14px;font-weight:700;margin-top:6px;color:var(--text)}
+.dlst.ok{color:var(--ok)}.dlst.bad{color:#e06c6c}
 .have{font-size:12px;color:#8fd19e;margin-top:6px}
 .ovw.full{display:block;-webkit-line-clamp:unset;overflow:visible}
 .sheet{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-end;z-index:20}
@@ -1114,8 +1233,8 @@ a{color:inherit}
 <body>
 <header>
   <div class="top"><h1>Витрина</h1><div id="st"></div></div>
-  <div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button></div>
-  <div class="row"><div class="seg" id="kinds"><button data-v="movie" class="on">Фильмы</button><button data-v="serial">Сериалы</button></div></div>
+  <div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button><button data-v="dl">Загрузки</button></div>
+  <div class="row" id="kindrow"><div class="seg" id="kinds"><button data-v="movie" class="on">Фильмы</button><button data-v="serial">Сериалы</button></div></div>
 </header>
 <main id="list"><div class="empty">Загрузка…</div></main>
 <div class="sheet" id="sheet"><div class="box">
@@ -1153,6 +1272,7 @@ function card(f){
    <div class="meta"><div class="name">${esc(f.name)}</div>
    ${f.season?`<div class="season">${esc(f.season)}${f.new_season?' <span class="b accent">Новый сезон</span>':''}</div>`:''}
    <div class="sub">${esc(sub)}</div>
+   ${f.dl?`<div class="dlst ${f.dl.done?'ok':f.dl.problem?'bad':''}">${esc(f.dl.state)}</div>${f.dl.problem&&f.releases.length>1?'<div class="sub">Ниже — другие раздачи, можно взять вместо этой</div>':''}`:''}
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
    ${f.have&&f.have.length?`<div class="have">У вас есть: ${esc(f.have.join('; '))}</div>`:''}
    ${f.overview?`<div class="ovw" onclick="this.classList.toggle('full')">${esc(f.overview)}</div>`:''}</div></div>
@@ -1161,8 +1281,9 @@ function card(f){
   </article>`}
 async function load(){
   const L=document.getElementById('list');
+  document.getElementById('kindrow').style.display=S.tab==='dl'?'none':'';
   try{const r=await fetch(`/api/films?tab=${S.tab}&kind=${S.kind}`);const d=await r.json();
-    L.innerHTML=d.length?d.map(card).join(''):'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>';
+    L.innerHTML=d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>');
   }catch(e){L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
   status()}
 async function status(){try{const s=await (await fetch('/api/status')).json();
@@ -1173,7 +1294,8 @@ document.addEventListener('click',async e=>{
   if(t.dataset.more!==undefined){const x=t.nextElementSibling;t._l=t._l||t.textContent;x.classList.toggle('open');t.textContent=x.classList.contains('open')?'Свернуть':t._l;return}
   if(t.dataset.dl){if(t.classList.contains('done'))return;t.disabled=true;t.textContent='Отправляю…';
     try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({hash:t.dataset.dl})});const d=await r.json();
-      if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено в Transmission на роутере')}
+      if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено. Ход загрузки — во вкладке «Загрузки»');
+      const c=t.closest('.card');setTimeout(()=>{if(S.tab==='dl')load();else if(c)c.remove()},1500)}
     catch(err){t.disabled=false;t.textContent='Скачать';toast('Не получилось: '+err.message)}return}
   if(t.dataset.hide){pend={hash:t.dataset.hide,film:t.dataset.film,el:t.closest('.card'),rel:t.closest('.rel')};
     document.getElementById('hideFilm').textContent=pend.film.includes('#')?'Скрыть этот сезон':'Скрыть фильм совсем';
@@ -1186,7 +1308,7 @@ document.getElementById('hideRel').onclick=()=>{const card=pend.el,relEl=pend.re
 document.getElementById('cancel').onclick=()=>document.getElementById('sheet').classList.remove('on');
 document.getElementById('sheet').onclick=e=>{if(e.target.id==='sheet')e.target.classList.remove('on')};
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
-load();setInterval(status,30000);
+load();setInterval(status,30000);setInterval(()=>{if(S.tab==='dl'&&!document.hidden)load()},20000);
 </script></body></html>"""
 
 
