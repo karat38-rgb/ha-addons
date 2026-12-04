@@ -72,6 +72,8 @@ def init_db():
         CREATE INDEX IF NOT EXISTS rel_film ON releases(film_key);
         CREATE INDEX IF NOT EXISTS rel_created ON releases(created);
         CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS hide_log(
+          id INTEGER PRIMARY KEY, ts REAL, what TEXT, film_key TEXT, hash TEXT, film TEXT, rel TEXT);
         """)
 
 
@@ -644,6 +646,24 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, ICON, "image/png", "max-age=86400")
             if u.path == "/api/films":
                 return self.send(200, films_view(qs.get("tab", "week"), qs.get("kind", "movie")))
+            if u.path == "/api/hidden":
+                with db() as c:
+                    rows = c.execute("SELECT * FROM hide_log ORDER BY ts").fetchall()
+                    old = c.execute("""SELECT * FROM films WHERE hidden=1 AND key NOT IN
+                                       (SELECT film_key FROM hide_log WHERE film_key IS NOT NULL)""").fetchall()
+                    oldr = c.execute("""SELECT * FROM releases WHERE hidden=1 AND hash NOT IN
+                                        (SELECT hash FROM hide_log WHERE hash IS NOT NULL)""").fetchall()
+                    films_by = {r["key"]: r for r in c.execute("SELECT * FROM films WHERE key IN (%s)" %
+                                ",".join("?" * len(oldr)), [r["film_key"] for r in oldr]).fetchall()} if oldr else {}
+                drop = lambda r, ks: {k: r[k] for k in r.keys() if k not in ks} if r else None
+                out = [{"ts": None, "what": "film (до журнала)", "film": drop(r, ("overview", "poster")), "release": None}
+                       for r in old]
+                out += [{"ts": None, "what": "release (до журнала)",
+                         "film": drop(films_by.get(r["film_key"]), ("overview", "poster")),
+                         "release": drop(r, ("magnet", "ffprobe"))} for r in oldr]
+                out += [{"ts": r["ts"], "what": r["what"], "film": json.loads(r["film"] or "null"),
+                         "release": json.loads(r["rel"] or "null")} for r in rows]
+                return self.send(200, out)
             if u.path == "/api/status":
                 with db() as c:
                     n = c.execute("SELECT COUNT(*) n FROM releases").fetchone()["n"]
@@ -677,6 +697,15 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {"ok": True, "duplicate": "torrent-duplicate" in args})
             if u.path == "/api/hide":
                 with LOCK, db() as c:
+                    fr = c.execute("SELECT * FROM films WHERE key=?", (body.get("film") or "",)).fetchone()
+                    rr = c.execute("SELECT * FROM releases WHERE hash=?", (body.get("hash") or "",)).fetchone()
+                    if fr is None and rr is not None:
+                        fr = c.execute("SELECT * FROM films WHERE key=?", (rr["film_key"],)).fetchone()
+                    snap = lambda r, drop=(): json.dumps({k: r[k] for k in r.keys() if k not in drop}, ensure_ascii=False) if r else None
+                    c.execute("INSERT INTO hide_log(ts,what,film_key,hash,film,rel) VALUES(?,?,?,?,?,?)",
+                              (time.time(), "film" if body.get("film") else "release",
+                               fr["key"] if fr else None, body.get("hash"),
+                               snap(fr, ("overview", "poster")), snap(rr, ("magnet", "ffprobe"))))
                     if body.get("film"):
                         c.execute("UPDATE films SET hidden=1 WHERE key=?", (body["film"],))
                     if body.get("hash"):
@@ -813,7 +842,7 @@ document.addEventListener('click',async e=>{
   if(t.dataset.hide){pend={hash:t.dataset.hide,film:t.dataset.film,el:t.closest('.card'),rel:t.closest('.rel')};document.getElementById('sheet').classList.add('on')}});
 async function hide(body,el){document.getElementById('sheet').classList.remove('on');
   await fetch('/api/hide',{method:'POST',body:JSON.stringify(body)});el.remove();toast('Скрыто')}
-document.getElementById('hideFilm').onclick=()=>hide({film:pend.film},pend.el);
+document.getElementById('hideFilm').onclick=()=>hide({film:pend.film,hash:pend.hash},pend.el);
 document.getElementById('hideRel').onclick=()=>{const card=pend.el,relEl=pend.rel;hide({hash:pend.hash},relEl);
   setTimeout(()=>{if(!card.querySelector('.rel'))card.remove()},50)};
 document.getElementById('cancel').onclick=()=>document.getElementById('sheet').classList.remove('on');
