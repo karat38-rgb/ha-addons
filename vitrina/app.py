@@ -988,6 +988,11 @@ def films_view(tab, kind):
                 v["tag"] = "Новая, качество как у лучшей" if quality_key(r) == quality_key(best) else "Новая раздача — хуже лучшей"
             else:
                 v["tag"] = ""
+            if have:
+                rv_, ra_ = release_rank(r)
+                better = [w for w, ok in (("видео", rv_ > hv), ("звук", ra_ > ha)) if ok]
+                v["vs"] = "Эта: %s — лучше вашей по %s" % (release_label(r), " и ".join(better)) if better else \
+                    "Эта: %s — не лучше вашей" % release_label(r)
             if kind == "serial":
                 ss = json.loads(r["seasons"] or "[]")
                 ep = json.loads(r["episodes"] or "null")
@@ -1233,6 +1238,7 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .eps{font-size:13px;color:var(--text);margin-bottom:4px}
 .dlst{font-size:14px;font-weight:700;margin-top:6px;color:var(--text)}
 .dlst.ok{color:var(--ok)}.dlst.bad{color:#e06c6c}
+.vs{font-size:13px;color:#8fd19e;margin-bottom:4px}
 .have{font-size:12px;color:#8fd19e;margin-top:6px}
 .ovw.full{display:block;-webkit-line-clamp:unset;overflow:visible}
 .sheet{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-end;z-index:20}
@@ -1272,6 +1278,7 @@ function rel(f,r){
   const v=r.video||{};const vid=[v.codec,v.avg_mbps?('~'+v.avg_mbps+' Мбит/с'):'',v.minutes?(v.minutes+' мин'):''].filter(Boolean).join(' · ');
   return `<div class="rel">
    ${r.tag?`<div class="tag ${r.tag.startsWith('Лучшая')?'best':''}">${esc(r.tag)}</div>`:''}
+   ${r.vs?`<div class="vs">${esc(r.vs)}</div>`:''}
    ${r.episodes?`<div class="eps">${esc(r.episodes)}</div>`:''}
    <div class="badges">${r.badges.map(b=>`<span class="b ${b[0]}">${esc(b[1])}</span>`).join('')}<span class="b">${esc(r.size)}</span></div>
    ${audio(r.audio)}
