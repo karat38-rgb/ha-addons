@@ -739,7 +739,8 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .more{display:block;width:100%;border:0;border-top:1px solid var(--line);background:none;color:var(--acc);
   font:600 14px/1 inherit;padding:12px}
 .extra{display:none}.extra.open{display:block}
-.ovw{font-size:13px;color:#c3c8d0;margin-top:6px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.ovw{font-size:13px;color:#c3c8d0;margin-top:6px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer}
+.ovw.full{display:block;-webkit-line-clamp:unset;overflow:visible}
 .sheet{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-end;z-index:20}
 .sheet.on{display:flex}
 .sheet .box{width:100%;background:#1f232b;border-radius:16px 16px 0 0;padding:12px 12px calc(env(safe-area-inset-bottom) + 12px)}
@@ -779,7 +780,7 @@ function rel(f,r){
    <div class="badges">${r.badges.map(b=>`<span class="b ${b[0]}">${esc(b[1])}</span>`).join('')}<span class="b">${esc(r.size)}</span></div>
    ${audio(r.audio)}
    ${vid?`<div class="vid">${esc(vid)}</div>`:''}
-   <div class="t">${esc(r.trackers.join(', '))} · ${ago(r.created)} · сидов ${r.sid} · <a href="${esc(r.url)}" target="_blank">${esc(r.title)}</a></div>
+   <div class="t">${esc(r.trackers.join(', '))} · ${ago(r.created)} · сидов ${r.sid}</div>
    <div class="acts"><button class="btn dl ${r.downloaded?'done':''}" data-dl="${r.hash}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>
    <button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button></div></div>`}
 function card(f){
@@ -789,7 +790,7 @@ function card(f){
    <div class="head">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="">`:'<div class="pst"></div>'}
    <div class="meta"><div class="name">${esc(f.name)}</div><div class="sub">${esc(sub)}</div>
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
-   ${f.overview?`<div class="ovw">${esc(f.overview)}</div>`:''}</div></div>
+   ${f.overview?`<div class="ovw" onclick="this.classList.toggle('full')">${esc(f.overview)}</div>`:''}</div></div>
    ${rel(f,best)}
    ${rest.length?`<button class="more" data-more>Ещё ${rest.length} ${rest.length==1?'раздача':rest.length<5?'раздачи':'раздач'}</button><div class="extra">${rest.map(r=>rel(f,r)).join('')}</div>`:''}
   </article>`}
