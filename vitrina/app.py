@@ -23,6 +23,11 @@ DEFAULTS = {
     "lookback_days": 45,
     "poll_minutes": 30,
     "min_score": 25,
+    "exclude_genres": ["ужасы"],
+    "comedy_min_rating": 7.0,
+    "min_year": 1980,
+    "classic_min_rating": 8.0,
+    "classic_min_votes": 2000,
     "directors": [], "actors": [], "franchises": [], "studios": [], "authors": [],
 }
 
@@ -155,6 +160,7 @@ def audio_tracks(ff):
             "ch": s.get("channels") or 0, "chl": channels_label(s.get("channels")),
             "kbps": kbps, "title": title,
             "atmos": bool(re.search(r"atmos", title, re.I)),
+            "profile": s.get("profile") or "",
             "dtsx": bool(re.search(r"dts[:\- ]?x\b", title, re.I)),
         })
     return out
@@ -522,6 +528,78 @@ def release_view(r):
     }
 
 
+# ---------------------------------------------------------------- качество и медиатека
+# Общая шкала для раздач и для фильмов из медиатеки (её же считает опись на Маке):
+#   видео  = 10*уровень разрешения (2160→3, 1080→2, 720→1) + 2 за DV / 1 за HDR + 1 за Remux
+#   звук   = лучшая русская дорожка: 4 Atmos/DTS:X, 3 без потерь, 2 многоканальная, 1 стерео, 0 нет
+def res_level(h):
+    return 3 if h >= 1600 else 2 if h >= 1000 else 1 if h >= 700 else 0
+
+
+def audio_rank(a):
+    raw, title = a["raw"], a["title"]
+    if a["atmos"] or a["dtsx"] or (raw == "truehd" and a["ch"] >= 8):
+        return 4
+    lossless = raw in ("truehd", "flac", "mlp") or raw.startswith("pcm") or \
+        (raw == "dts" and (re.search(r"MA|HD|X", a.get("profile") or "") or re.search(r"\bMA\b|DTS-HD", title, re.I)
+                          or (a["kbps"] or 0) >= 1600))
+    if lossless:
+        return 3
+    return 2 if a["ch"] >= 6 else 1
+
+
+def release_rank(r):
+    ff = json.loads(r["ffprobe"] or "[]")
+    t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"),
+         "quality": r["quality"], "videotype": r["videotype"], "size": r["size"]}
+    fl = classify(t, ff)
+    v = 10 * res_level(r["quality"] or 0) + (2 if fl["dv"] else 1 if fl["hdr"] else 0) + (1 if fl["remux"] else 0)
+    ru = [audio_rank(a) for a in fl["aud"] if is_ru(a)]
+    a = max(ru) if ru else (3 if fl["ru_lossless"] else 2 if fl["ru_51"] else 0)
+    return v, a
+
+
+def norm_title(s):
+    return re.sub(r"[^0-9a-zа-я]", "", (s or "").lower().replace("ё", "е"))
+
+
+def library():
+    lib = json.loads(state_get("library", "[]"))
+    by_tmdb, by_name = {}, {}
+    for x in lib:
+        if x.get("tmdb"):
+            by_tmdb.setdefault(int(x["tmdb"]), []).append(x)
+        for n in (x.get("orig"), x.get("title")):
+            if n and x.get("year"):
+                by_name.setdefault((norm_title(n), int(x["year"])), []).append(x)
+    return by_tmdb, by_name
+
+
+def owned(f, lib):
+    by_tmdb, by_name = lib
+    if f["tmdb_id"] and f["tmdb_kind"] == "movie" and f["tmdb_id"] in by_tmdb:
+        return by_tmdb[f["tmdb_id"]]
+    for n in (f["orig"], f["name"]):
+        if n and f["year"] and (norm_title(n), f["year"]) in by_name:
+            return by_name[(norm_title(n), f["year"])]
+    return []
+
+
+def film_rejected(f):
+    """Жёсткие правила: жанры, слабые комедии, старое кино кроме признанной классики."""
+    if not f["tmdb_done"]:
+        return False
+    genres = [g.strip().lower() for g in (f["genres"] or "").split(",") if g.strip()]
+    if any(g.lower() in genres for g in OPT["exclude_genres"]):
+        return True
+    r, v = f["rating"] or 0, f["votes"] or 0
+    if "комедия" in genres and r < OPT["comedy_min_rating"]:
+        return True
+    if f["year"] and f["year"] < OPT["min_year"] and not (r >= OPT["classic_min_rating"] and v >= OPT["classic_min_votes"]):
+        return True
+    return False
+
+
 def films_view(tab, kind):
     days = {"week": 7, "month": 30, "top": 30}.get(tab, 7)
     since = time.time() - days * 86400
@@ -535,9 +613,24 @@ def films_view(tab, kind):
     groups = {}
     for r in rels:
         groups.setdefault(r["film_key"], []).append(r)
+    lib = library()
     out = []
     for key, rs in groups.items():
         f = films[key]
+        if kind == "movie" and film_rejected(f):
+            continue
+        have = owned(f, lib) if kind == "movie" else []
+        if have:
+            hv = max(x["v"] for x in have)
+            ha = max(x["a"] for x in have)
+            better = []
+            for r in rs:
+                v, a = release_rank(r)
+                if v >= hv and a >= ha and (v > hv or a > ha):
+                    better.append(r)
+            if not better:
+                continue
+            rs = better
         rs.sort(key=lambda r: (-r["score"], -r["size"]))
         # одинаковые раздачи с разных трекеров — одна строка
         seen, uniq = set(), []
@@ -560,6 +653,7 @@ def films_view(tab, kind):
             "directors": json.loads(f["directors"] or "[]"), "genres": f["genres"],
             "overview": f["overview"], "collection": f["collection"],
             "score": total, "why": json.loads(f["why"] or "[]") + json.loads(best["why"] or "[]"),
+            "have": [x.get("label") for x in have][:3],
             "newest": max(r["created"] for r in rs),
             "releases": [release_view(r) for r in uniq[:8]],
         })
@@ -695,6 +789,10 @@ class H(BaseHTTPRequestHandler):
                 with LOCK, db() as c:
                     c.execute("UPDATE releases SET downloaded=1 WHERE hash=?", (body["hash"],))
                 return self.send(200, {"ok": True, "duplicate": "torrent-duplicate" in args})
+            if u.path == "/api/library":
+                items = [x for x in body.get("items", []) if isinstance(x, dict) and "v" in x and "a" in x]
+                state_set("library", json.dumps(items, ensure_ascii=False))
+                return self.send(200, {"ok": True, "items": len(items)})
             if u.path == "/api/hide":
                 with LOCK, db() as c:
                     fr = c.execute("SELECT * FROM films WHERE key=?", (body.get("film") or "",)).fetchone()
@@ -769,6 +867,7 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
   font:600 14px/1 inherit;padding:12px}
 .extra{display:none}.extra.open{display:block}
 .ovw{font-size:13px;color:#c3c8d0;margin-top:6px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer}
+.have{font-size:12px;color:#8fd19e;margin-top:6px}
 .ovw.full{display:block;-webkit-line-clamp:unset;overflow:visible}
 .sheet{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-end;z-index:20}
 .sheet.on{display:flex}
@@ -819,6 +918,7 @@ function card(f){
    <div class="head">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="">`:'<div class="pst"></div>'}
    <div class="meta"><div class="name">${esc(f.name)}</div><div class="sub">${esc(sub)}</div>
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
+   ${f.have&&f.have.length?`<div class="have">У вас есть: ${esc(f.have.join('; '))}</div>`:''}
    ${f.overview?`<div class="ovw" onclick="this.classList.toggle('full')">${esc(f.overview)}</div>`:''}</div></div>
    ${rel(f,best)}
    ${rest.length?`<button class="more" data-more>Ещё ${rest.length} ${rest.length==1?'раздача':rest.length<5?'раздачи':'раздач'}</button><div class="extra">${rest.map(r=>rel(f,r)).join('')}</div>`:''}

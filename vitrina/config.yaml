@@ -1,5 +1,5 @@
 name: Витрина
-version: "0.1.3"
+version: "0.1.4"
 slug: vitrina
 description: Новинки в коллекционном качестве из JacRed с постерами TMDB и кнопкой «Скачать» в Transmission на роутере.
 arch:
@@ -22,6 +22,12 @@ options:
   lookback_days: 45
   poll_minutes: 30
   min_score: 25
+  exclude_genres:
+    - ужасы
+  comedy_min_rating: 7.0
+  min_year: 1980
+  classic_min_rating: 8.0
+  classic_min_votes: 2000
   directors:
     - Christopher Nolan
     - Denis Villeneuve
@@ -144,6 +150,12 @@ schema:
   lookback_days: int(7,120)
   poll_minutes: int(5,360)
   min_score: int(0,200)
+  exclude_genres:
+    - str
+  comedy_min_rating: float(0,10)
+  min_year: int(1900,2100)
+  classic_min_rating: float(0,10)
+  classic_min_votes: int(0,100000)
   directors:
     - str
   actors:
