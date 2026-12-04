@@ -1,5 +1,5 @@
 name: Витрина
-version: "0.1.0"
+version: "0.1.1"
 slug: vitrina
 description: Новинки в коллекционном качестве из JacRed с постерами TMDB и кнопкой «Скачать» в Transmission на роутере.
 arch:
@@ -30,45 +30,98 @@ options:
     - James Cameron
     - Quentin Tarantino
     - Guillermo del Toro
+    - Peter Jackson
+    - Robert Zemeckis
+    - Christopher McQuarrie
+    - Joseph Kosinski
+    - Francis Ford Coppola
+    - Martin Scorsese
+    - David Fincher
+    - Wes Anderson
+    - Rian Johnson
+    - George Miller
+    - Lana Wachowski
+    - George Lucas
+    - J.J. Abrams
   actors:
     - Tom Cruise
     - Leonardo DiCaprio
     - Brad Pitt
+    - Will Smith
+    - Harrison Ford
+    - Matt Damon
+    - Keanu Reeves
+    - Ryan Gosling
+    - Timothée Chalamet
+    - Christian Bale
+    - Arnold Schwarzenegger
+    - Al Pacino
+    - Mel Gibson
+    - Bill Murray
   franchises:
-    - Star Wars
-    - Звёздные войны
-    - Lord of the Rings
-    - Властелин колец
-    - Hobbit
-    - Хоббит
-    - Harry Potter
-    - Гарри Поттер
-    - Fantastic Beasts
-    - Фантастические твари
-    - James Bond
-    - Джеймс Бонд
-    - Mission: Impossible
-    - Миссия невыполнима
-    - Avengers
-    - Мстители
-    - Iron Man
-    - Железный человек
-    - Deadpool
-    - Дэдпул
-    - Pirates of the Caribbean
-    - Пираты Карибского моря
-    - Back to the Future
-    - Назад в будущее
-    - Dune
-    - Дюна
-    - Top Gun
-    - Топ Ган
+    - "Star Wars"
+    - "Звёздные войны"
+    - "Lord of the Rings"
+    - "Властелин колец"
+    - "Hobbit"
+    - "Хоббит"
+    - "Harry Potter"
+    - "Гарри Поттер"
+    - "Fantastic Beasts"
+    - "Фантастические твари"
+    - "James Bond"
+    - "Джеймс Бонд"
+    - "Mission Impossible"
+    - "Миссия невыполнима"
+    - "Avengers"
+    - "Мстители"
+    - "Iron Man"
+    - "Железный человек"
+    - "Spider-Man"
+    - "Человек-паук"
+    - "Dark Knight"
+    - "Тёмный рыцарь"
+    - "Batman"
+    - "Бэтмен"
+    - "Deadpool"
+    - "Дэдпул"
+    - "Pirates of the Caribbean"
+    - "Пираты Карибского моря"
+    - "Back to the Future"
+    - "Назад в будущее"
+    - "Dune"
+    - "Дюна"
+    - "Top Gun"
+    - "Топ Ган"
+    - "Лучший стрелок"
+    - "Matrix"
+    - "Матрица"
+    - "Terminator"
+    - "Терминатор"
+    - "Godfather"
+    - "Крёстный отец"
+    - "Men in Black"
+    - "Люди в чёрном"
+    - "Lethal Weapon"
+    - "Смертельное оружие"
+    - "Indiana Jones"
+    - "Индиана Джонс"
+    - "Mad Max"
+    - "Безумный Макс"
+    - "Kill Bill"
+    - "Убить Билла"
+    - "Pacific Rim"
+    - "Тихоокеанский рубеж"
+    - "A Quiet Place"
+    - "Тихое место"
   studios:
-    - Red Head Sound
-    - LostFilm
+    - "Red Head Sound"
+    - "LostFilm"
   authors:
     - krat11
+    - SoundMovie
     - DaTmoSX
+    - RusATMOS
     - shepp2003
     - hlebNyamNyam
     - mihailalex
@@ -79,6 +132,9 @@ options:
     - Wild_Cat
     - iP27
     - DVT
+    - ExKinoRay
+    - FraMeSToR
+    - TORRNADO
 schema:
   jacred_url: url
   transmission_url: url
