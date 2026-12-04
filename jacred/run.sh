@@ -56,7 +56,7 @@ devkey: ""
 mergeduplicates: true
 mergenumduplicates: true
 openstats: true
-opensync: false
+opensync: true
 web: true
 maxreadfile: 250
 fdbPathLevels: 2
