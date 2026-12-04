@@ -1568,6 +1568,12 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, audit(int(qs.get("days") or 45)))
             if u.path == "/api/person":
                 return self.send(200, person_view(int(qs.get("id") or 0)))
+            if u.path == "/api/hidden_count":
+                with db() as c:
+                    n = (c.execute("SELECT COUNT(*) n FROM films WHERE hidden=1").fetchone()["n"] +
+                         c.execute("SELECT COUNT(*) n FROM releases WHERE hidden=1").fetchone()["n"] +
+                         c.execute("SELECT COUNT(*) n FROM hidden_seasons").fetchone()["n"])
+                return self.send(200, {"n": n})
             if u.path == "/api/hidden":
                 with db() as c:
                     rows = c.execute("SELECT * FROM hide_log ORDER BY ts").fetchall()
@@ -1621,6 +1627,13 @@ class H(BaseHTTPRequestHandler):
                 items = [x for x in body.get("items", []) if isinstance(x, dict) and "v" in x and "a" in x]
                 state_set("library", json.dumps(items, ensure_ascii=False))
                 return self.send(200, {"ok": True, "items": len(items)})
+            if u.path == "/api/unhide_all":
+                with LOCK, db() as c:
+                    n = (c.execute("UPDATE films SET hidden=0 WHERE hidden=1").rowcount +
+                         c.execute("UPDATE releases SET hidden=0 WHERE hidden=1").rowcount +
+                         c.execute("DELETE FROM hidden_seasons").rowcount)
+                    c.execute("INSERT INTO hide_log(ts,what) VALUES(?,?)", (time.time(), "unhide all (%d)" % n))
+                return self.send(200, {"ok": True, "n": n})
             if u.path == "/api/hide":
                 film, _, sig = (body.get("film") or "").partition("#")
                 seasons = [int(x) for x in sig.split("-") if x.isdigit()] if "#" in (body.get("film") or "") else None
@@ -1771,6 +1784,14 @@ a{color:inherit}
 <script>
 const S={tab:'week',kind:'movie',lvl:'4',srt:'rating'};let pend=null;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+(()=>{const h=document.querySelector('header h1');let tm;h.style.webkitUserSelect=h.style.userSelect='none';
+  const go=async()=>{const n=(await (await fetch('/api/hidden_count')).json()).n;
+    if(!n){toast('Скрытого нет');return}
+    if(!confirm('Вернуть всё скрытое ('+n+')? Отменить это нельзя.'))return;
+    await fetch('/api/unhide_all',{method:'POST',body:'{}'});toast('Скрытое возвращено');load()};
+  const st=e=>{clearTimeout(tm);tm=setTimeout(go,2000)},sp=()=>clearTimeout(tm);
+  h.addEventListener('touchstart',st,{passive:true});h.addEventListener('mousedown',st);
+  ['touchend','touchmove','touchcancel','mouseup','mouseleave'].forEach(x=>h.addEventListener(x,sp))})();
 function toast(t){const e=document.getElementById('toast');e.textContent=t;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2600)}
 function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
@@ -1886,7 +1907,12 @@ document.addEventListener('click',async e=>{
     document.getElementById('hideFilm').textContent=pend.film.includes('#')?'Скрыть этот сезон':'Скрыть фильм совсем';
     document.getElementById('sheet').classList.add('on')}});
 async function hide(body,el){document.getElementById('sheet').classList.remove('on');
-  await fetch('/api/hide',{method:'POST',body:JSON.stringify(body)});el.remove();toast('Скрыто')}
+  const box=el&&el.closest('.pcard'),row=box&&box.previousElementSibling&&box.previousElementSibling.dataset.skey?box.previousElementSibling:null;
+  await fetch('/api/hide',{method:'POST',body:JSON.stringify(body)});el.remove();toast('Скрыто');
+  if(!row)return;
+  if(body.film){row.remove();box.remove();return}
+  const d=await (await fetch('/api/card?key='+encodeURIComponent(row.dataset.skey))).json();
+  if(d.error){row.remove();box.remove()}else box.innerHTML=card(d)}
 document.getElementById('hideFilm').onclick=()=>hide({film:pend.film,hash:pend.hash},pend.el);
 document.getElementById('hideRel').onclick=()=>{const card=pend.el,relEl=pend.rel;hide({hash:pend.hash},relEl);
   setTimeout(()=>{if(!card.querySelector('.rel'))card.remove()},50)};
