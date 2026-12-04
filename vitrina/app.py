@@ -485,6 +485,10 @@ def enrich_batch(todo):
                            genres=", ".join(g["name"] for g in d.get("genres") or []),
                            overview=d.get("overview") or "",
                            name=d.get("title") or d.get("name") or f["name"])
+                # трекер не указал год — берём из TMDB
+                dt = d.get("release_date") or d.get("first_air_date") or ""
+                if not f["year"] and dt[:4].isdigit():
+                    upd["year"] = int(dt[:4])
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 STATUS["last_error"] = "TMDB: ключ не принят (401)"
@@ -527,6 +531,16 @@ def rescore_all():
                       (sc, json.dumps(why, ensure_ascii=False), rv, ra, json.dumps(ff, ensure_ascii=False),
                        json.dumps(parse_seasons(t)) if kind == "serial" else "[]",
                        json.dumps(parse_episodes(t["title"])) if kind == "serial" else "null", fy or 0, r["hash"]))
+
+
+def fix_missing_years():
+    """Карточки без года: перечитать TMDB (там год есть)."""
+    if state_get("fix_years") == "1":
+        return
+    with LOCK, db() as c:
+        n = c.execute("UPDATE films SET tmdb_done=0 WHERE (year IS NULL OR year=0) AND tmdb_done=1").rowcount
+    log("без года, перечитаю TMDB:", n)
+    state_set("fix_years", "1")
 
 
 def migrate_hidden_serials():
@@ -586,6 +600,7 @@ def enrich_seasons():
 def worker():
     rescore_all()
     migrate_hidden_serials()
+    fix_missing_years()
     if state_get("history") != "1":
         # один раз проходим всю базу JacRed, чтобы знать лучшие раздачи за всё время
         state_set("cursor", filetime(datetime(2010, 1, 1, tzinfo=timezone.utc)))
@@ -1266,7 +1281,7 @@ function rel(f,r){
    <button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button></div></div>`}
 function card(f){
   const [best,...rest]=f.releases;
-  const sub=[f.orig&&f.orig!==f.name?f.orig:'',f.year||'',f.rating?('★ '+f.rating.toFixed(1)):'',f.directors.slice(0,2).join(', ')].filter(Boolean).join(' · ');
+  const sub=[f.orig&&f.orig!==f.name?f.orig:'',f.year||'',f.rating?('★ '+f.rating.toFixed(1)):'',f.directors.length?((S.kind==='serial'&&S.tab!=='dl'?'автор ':'реж. ')+f.directors.slice(0,2).join(', ')):''].filter(Boolean).join(' · ');
   return `<article class="card">
    <div class="head">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="">`:'<div class="pst"></div>'}
    <div class="meta"><div class="name">${esc(f.name)}</div>
