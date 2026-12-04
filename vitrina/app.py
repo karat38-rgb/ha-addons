@@ -93,6 +93,10 @@ def init_db():
                 c.execute("ALTER TABLE %s ADD COLUMN trailer TEXT" % tbl)
             except sqlite3.OperationalError:
                 pass
+        try:
+            c.execute("ALTER TABLE films ADD COLUMN people TEXT")
+        except sqlite3.OperationalError:
+            pass
 
 
 def state_get(k, default=None):
@@ -443,6 +447,46 @@ def pick_trailer(videos):
     return vs[0]["key"] if vs else ""
 
 
+def people_from(d):
+    """Режиссёр, главный продюсер и 5 основных актёров (у сериала — авторы вместо режиссёра)."""
+    cr = d.get("credits") or {}
+    crew, cast = cr.get("crew") or [], cr.get("cast") or []
+    out, seen = [], set()
+
+    def add(p, role, kind):
+        if p.get("id") in seen:
+            return
+        seen.add(p.get("id"))
+        out.append({"id": p.get("id"), "name": p.get("name"), "role": role, "photo": p.get("profile_path") or "", "kind": kind})
+    for p in [p for p in crew if p.get("job") == "Director"][:2]:
+        add(p, "режиссёр", "crew")
+    for p in (d.get("created_by") or [])[:2]:
+        add(p, "автор", "crew")
+    for p in [p for p in crew if p.get("job") == "Producer"][:1]:
+        add(p, "продюсер", "crew")
+    for p in sorted(cast, key=lambda x: x.get("order", 99))[:5]:
+        add(p, p.get("character") or "", "cast")
+    return out
+
+
+def enrich_people():
+    """Создатели и актёры для карточек, у которых их ещё нет."""
+    if not OPT["tmdb_api_key"]:
+        return
+    with db() as c:
+        rows = c.execute("""SELECT key, tmdb_id, tmdb_kind FROM films WHERE tmdb_id AND people IS NULL AND key IN
+                            (SELECT film_key FROM releases WHERE created>=?)""",
+                         (time.time() - OPT["lookback_days"] * 86400,)).fetchall()
+    for f in rows:
+        try:
+            d = tmdb("/%s/%s" % (f["tmdb_kind"], f["tmdb_id"]), append_to_response="credits")
+        except Exception:
+            continue
+        with LOCK, db() as c:
+            c.execute("UPDATE films SET people=? WHERE key=?", (json.dumps(people_from(d), ensure_ascii=False), f["key"]))
+        time.sleep(0.15)
+
+
 def enrich_trailers():
     """Трейлеры для карточек, у которых их ещё не искали."""
     if not OPT["tmdb_api_key"]:
@@ -516,6 +560,7 @@ def enrich_batch(todo):
                            collection=(d.get("belongs_to_collection") or {}).get("name") or "",
                            genres=", ".join(g["name"] for g in d.get("genres") or []),
                            overview=d.get("overview") or "", trailer=pick_trailer(d.get("videos")),
+                           people=json.dumps(people_from(d), ensure_ascii=False),
                            name=d.get("title") or d.get("name") or f["name"])
                 # трекер не указал год — берём из TMDB
                 dt = d.get("release_date") or d.get("first_air_date") or ""
@@ -644,6 +689,7 @@ def worker():
             enrich()
             enrich_seasons()
             enrich_trailers()
+            enrich_people()
         except Exception as e:
             STATUS.update(syncing=False, last_error="%s: %s" % (type(e).__name__, e))
             log("ошибка:", STATUS["last_error"])
@@ -1099,7 +1145,9 @@ def films_view(tab, kind):
         if quality_key(fresh[0]) == quality_key(best):
             best = fresh[0]          # свежая не хуже лучшей — её и показываем первой
         best_is_fresh = best["created"] >= since
-        order = [best] + fresh + rs[1:4]
+        snd = max(rs, key=lambda r: (release_rank(r)[1], release_rank(r)[0], r["sid"] or 0))
+        snd = snd if release_rank(snd)[1] > release_rank(best)[1] else None
+        order = [best] + ([snd] if snd else []) + fresh + rs[1:4]
         seen, uniq = set(), []
         for r in order:
             sz = round(r["size"] / 2**20)
@@ -1116,7 +1164,9 @@ def films_view(tab, kind):
         for r in uniq[:8]:
             v = release_view(r)
             if r is best:
-                v["tag"] = "Лучшая версия" if best_is_fresh else "Лучшая за всё время"
+                v["tag"] = ("Лучшая версия" if best_is_fresh else "Лучшая за всё время") + (" по картинке" if snd else "")
+            elif r is snd:
+                v["tag"] = "Лучший звук"
             elif r["created"] >= since:
                 v["tag"] = "Новая, качество как у лучшей" if quality_key(r) == quality_key(best) else "Новая раздача — хуже лучшей"
             else:
@@ -1144,6 +1194,7 @@ def films_view(tab, kind):
             "season": season_label(season) + (" · %d серий" % tv["episodes"] if tv and tv["episodes"] else ""),
             "new_season": bool(hs and season and min(season) > max(hs)),
             "trailer": (tv["trailer"] if tv and tv["trailer"] else None) or f["trailer"] or "",
+            "people": json.loads(f["people"] or "[]"),
             "score": total, "why": json.loads(f["why"] or "[]") + json.loads(best["why"] or "[]"),
             "have": [x.get("label") for x in have][:3],
             "newest": max(r["created"] for r in fresh),
@@ -1154,6 +1205,153 @@ def films_view(tab, kind):
     else:
         out.sort(key=lambda x: (-x["newest"]))
     return out[:150]
+
+
+# ---------------------------------------------------------------- фильмография человека
+PERSON_CACHE = {}
+INDEX = {"ts": 0}
+JOBS = {"Director": "режиссёр", "Producer": "продюсер", "Screenplay": "сценарист", "Writer": "сценарист",
+        "Creator": "автор"}
+
+
+def films_index():
+    """Все фильмы и сериалы, о которых знает Витрина (вся история JacRed): по TMDB и по названию."""
+    if time.time() - INDEX["ts"] < 600:
+        return INDEX
+    by_tmdb, by_name, by_sname = {}, {}, {}
+    with db() as c:
+        for f in c.execute("SELECT key, kind, name, orig, year, tmdb_id, tmdb_kind FROM films WHERE hidden=0"):
+            if f["tmdb_id"]:
+                by_tmdb.setdefault((f["tmdb_kind"], f["tmdb_id"]), set()).add(f["key"])
+            for n in {norm_title(f["name"]), norm_title(f["orig"])} - {""}:
+                if f["kind"] == "serial":
+                    by_sname.setdefault(n, set()).add(f["key"])
+                elif f["year"]:
+                    by_name.setdefault((n, f["year"]), set()).add(f["key"])
+    INDEX.update(ts=time.time(), by_tmdb=by_tmdb, by_name=by_name, by_sname=by_sname)
+    return INDEX
+
+
+def person_view(pid):
+    hit = PERSON_CACHE.get(pid)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    d = tmdb("/person/%d" % pid, append_to_response="combined_credits")
+    cc = d.get("combined_credits") or {}
+    items = {}
+    for x in (cc.get("cast") or []):
+        ch = x.get("character") or ""
+        if re.search(r"\bself\b|himself|herself|себя|камео|uncredited|archive footage|архивн", ch, re.I) or \
+                set(x.get("genre_ids") or []) & {10767, 10763, 10764}:
+            continue
+        items.setdefault((x["media_type"], x["id"]), [x, []])[1].append(ch or "актёр")
+    for x in (cc.get("crew") or []):
+        if x.get("job") in JOBS:
+            items.setdefault((x["media_type"], x["id"]), [x, []])[1].append(JOBS[x["job"]])
+    idx = films_index()
+    lib = library()
+    rows = []
+    for (media, tid), (x, roles) in items.items():
+        date = x.get("release_date") or x.get("first_air_date") or ""
+        year = int(date[:4]) if date[:4].isdigit() else 0
+        title = x.get("title") or x.get("name") or ""
+        orig = x.get("original_title") or x.get("original_name") or ""
+        if not year and not x.get("vote_count"):
+            continue          # анонсы без даты и оценок
+        kind = "serial" if media == "tv" else "movie"
+        keys = set(idx["by_tmdb"].get((media, tid), set()))
+        for n in {norm_title(title), norm_title(orig)} - {""}:
+            if kind == "movie":
+                for dy in (0, -1, 1):
+                    keys |= idx["by_name"].get((n, year + dy), set()) if year else set()
+            else:
+                keys |= idx["by_sname"].get(n, set())
+        fake = {"tmdb_id": tid, "tmdb_kind": media, "orig": orig, "name": title, "year": year}
+        have = owned(fake, lib) if kind == "movie" else []
+        genres = set(x.get("genre_ids") or [])
+        note = "ужасы" if 27 in genres else "слабая комедия" if 35 in genres and (x.get("vote_average") or 0) < OPT["comedy_min_rating"] and (x.get("vote_count") or 0) >= 50 else ""
+        row = {"year": year, "title": title, "orig": orig if orig != title else "", "media": kind,
+               "rating": round(x.get("vote_average") or 0, 1) if (x.get("vote_count") or 0) >= 20 else None,
+               "role": ", ".join(dict.fromkeys(roles)), "have": [h.get("label") for h in have][:2], "note": note,
+               "rel": "", "card": None, "pop": x.get("popularity") or 0}
+        if keys:
+            row["card"] = person_card(keys, kind, year, x, have)
+            if row["card"]:
+                row["rel"] = row["card"]["rel_short"]
+        rows.append(row)
+    rows.sort(key=lambda r: (-(r["year"] or 9999), -r["pop"]))
+    out = {"id": pid, "name": d.get("name") or "", "photo": d.get("profile_path") or "",
+           "dept": {"Acting": "актёр", "Directing": "режиссёр", "Production": "продюсер", "Writing": "сценарист"}.get(
+               d.get("known_for_department"), ""),
+           "rows": rows}
+    PERSON_CACHE[pid] = (time.time(), out)
+    return out
+
+
+def person_card(keys, kind, year, x, have):
+    """Карточка фильма из фильмографии: лучшие раздачи за всё время (и сравнение с вашей копией)."""
+    q = ",".join("?" * len(keys))
+    with db() as c:
+        rs = c.execute("SELECT * FROM releases WHERE hidden=0 AND film_key IN (%s)" % q, tuple(keys)).fetchall()
+        films = {f["key"]: f for f in c.execute("SELECT * FROM films WHERE key IN (%s)" % q, tuple(keys))}
+    if kind == "movie" and year:
+        rs = [r for r in rs if not r["year"] or abs(r["year"] - year) <= 1]
+    if not rs:
+        return None
+    if have:
+        sizes = [h["gb"] * 2**30 for h in have if h.get("gb")]
+        rs = [r for r in rs if not any(abs(r["size"] - sz) <= max(0.15 * 2**30, sz * 0.003) for sz in sizes)]
+        hv, ha = max(h["v"] for h in have), max(h["a"] for h in have)
+        rs = [r for r in rs if release_rank(r)[0] >= hv and release_rank(r)[1] >= ha and release_rank(r) != (hv, ha)]
+        if not rs:
+            return None
+    rs.sort(key=rel_key, reverse=True)
+    # лучшая картинка и лучший звук могут быть в разных раздачах — покажем обе
+    snd = max(rs, key=lambda r: (release_rank(r)[1], release_rank(r)[0], r["sid"] or 0))
+    if release_rank(snd)[1] > release_rank(rs[0])[1]:
+        rs.remove(snd)
+        rs.insert(1, snd)
+    else:
+        snd = None
+    seen, uniq = set(), []
+    for r in rs:
+        sz = round(r["size"] / 2**20)
+        if sz in seen:
+            continue
+        seen.add(sz)
+        uniq.append(r)
+    best = uniq[0]
+    f = films[best["film_key"]]
+    views = []
+    for r in uniq[:4]:
+        v = release_view(r)
+        v["tag"] = "Лучшая картинка" if (r is best and snd) else "Лучший звук" if r is snd else "Лучшая версия" if r is best else ""
+        ss = json.loads(r["seasons"] or "[]")
+        if kind == "serial":
+            v["tag"] = (season_label(ss) + (" · " + v["tag"] if v["tag"] else "")) if ss else v["tag"]
+            v["episodes"] = episodes_label(json.loads(r["episodes"] or "null"), 0)
+        if have:
+            rv_, ra_ = release_rank(r)
+            better = [w for w, ok in (("видео", rv_ > hv), ("звуку", ra_ > ha)) if ok]
+            worse = [w for w, ok in (("видео", rv_ < hv), ("звуку", ra_ < ha)) if ok]
+            v["vs"] = "Эта: %s — %s" % (release_label(r), "; ".join(
+                (["лучше вашей по " + " и ".join(better)] if better else []) +
+                (["хуже по " + " и ".join(worse)] if worse else [])) or "как ваша")
+        views.append(v)
+    sig = json.loads(best["seasons"] or "[]")
+    lab = release_label(best)
+    return {
+        "key": best["film_key"] + ("#" + "-".join(map(str, sig)) if kind == "serial" else ""),
+        "name": x.get("title") or x.get("name") or f["name"], "orig": f["orig"], "year": year or f["year"],
+        "poster": ("/poster/w342" + (x.get("poster_path") or f["poster"] or "")) if (x.get("poster_path") or f["poster"]) else "",
+        "rating": x.get("vote_average") or f["rating"], "votes": x.get("vote_count") or f["votes"],
+        "directors": json.loads(f["directors"] or "[]"), "genres": f["genres"], "overview": x.get("overview") or f["overview"],
+        "collection": f["collection"], "season": "", "new_season": False, "why": [],
+        "have": [h.get("label") for h in have][:3], "trailer": f["trailer"] or "",
+        "people": json.loads(f["people"] or "[]"), "releases": views,
+        "kind": kind,
+        "rel_short": lab.replace(", RUS ", " · ") + (" | или " + release_label(snd).replace(", RUS ", " · ") if snd else ""),
+    }
 
 
 def poster(path):
@@ -1234,6 +1432,8 @@ class H(BaseHTTPRequestHandler):
                 if qs.get("tab") == "dl":
                     return self.send(200, downloads_view())
                 return self.send(200, films_view(qs.get("tab", "week"), qs.get("kind", "movie")))
+            if u.path == "/api/person":
+                return self.send(200, person_view(int(qs.get("id") or 0)))
             if u.path == "/api/hidden":
                 with db() as c:
                     rows = c.execute("SELECT * FROM hide_log ORDER BY ts").fetchall()
@@ -1389,6 +1589,34 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
   background:#2d323c;color:var(--text);padding:10px 16px;border-radius:12px;font-size:14px;opacity:0;transition:opacity .2s;z-index:30;max-width:90%}
 #toast.on{opacity:1}
 a{color:inherit}
+.ppl{display:flex;gap:10px;overflow-x:auto;padding:0 12px 12px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.ppl::-webkit-scrollbar{display:none}
+.pp{flex:none;width:68px;border:0;background:none;color:var(--text);padding:0;text-align:center;font:inherit}
+.pp img,.pp .ini{width:56px;height:56px;border-radius:50%;object-fit:cover;background:#2a2e37;display:block;margin:0 auto 4px;pointer-events:none}
+.pp .ini{display:flex;align-items:center;justify-content:center;font-weight:700;color:var(--muted)}
+.pp .pn{font-size:11.5px;line-height:1.2;pointer-events:none}
+.pp .pr{font-size:10.5px;color:var(--muted);line-height:1.2;margin-top:2px;pointer-events:none;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.pv{position:fixed;inset:0;background:var(--bg);overflow-y:auto;-webkit-overflow-scrolling:touch;z-index:15}
+.pvh{position:sticky;top:0;z-index:2;background:rgba(18,20,25,.95);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+  padding:calc(env(safe-area-inset-top) + 8px) 12px 10px;border-bottom:1px solid var(--line)}
+.nav{display:flex;justify-content:space-between;align-items:center}
+.nav button{border:0;background:none;color:var(--acc);font:600 16px/1 inherit;padding:8px 4px;max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.nav .x{font-size:22px;color:var(--muted);padding:4px 8px}
+.who{display:flex;gap:12px;align-items:center;margin:6px 0 10px}
+.who img,.who .ini{width:64px;height:64px;border-radius:50%;object-fit:cover;background:#2a2e37;flex:none}
+.who .nm{font-size:20px;font-weight:700}.who .dp{color:var(--muted);font-size:13px}
+.plist{padding:6px 12px calc(env(safe-area-inset-bottom) + 40px)}
+.prow{padding:10px 4px;border-bottom:1px solid var(--line);color:#6f7682}
+.prow.has{color:var(--text);cursor:pointer}
+.prow .l1{display:flex;gap:8px;align-items:baseline}
+.prow .yr{flex:none;width:38px;font-size:13px;font-weight:700}
+.prow .tt{flex:1;font-size:15px;font-weight:600}
+.prow .rt{flex:none;font-size:12.5px;color:var(--muted)}
+.prow .l2{margin-left:46px;font-size:12px;color:var(--muted)}
+.prow .rl{margin-left:46px;font-size:12.5px;color:var(--acc);margin-top:3px}
+.prow .hv{margin-left:46px;font-size:12px;color:#8fd19e;margin-top:2px}
+.prow .nt{margin-left:46px;font-size:12px;color:#e06c6c;margin-top:2px}
+.pcard{margin:8px 0 4px}
 </style></head>
 <body>
 <header>
@@ -1427,9 +1655,42 @@ function rel(f,r){
    <button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button></div></div>`}
 function trailer(f){return f.trailer?'https://www.youtube.com/watch?v='+encodeURIComponent(f.trailer):
   'https://www.youtube.com/results?search_query='+encodeURIComponent([f.name,f.season||'',f.year||'','трейлер'].filter(Boolean).join(' '))}
+const ph=(p,cls)=>p.photo?`<img class="${cls||''}" loading="lazy" src="/poster/w185${esc(p.photo)}" alt="">`:`<div class="ini ${cls||''}">${esc((p.name||'?').split(' ').map(w=>w[0]).slice(0,2).join(''))}</div>`;
+function people(ps){if(!ps||!ps.length)return '';
+  return '<div class="ppl">'+ps.map(p=>`<button class="pp" data-person="${p.id}" data-pname="${esc(p.name)}">${ph(p)}<div class="pn">${esc(p.name)}</div><div class="pr">${esc(p.role)}</div></button>`).join('')+'</div>'}
+// ---- страницы людей: стопка поверх ленты, «Назад» — на шаг, «✕» — сразу в ленту
+const PV=[];let feedY=0;history.replaceState({pv:0},'');
+function pvTop(){return PV[PV.length-1]}
+async function openPerson(id,name){
+  if(!PV.length){feedY=window.scrollY;document.body.style.overflow='hidden'}
+  const back=PV.length?pvTop().name:'Витрина';
+  const el=document.createElement('div');el.className='pv';el.style.zIndex=15+PV.length;
+  el.innerHTML=`<div class="pvh"><div class="nav"><button data-back>‹ ${esc(back)}</button><button class="x" data-close aria-label="Закрыть">✕</button></div>
+    <div class="who"><div class="ini"></div><div><div class="nm">${esc(name)}</div><div class="dp">загружаю…</div></div></div>
+    <div class="seg pf"><button data-pf="all" class="on">Все фильмы</button><button data-pf="rel">С раздачами</button></div></div>
+    <div class="plist"><div class="empty">Загрузка…</div></div>`;
+  document.body.appendChild(el);
+  const L={id,name,el,rows:[],only:false};PV.push(L);history.pushState({pv:PV.length},'');
+  try{const d=await (await fetch('/api/person?id='+id)).json();if(d.error)throw new Error(d.error);
+    L.rows=d.rows;L.name=d.name||name;
+    el.querySelector('.who').innerHTML=`${ph(d)}<div><div class="nm">${esc(d.name)}</div><div class="dp">${esc(d.dept)}${d.dept?' · ':''}${d.rows.length} работ, с раздачами ${d.rows.filter(r=>r.card).length}</div></div>`;
+    renderRows(L)}
+  catch(e){el.querySelector('.plist').innerHTML='<div class="empty">Не получилось загрузить: '+esc(e.message)+'</div>'}}
+function renderRows(L){
+  const rows=L.rows.map((r,i)=>[r,i]).filter(([r])=>!L.only||r.card);
+  L.el.querySelector('.plist').innerHTML=rows.length?rows.map(([r,i])=>`<div class="prow ${r.card?'has':''}" data-row="${i}">
+    <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}${r.media==='serial'?' <span class="b">сериал</span>':''}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
+    ${r.role?`<div class="l2">${esc(r.role)}${r.orig?' · '+esc(r.orig):''}</div>`:''}
+    ${r.have&&r.have.length?`<div class="hv">У вас есть: ${esc(r.have.join('; '))}</div>`:''}
+    ${r.rel?`<div class="rl">${esc(r.rel)}</div>`:''}
+    ${r.note?`<div class="nt">${esc(r.note)}</div>`:''}</div><div class="pcard" data-pc="${i}" hidden></div>`).join('')
+    :'<div class="empty">Раздач в хорошем качестве пока нет</div>'}
+function closeTop(){const L=PV.pop();if(L)L.el.remove();
+  if(!PV.length){document.body.style.overflow='';window.scrollTo(0,feedY)}}
+window.addEventListener('popstate',e=>{const n=(e.state&&e.state.pv)||0;while(PV.length>n)closeTop()});
 function card(f){
   const [best,...rest]=f.releases;
-  const sub=[f.orig&&f.orig!==f.name?f.orig:'',f.year||'',f.rating?('★ '+f.rating.toFixed(1)):'',f.directors.length?((S.kind==='serial'&&S.tab!=='dl'?'автор ':'реж. ')+f.directors.slice(0,2).join(', ')):''].filter(Boolean).join(' · ');
+  const sub=[f.orig&&f.orig!==f.name?f.orig:'',f.year||'',f.rating?('★ '+f.rating.toFixed(1)):'',f.directors.length?(((f.kind||S.kind)==='serial'&&S.tab!=='dl'?'автор ':'реж. ')+f.directors.slice(0,2).join(', ')):''].filter(Boolean).join(' · ');
   return `<article class="card">
    <div class="head"><a class="pw" target="_blank" rel="noopener" href="${trailer(f)}">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="">`:'<div class="pst"></div>'}<span class="play">▶</span></a>
    <div class="meta"><div class="name">${esc(f.name)}</div>
@@ -1439,6 +1700,7 @@ function card(f){
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
    ${f.have&&f.have.length?`<div class="have">У вас есть: ${esc(f.have.join('; '))}</div>`:''}
    ${f.overview?`<div class="ovw" onclick="this.classList.toggle('full')">${esc(f.overview)}</div>`:''}</div></div>
+   ${people(f.people)}
    ${rel(f,best)}
    ${rest.length?`<button class="more" data-more>Ещё ${rest.length} ${rest.length==1?'раздача':rest.length<5?'раздачи':'раздач'}</button><div class="extra">${rest.map(r=>rel(f,r)).join('')}</div>`:''}
   </article>`}
@@ -1454,11 +1716,19 @@ async function status(){try{const s=await (await fetch('/api/status')).json();
   (s.last_error?'<br><span style="color:#e06c6c">'+esc(s.last_error)+'</span>':'')}catch(e){}}
 document.addEventListener('click',async e=>{
   const t=e.target;
+  const pb=t.closest&&t.closest('[data-person]');
+  if(pb){e.preventDefault();openPerson(pb.dataset.person,pb.dataset.pname);return}
+  if(t.dataset.back!==undefined){history.back();return}
+  if(t.dataset.close!==undefined){history.go(-PV.length);return}
+  if(t.dataset.pf){const L=pvTop();L.only=t.dataset.pf==='rel';t.parentNode.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b===t));renderRows(L);return}
+  const pr=t.closest&&t.closest('.prow.has');
+  if(pr&&!t.closest('.pcard')){const L=pvTop(),i=pr.dataset.row,box=L.el.querySelector(`[data-pc="${i}"]`);
+    if(!box.innerHTML)box.innerHTML=card(L.rows[i].card);box.hidden=!box.hidden;return}
   if(t.dataset.more!==undefined){const x=t.nextElementSibling;t._l=t._l||t.textContent;x.classList.toggle('open');t.textContent=x.classList.contains('open')?'Свернуть':t._l;return}
   if(t.dataset.dl){if(t.classList.contains('done'))return;t.disabled=true;t.textContent='Отправляю…';
     try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({hash:t.dataset.dl})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено. Ход загрузки — во вкладке «Загрузки»');
-      const c=t.closest('.card');setTimeout(()=>{if(S.tab==='dl')load();else if(c)c.remove()},1500)}
+      const c=t.closest('.card');if(!t.closest('.pv'))setTimeout(()=>{if(S.tab==='dl')load();else if(c)c.remove()},1500)}
     catch(err){t.disabled=false;t.textContent='Скачать';toast('Не получилось: '+err.message)}return}
   if(t.dataset.hide){pend={hash:t.dataset.hide,film:t.dataset.film,el:t.closest('.card'),rel:t.closest('.rel')};
     document.getElementById('hideFilm').textContent=pend.film.includes('#')?'Скрыть этот сезон':'Скрыть фильм совсем';
@@ -1470,7 +1740,7 @@ document.getElementById('hideRel').onclick=()=>{const card=pend.el,relEl=pend.re
   setTimeout(()=>{if(!card.querySelector('.rel'))card.remove()},50)};
 document.getElementById('cancel').onclick=()=>document.getElementById('sheet').classList.remove('on');
 document.getElementById('sheet').onclick=e=>{if(e.target.id==='sheet')e.target.classList.remove('on')};
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!PV.length)load()});
 load();setInterval(status,30000);setInterval(()=>{if(S.tab==='dl'&&!document.hidden)load()},20000);
 </script></body></html>"""
 
