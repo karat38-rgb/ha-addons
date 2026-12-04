@@ -758,6 +758,8 @@ def release_view(r):
         badges.append(["", "Remux"])
     elif fl["webdl"]:
         badges.append(["", "WEB-DL"])
+    if not fl["ru_atmos"] and any(is_ru(a) and a["atmos"] and a["raw"] == "eac3" for a in aud):
+        badges.append(["", "RU DD+ Atmos"])          # Atmos есть, но звук сжатый
     if fl["en_atmos"]:
         badges.append(["", "EN " + ("Atmos" if any(a["atmos"] for a in aud if not is_ru(a)) else "TrueHD 7.1")])
     vi = video_info(ff, r["size"])
@@ -801,7 +803,7 @@ def main_ru_track(aud, rel_title=""):
     pool, kind = (dub, "дубляж") if dub else (mvo, "многоголосый") if mvo else (ru, "")
     if not pool:
         return None, ""
-    tr = max(pool, key=lambda a: (audio_rank(a), a["ch"], a["kbps"] or 0))
+    tr = max(pool, key=lambda a: (audio_rank(a), a["atmos"], a["ch"], a["kbps"] or 0))
     if not kind:
         t = tr["title"]
         kind = "двухголосый" if re.search(r"dvo|двухгол|\bПД\b", t, re.I) else \
@@ -819,7 +821,7 @@ def track_name(a):
     if a["dtsx"]:
         return "DTS:X"
     if a["atmos"] or (raw == "truehd" and a["ch"] >= 8):
-        return "TrueHD Atmos" if raw == "truehd" else a["codec"] + " Atmos"
+        return "TrueHD Atmos" if raw == "truehd" else a["codec"] + " Atmos" + (" (сжатый)" if raw == "eac3" else "")
     if raw == "dts" and audio_rank(a) == 3:
         return "DTS-HD MA " + a["chl"]
     return "%s %s" % (a["codec"], a["chl"])
@@ -1411,12 +1413,15 @@ def person_card(keys, kind, year, x, have):
 
 
 def sound_view(level, sort, kind):
+    any_atmos = level == "a"
+    level = 2 if any_atmos else int(level)
     """Все фильмы (за всё время) с русским дубляжом/многоголосым не хуже уровня: 4 — Atmos/DTS:X, 3 — без потерь."""
     with db() as c:
         rows = c.execute("""SELECT r.film_key, r.year, r.ra, r.rv, r.size, r.sid, r.hash, r.title, r.voices, r.quality,
                                    r.videotype, r.ffprobe, r.score, r.episodes, r.seasons
                             FROM releases r JOIN films f ON f.key=r.film_key
-                            WHERE r.ra>=? AND r.hidden=0 AND f.hidden=0 AND f.kind=?""", (level, kind)).fetchall()
+                            WHERE (r.ra>=? OR (? AND lower(r.ffprobe) LIKE '%atmos%')) AND r.hidden=0 AND f.hidden=0
+                              AND f.kind=?""", (4 if any_atmos else level, any_atmos, kind)).fetchall()
         keys = {r["film_key"] for r in rows}
         films = {f["key"]: f for f in c.execute("SELECT * FROM films WHERE key IN (%s)" % ",".join("?" * len(keys)),
                                                    tuple(keys))} if keys else {}
@@ -1429,8 +1434,15 @@ def sound_view(level, sort, kind):
         # во вкладке «Звук» считаем только дубляж и профессиональный многоголосый
         t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"), "quality": r["quality"],
              "videotype": r["videotype"], "size": r["size"]}
-        tr, tkind = main_ru_track(classify(t, json.loads(r["ffprobe"] or "[]"))["aud"], r["title"] or "")
-        if not tr or tkind not in ("дубляж", "многоголосый") or audio_rank(tr) < level:
+        aud = classify(t, json.loads(r["ffprobe"] or "[]"))["aud"]
+        tr, tkind = main_ru_track(aud, r["title"] or "")
+        if any_atmos:
+            # любой Atmos у дубляжа/многоголосого: TrueHD Atmos, DTS:X или сжатый DD+ Atmos
+            good = [a for a in aud if is_ru(a) and (a["atmos"] or audio_rank(a) == 4)
+                    and re.search(r"dub|дубл|\bD\b|mvo|многогол|\bП?М\b", a["title"], re.I)]
+            if not good and not (tr and tkind in ("дубляж", "многоголосый") and audio_rank(tr) == 4):
+                continue
+        elif not tr or tkind not in ("дубляж", "многоголосый") or audio_rank(tr) < level:
             continue
         groups.setdefault(r["film_key"], []).append(r)
     out = []
@@ -1446,7 +1458,8 @@ def sound_view(level, sort, kind):
                   and r["rv"] >= hv and r["ra"] >= ha and (r["rv"], r["ra"]) != (hv, ha)]
             if not rs:
                 continue
-        best = max(rs, key=lambda r: (r["ra"], r["rv"], 1 if (r["sid"] or 0) > 0 else 0, r["size"]))
+        best = max(rs, key=lambda r: (r["ra"], "atmos" in (r["ffprobe"] or "").lower(), r["rv"],
+                                      1 if (r["sid"] or 0) > 0 else 0, r["size"]))
         out.append({"key": key, "year": f["year"] or 0, "title": f["name"], "orig": f["orig"] if f["orig"] != f["name"] else "",
                     "rating": round(f["rating"], 1) if f["rating"] and (f["votes"] or 0) >= 20 else None,
                     "votes": f["votes"] or 0, "rel": release_label(best).replace(", RUS ", " · "),
@@ -1548,7 +1561,7 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, downloads_view())
                 return self.send(200, films_view(qs.get("tab", "week"), qs.get("kind", "movie")))
             if u.path == "/api/sound":
-                return self.send(200, sound_view(int(qs.get("level") or 4), qs.get("sort", "rating"), qs.get("kind", "movie")))
+                return self.send(200, sound_view(qs.get("level") or "4", qs.get("sort", "rating"), qs.get("kind", "movie")))
             if u.path == "/api/card":
                 return self.send(200, film_card(qs.get("key") or "") or {"error": "нет раздач"})
             if u.path == "/api/audit":
@@ -1658,7 +1671,7 @@ h1{font-size:22px;margin:0;letter-spacing:-.02em}
 #st{font-size:12px;color:var(--muted);text-align:right}
 .seg{display:flex;background:#22252d;border-radius:10px;padding:2px;gap:2px}
 .seg button{flex:1;border:0;background:none;color:var(--muted);font:600 14px/1 inherit;padding:9px 0;border-radius:8px;white-space:nowrap}
-#tabs button{font-size:13px}
+#tabs button,#lvl button{font-size:13px}
 .seg button.on{background:#3a3f4a;color:var(--text)}
 .row{display:flex;gap:8px;margin-top:8px}
 .row .seg{flex:1}
@@ -1744,9 +1757,9 @@ a{color:inherit}
 <header>
   <div class="top"><h1>Витрина</h1><div id="st"></div></div>
   <div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button><button data-v="snd">Звук</button><button data-v="dl">Загрузки</button></div>
-  <div class="row" id="kindrow"><div class="seg" id="kinds"><button data-v="movie" class="on">Фильмы</button><button data-v="serial">Сериалы</button></div></div>
-  <div class="row" id="sndrow" style="display:none"><div class="seg" id="lvl"><button data-v="4" class="on">Atmos / DTS:X</button><button data-v="3">Без потерь+</button></div>
-    <div class="seg" id="srt" style="flex:.7"><button data-v="rating" class="on">★</button><button data-v="year">Год</button></div></div>
+  <div class="row" id="kindrow"><div class="seg" id="kinds"><button data-v="movie" class="on">Фильмы</button><button data-v="serial">Сериалы</button></div>
+    <div class="seg" id="srt" style="flex:.6;display:none"><button data-v="rating" class="on">★</button><button data-v="year">Год</button></div></div>
+  <div class="row" id="sndrow" style="display:none"><div class="seg" id="lvl"><button data-v="4" class="on">Atmos HD / DTS:X</button><button data-v="a">Любой Atmos</button><button data-v="3">Без потерь+</button></div></div>
 </header>
 <main id="list"><div class="empty">Загрузка…</div></main>
 <div class="sheet" id="sheet"><div class="box">
@@ -1832,6 +1845,7 @@ async function load(){
   const L=document.getElementById('list');
   document.getElementById('kindrow').style.display=S.tab==='dl'?'none':'';
   document.getElementById('sndrow').style.display=S.tab==='snd'?'':'none';
+  document.getElementById('srt').style.display=S.tab==='snd'?'':'none';
   if(S.tab==='snd'){L.innerHTML='<div class="empty">Загрузка…</div>';
     try{const d=await (await fetch(`/api/sound?level=${S.lvl}&sort=${S.srt}&kind=${S.kind}`)).json();
       L.innerHTML=d.length?`<div class="sub" style="padding:0 4px 6px">${d.length} ${S.kind==='serial'?'сериалов':'фильмов'}</div>`+d.map(r=>`<div class="prow has" data-skey="${esc(r.key)}">
