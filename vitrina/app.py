@@ -88,6 +88,11 @@ def init_db():
                 c.execute("ALTER TABLE releases ADD COLUMN " + col)
             except sqlite3.OperationalError:
                 pass
+        for tbl in ("films", "tv_seasons"):
+            try:
+                c.execute("ALTER TABLE %s ADD COLUMN trailer TEXT" % tbl)
+            except sqlite3.OperationalError:
+                pass
 
 
 def state_get(k, default=None):
@@ -429,6 +434,33 @@ def tmdb_find(film):
     return None, None
 
 
+def pick_trailer(videos):
+    """Ключ YouTube лучшего трейлера: русский раньше английского, трейлер раньше тизера, официальный раньше прочих."""
+    vs = [v for v in (videos or {}).get("results") or [] if v.get("site") == "YouTube" and v.get("key")
+          and v.get("type") in ("Trailer", "Teaser")]
+    vs.sort(key=lambda v: (v.get("iso_639_1") != "ru", v.get("type") != "Trailer", not v.get("official"),
+                           v.get("published_at") or ""))
+    return vs[0]["key"] if vs else ""
+
+
+def enrich_trailers():
+    """Трейлеры для карточек, у которых их ещё не искали."""
+    if not OPT["tmdb_api_key"]:
+        return
+    with db() as c:
+        rows = c.execute("""SELECT key, tmdb_id, tmdb_kind FROM films WHERE tmdb_id AND trailer IS NULL AND key IN
+                            (SELECT film_key FROM releases WHERE created>=?)""",
+                         (time.time() - OPT["lookback_days"] * 86400,)).fetchall()
+    for f in rows:
+        try:
+            tr = pick_trailer(tmdb("/%s/%s/videos" % (f["tmdb_kind"], f["tmdb_id"]), include_video_language="ru,en"))
+        except Exception:
+            continue
+        with LOCK, db() as c:
+            c.execute("UPDATE films SET trailer=? WHERE key=?", (tr, f["key"]))
+        time.sleep(0.15)
+
+
 def film_score(f):
     s, why = 0, []
     dirs = json.loads(f["directors"] or "[]")
@@ -472,7 +504,7 @@ def enrich_batch(todo):
         try:
             kind, tid = tmdb_find(f)
             if tid:
-                d = tmdb("/%s/%s" % (kind, tid), append_to_response="credits")
+                d = tmdb("/%s/%s" % (kind, tid), append_to_response="credits,videos", include_video_language="ru,en")
                 crew = (d.get("credits") or {}).get("crew") or []
                 cast = (d.get("credits") or {}).get("cast") or []
                 dirs = [p["name"] for p in crew if p.get("job") == "Director"] or \
@@ -483,7 +515,7 @@ def enrich_batch(todo):
                            cast=json.dumps([p["name"] for p in cast[:10]], ensure_ascii=False),
                            collection=(d.get("belongs_to_collection") or {}).get("name") or "",
                            genres=", ".join(g["name"] for g in d.get("genres") or []),
-                           overview=d.get("overview") or "",
+                           overview=d.get("overview") or "", trailer=pick_trailer(d.get("videos")),
                            name=d.get("title") or d.get("name") or f["name"])
                 # трекер не указал год — берём из TMDB
                 dt = d.get("release_date") or d.get("first_air_date") or ""
@@ -579,11 +611,11 @@ def enrich_seasons():
         for n in json.loads(r["seasons"] or "[]"):
             old = have.get((r["tmdb_id"], n))
             # идущий сезон перепроверяем раз в неделю
-            if not old or (time.time() - (old["ts"] or 0) > 7 * 86400 and (old["air"] or "") >= time.strftime("%Y", time.gmtime(time.time() - 365 * 86400))):
+            if not old or old["trailer"] is None or (time.time() - (old["ts"] or 0) > 7 * 86400 and (old["air"] or "") >= time.strftime("%Y", time.gmtime(time.time() - 365 * 86400))):
                 need.add((r["tmdb_id"], n))
     for tid, n in sorted(need):
         try:
-            d = tmdb("/tv/%s/season/%s" % (tid, n))
+            d = tmdb("/tv/%s/season/%s" % (tid, n), append_to_response="videos", include_video_language="ru,en")
         except urllib.error.HTTPError as e:
             if e.code != 404:
                 continue
@@ -591,9 +623,10 @@ def enrich_seasons():
         except Exception:
             continue
         with LOCK, db() as c:
-            c.execute("INSERT OR REPLACE INTO tv_seasons VALUES(?,?,?,?,?,?,?)",
+            c.execute("""INSERT OR REPLACE INTO tv_seasons(tmdb_id, season, episodes, name, overview, air, ts, trailer)
+                         VALUES(?,?,?,?,?,?,?,?)""",
                       (tid, n, len(d.get("episodes") or []), d.get("name") or "", d.get("overview") or "",
-                       d.get("air_date") or "", time.time()))
+                       d.get("air_date") or "", time.time(), pick_trailer(d.get("videos"))))
         time.sleep(0.15)
 
 
@@ -610,6 +643,7 @@ def worker():
             sync_once()
             enrich()
             enrich_seasons()
+            enrich_trailers()
         except Exception as e:
             STATUS.update(syncing=False, last_error="%s: %s" % (type(e).__name__, e))
             log("ошибка:", STATUS["last_error"])
@@ -919,7 +953,7 @@ def dl_state(t):
 def downloads_view():
     with db() as c:
         rows = c.execute("""SELECT r.*, f.name fname, f.orig forig, f.year fyear, f.poster fposter, f.rating frating,
-                              f.kind fkind, f.tmdb_id ftmdb FROM releases r JOIN films f ON f.key=r.film_key
+                              f.kind fkind, f.tmdb_id ftmdb, f.trailer ftrailer FROM releases r JOIN films f ON f.key=r.film_key
                             WHERE r.downloaded=1""").fetchall()
         tvs = {(x["tmdb_id"], x["season"]): x for x in c.execute("SELECT * FROM tv_seasons")}
     ts = torrents_status()
@@ -962,7 +996,7 @@ def downloads_view():
             "poster": ("/poster/w342" + r["fposter"]) if r["fposter"] else "", "rating": r["frating"],
             "directors": [], "why": [], "have": [], "overview": "",
             "season": season_label(ss) if serial else "", "new_season": False,
-            "dl": {"state": state, "problem": problem, "done": done}, "added": added,
+            "dl": {"state": state, "problem": problem, "done": done}, "added": added, "trailer": r["ftrailer"] or "",
             "releases": releases,
         })
     out.sort(key=lambda x: -x["added"])
@@ -1079,6 +1113,7 @@ def films_view(tab, kind):
             "overview": (tv["overview"] if tv and tv["overview"] else f["overview"]), "collection": f["collection"],
             "season": season_label(season) + (" · %d серий" % tv["episodes"] if tv and tv["episodes"] else ""),
             "new_season": bool(hs and season and min(season) > max(hs)),
+            "trailer": (tv["trailer"] if tv and tv["trailer"] else None) or f["trailer"] or "",
             "score": total, "why": json.loads(f["why"] or "[]") + json.loads(best["why"] or "[]"),
             "have": [x.get("label") for x in have][:3],
             "newest": max(r["created"] for r in fresh),
@@ -1281,6 +1316,9 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .head{display:flex;gap:12px;padding:12px}
 .pst{width:96px;height:144px;border-radius:10px;object-fit:cover;background:#262a33;flex:none}
 .meta{min-width:0;flex:1}
+.pw{position:relative;flex:none;display:block}
+.play{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:40px;height:40px;border-radius:50%;
+  background:rgba(0,0,0,.55);color:#fff;font-size:17px;display:flex;align-items:center;justify-content:center;padding-left:3px}
 .name{font-weight:700;font-size:17px;line-height:1.25}
 .sub{color:var(--muted);font-size:13px;margin-top:2px}
 .why{margin-top:6px;font-size:12px;color:var(--acc)}
@@ -1357,11 +1395,13 @@ function rel(f,r){
    <div class="t">${esc(r.trackers.join(', '))} · ${ago(r.created)} · сидов ${r.sid}</div>
    <div class="acts"><button class="btn dl ${r.downloaded?'done':''}" data-dl="${r.hash}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>
    <button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button></div></div>`}
+function trailer(f){return f.trailer?'https://www.youtube.com/watch?v='+encodeURIComponent(f.trailer):
+  'https://www.youtube.com/results?search_query='+encodeURIComponent([f.name,f.season||'',f.year||'','трейлер'].filter(Boolean).join(' '))}
 function card(f){
   const [best,...rest]=f.releases;
   const sub=[f.orig&&f.orig!==f.name?f.orig:'',f.year||'',f.rating?('★ '+f.rating.toFixed(1)):'',f.directors.length?((S.kind==='serial'&&S.tab!=='dl'?'автор ':'реж. ')+f.directors.slice(0,2).join(', ')):''].filter(Boolean).join(' · ');
   return `<article class="card">
-   <div class="head">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="">`:'<div class="pst"></div>'}
+   <div class="head"><a class="pw" target="_blank" rel="noopener" href="${trailer(f)}">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="">`:'<div class="pst"></div>'}<span class="play">▶</span></a>
    <div class="meta"><div class="name">${esc(f.name)}</div>
    ${f.season?`<div class="season">${esc(f.season)}${f.new_season?' <span class="b accent">Новый сезон</span>':''}</div>`:''}
    <div class="sub">${esc(sub)}</div>
