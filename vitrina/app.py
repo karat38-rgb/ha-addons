@@ -820,12 +820,83 @@ def torrents_status():
     return {t["hashString"].lower(): t for t in (res.get("arguments") or {}).get("torrents") or []}
 
 
+# ---------------------------------------------------------------- серии по порядку
+VIDEO_EXT = (".mkv", ".mp4", ".m4v", ".ts", ".m2ts", ".avi", ".mov", ".webm")
+EPISODES = {}   # хеш -> {"ready": N, "total": M, "active": bool}
+
+
+def natural_key(name):
+    return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", name)]
+
+
+def episodes_tick():
+    """Сериалы из Витрины качаем по сериям: нужны только 2 ближайшие недокачанные, остальные ждут.
+    Первая из них — с высоким приоритетом. Когда всё готово, включаем все файлы обратно."""
+    with db() as c:
+        hashes = {r["hash"] for r in c.execute(
+            "SELECT hash FROM releases WHERE downloaded=1 AND seasons IS NOT NULL AND seasons NOT IN ('', '[]')")}
+    if not hashes:
+        return
+    res = transmission("torrent-get", {"fields": ["id", "hashString", "files", "fileStats"]})
+    for t in (res.get("arguments") or {}).get("torrents") or []:
+        h = t["hashString"].lower()
+        if h not in hashes or not t.get("files"):
+            continue
+        files, stats = t["files"], t["fileStats"]
+        eps = sorted([i for i, f in enumerate(files) if f["name"].lower().endswith(VIDEO_EXT)],
+                     key=lambda i: natural_key(files[i]["name"]))
+        if len(eps) < 2:
+            continue
+        done = [i for i in eps if files[i]["bytesCompleted"] >= files[i]["length"]]
+        todo = [i for i in eps if i not in done]
+        window = set(todo[:2])
+        want = set(range(len(files))) - set(eps) | set(done) | window if todo else set(range(len(files)))
+        EPISODES[h] = {"ready": len(done), "total": len(eps), "active": bool(todo)}
+        cur = {i for i, st in enumerate(stats) if st.get("wanted")}
+        args = {}
+        if cur != want:
+            args["files-wanted"] = sorted(want)
+            unwanted = sorted(set(range(len(files))) - want)
+            if unwanted:
+                args["files-unwanted"] = unwanted
+        if todo and stats[todo[0]].get("priority") != 1:
+            args["priority-high"] = [todo[0]]
+        if args:
+            args["ids"] = [t["id"]]
+            transmission("torrent-set", args)
+            log("серии по порядку: %s — готово %d из %d, качаю %s" % (
+                h[:8], len(done), len(eps), ", ".join(files[i]["name"].split("/")[-1] for i in sorted(window, key=lambda i: natural_key(files[i]["name"])))))
+
+
+def episodes_worker():
+    while True:
+        try:
+            if OPT["transmission_password"]:
+                episodes_tick()
+        except Exception as e:
+            log("серии по порядку:", e)
+        time.sleep(60)
+
+
 def dl_state(t):
     """Понятное состояние загрузки и признак «что-то не так»."""
     if t is None:
         return "Нет в Transmission (удалена?)", True, False
     if t.get("error") == 3:     # 1–2 — временные сбои трекера, загрузка от них не встаёт
         return "Ошибка: " + (t.get("errorString") or "неизвестная"), True, False
+    ep = EPISODES.get(t["hashString"].lower()) if t.get("hashString") else None
+    if ep and ep["active"]:
+        # сериал качается по сериям: percentDone считает только текущие серии — смотрим на число готовых
+        rate = (t.get("rateDownload") or 0) / 1e6
+        txt = "Готово серий: %d из %d" % (ep["ready"], ep["total"])
+        if ep["ready"]:
+            txt += " — можно смотреть"
+        if t.get("status") == 0:
+            return txt + " · остановлена", True, False
+        if not t.get("peersSendingToUs") and rate < 0.01:
+            stalled = time.time() - (t.get("addedDate") or time.time()) > 3600
+            return txt + " · нет раздающих", stalled, False
+        return txt + " · качается %d-я · %.1f МБ/с" % (ep["ready"] + 1, rate), False, False
     pct = int((t.get("percentDone") or 0) * 100)
     if (t.get("percentDone") or 0) >= 1:
         return "Скачано ✓", False, True
@@ -1339,6 +1410,7 @@ def main():
     log("Витрина: JacRed %s, Transmission %s, TMDB %s" % (
         OPT["jacred_url"], OPT["transmission_url"], "ключ есть" if OPT["tmdb_api_key"] else "БЕЗ КЛЮЧА"))
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=episodes_worker, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
 
