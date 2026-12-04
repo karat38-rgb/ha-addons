@@ -159,7 +159,7 @@ def audio_tracks(ff):
             "lang": lang, "codec": CODEC.get(codec, codec.upper()), "raw": codec,
             "ch": s.get("channels") or 0, "chl": channels_label(s.get("channels")),
             "kbps": kbps, "title": title,
-            "atmos": bool(re.search(r"atmos", title, re.I)),
+            "atmos": bool(re.search(r"\batmos\b", title, re.I)),
             "profile": s.get("profile") or "",
             "dtsx": bool(re.search(r"dts[:\- ]?x\b", title, re.I)),
         })
