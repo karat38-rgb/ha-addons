@@ -819,7 +819,8 @@ def films_view(tab, kind):
             if f["tmdb_done"] and ((f["rating"] or 0) < 7.8 or (f["votes"] or 0) < 500):
                 continue
             hs = hidden_s.get(key, set())
-            if set(sig or (0,)) <= hs:
+            # скрыт сезон N — прячем и его, и более ранние; показываем только следующие
+            if set(sig or (0,)) <= hs or (sig and max(sig) <= max(hs - {0}, default=0)):
                 continue
         have = owned(f, lib) if kind == "movie" else []
         if have:
