@@ -1,0 +1,834 @@
+#!/usr/bin/env python3
+# Витрина новинок: коллекционные раздачи из локального JacRed с постерами TMDB
+# и отправкой в Transmission. Только стандартная библиотека Python.
+import base64, gzip, json, os, re, sqlite3, struct, sys, threading, time, traceback, zlib
+import urllib.error, urllib.parse, urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DATA = os.environ.get("VITRINA_DATA", "/data")
+OPT_PATH = os.path.join(DATA, "options.json")
+DB_PATH = os.path.join(DATA, "vitrina.db")
+POSTERS = os.path.join(DATA, "posters")
+PORT = int(os.environ.get("VITRINA_PORT", "8099"))
+TMDB_API = os.environ.get("VITRINA_TMDB_API", "https://api.themoviedb.org/3")
+TMDB_IMG = os.environ.get("VITRINA_TMDB_IMG", "https://image.tmdb.org/t/p")
+
+DEFAULTS = {
+    "jacred_url": "http://192.168.1.117:9117",
+    "transmission_url": "http://192.168.1.1:8090/transmission/rpc",
+    "transmission_user": "vitrina",
+    "transmission_password": "",
+    "tmdb_api_key": "",
+    "lookback_days": 45,
+    "poll_minutes": 30,
+    "min_score": 25,
+    "directors": [], "actors": [], "franchises": [], "studios": [], "authors": [],
+}
+
+
+def load_opts():
+    o = dict(DEFAULTS)
+    try:
+        with open(OPT_PATH, encoding="utf-8") as f:
+            o.update({k: v for k, v in json.load(f).items() if v is not None})
+    except FileNotFoundError:
+        pass
+    o["jacred_url"] = o["jacred_url"].rstrip("/")
+    return o
+
+
+OPT = load_opts()
+STATUS = {"last_sync": None, "last_error": None, "syncing": False, "pages": 0, "seen": 0, "kept": 0}
+LOCK = threading.Lock()
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+# ---------------------------------------------------------------- база
+def db():
+    c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init_db():
+    os.makedirs(POSTERS, exist_ok=True)
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS films(
+          key TEXT PRIMARY KEY, kind TEXT, name TEXT, orig TEXT, year INT,
+          tmdb_id INT, tmdb_kind TEXT, poster TEXT, rating REAL, votes INT,
+          directors TEXT, cast TEXT, collection TEXT, genres TEXT, overview TEXT,
+          tmdb_done INT DEFAULT 0, film_score INT DEFAULT 0, why TEXT,
+          first_seen REAL, hidden INT DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS releases(
+          hash TEXT PRIMARY KEY, film_key TEXT, title TEXT, trackers TEXT, url TEXT,
+          magnet TEXT, size REAL, quality INT, videotype TEXT, voices TEXT, ffprobe TEXT,
+          created REAL, sid INT, pir INT, score INT, why TEXT,
+          hidden INT DEFAULT 0, downloaded INT DEFAULT 0, first_seen REAL);
+        CREATE INDEX IF NOT EXISTS rel_film ON releases(film_key);
+        CREATE INDEX IF NOT EXISTS rel_created ON releases(created);
+        CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
+        """)
+
+
+def state_get(k, default=None):
+    with db() as c:
+        r = c.execute("SELECT v FROM state WHERE k=?", (k,)).fetchone()
+    return r["v"] if r else default
+
+
+def state_set(k, v):
+    with LOCK, db() as c:
+        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES(?,?)", (k, str(v)))
+
+
+# ---------------------------------------------------------------- сеть
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36"
+
+
+def http_json(url, data=None, headers=None, timeout=120, auth=None):
+    h = {"User-Agent": UA, "Accept": "application/json", "Accept-Encoding": "gzip"}
+    h.update(headers or {})
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        h["Content-Type"] = "application/json"
+    if auth:
+        h["Authorization"] = "Basic " + base64.b64encode(("%s:%s" % auth).encode()).decode()
+    req = urllib.request.Request(url, data=body, headers=h)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+        if r.headers.get("Content-Encoding") == "gzip":
+            raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
+
+
+def filetime(dt):
+    return int((dt.timestamp() + 11644473600) * 10_000_000)
+
+
+def parse_dt(s):
+    if not s:
+        return 0.0
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s).replace("Z", "+00:00")
+    try:
+        d = datetime.fromisoformat(s)
+    except ValueError:
+        return 0.0
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.timestamp()
+
+
+# ---------------------------------------------------------------- разбор раздачи
+CODEC = {"truehd": "TrueHD", "eac3": "DD+", "ac3": "DD", "dts": "DTS", "aac": "AAC",
+         "flac": "FLAC", "opus": "Opus", "mp3": "MP3", "pcm_s24le": "PCM", "pcm_s16le": "PCM"}
+SERIAL_TYPES = {"serial", "multserial", "docuserial", "tvshow", "anime"}
+
+
+def channels_label(ch):
+    return {8: "7.1", 7: "6.1", 6: "5.1", 2: "2.0", 1: "1.0"}.get(ch or 0, str(ch or "?"))
+
+
+def audio_tracks(ff):
+    out = []
+    for s in ff or []:
+        if s.get("codec_type") != "audio":
+            continue
+        tags = s.get("tags") or {}
+        title = (tags.get("title") or "").strip()
+        br = s.get("bit_rate") or tags.get("BPS") or ""
+        try:
+            kbps = int(int(br) / 1000) if str(br).isdigit() else None
+        except ValueError:
+            kbps = None
+        codec = s.get("codec_name") or ""
+        lang = (tags.get("language") or "").lower()
+        out.append({
+            "lang": lang, "codec": CODEC.get(codec, codec.upper()), "raw": codec,
+            "ch": s.get("channels") or 0, "chl": channels_label(s.get("channels")),
+            "kbps": kbps, "title": title,
+            "atmos": bool(re.search(r"atmos", title, re.I)),
+            "dtsx": bool(re.search(r"dts[:\- ]?x\b", title, re.I)),
+        })
+    return out
+
+
+def video_info(ff, size):
+    v = next((s for s in ff or [] if s.get("codec_type") == "video"), None)
+    if not v:
+        return {}
+    tags = v.get("tags") or {}
+    info = {"codec": (v.get("codec_name") or "").upper().replace("HEVC", "HEVC"),
+            "w": v.get("width"), "h": v.get("height")}
+    dur = tags.get("DURATION") or ""
+    m = re.match(r"(\d+):(\d+):(\d+)", dur)
+    if m and size:
+        secs = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
+        if secs > 600:
+            info["minutes"] = secs // 60
+            info["avg_mbps"] = round(size * 8 / secs / 1e6, 1)
+    return info
+
+
+def is_ru(t):
+    return t["lang"] in ("rus", "ru") or bool(re.search(r"[а-яё]", t["title"], re.I))
+
+
+def classify(t, ff):
+    """Признаки раздачи по названию, голосам и дорожкам."""
+    title = t.get("title") or ""
+    voices = t.get("voices") or []
+    aud = audio_tracks(ff)
+    ru = [a for a in aud if is_ru(a)]
+    ru_lossless = [a for a in ru if a["raw"] in ("truehd", "dts", "flac") or a["raw"].startswith("pcm")]
+    f = {
+        "remux": bool(re.search(r"remux", title, re.I)),
+        "webdl": bool(re.search(r"web-?dl(?!rip)", title, re.I)),
+        "rip": bool(re.search(r"rip\b|bdrip|webrip|hdrip|dvdrip", title, re.I)) and not re.search(r"remux", title, re.I),
+        "dv": bool(re.search(r"dolby vision|\bdv\b|dovi", title, re.I)),
+        "hdr": (t.get("videotype") == "hdr") or bool(re.search(r"hdr", title, re.I)),
+        "ru_atmos": any(a["raw"] == "truehd" and a["ch"] >= 8 for a in ru) or any(a["atmos"] for a in ru),
+        "ru_lossless": bool(ru_lossless),
+        "ru_51": any(a["ch"] >= 6 for a in ru),
+        "dub": ("Дубляж" in voices) or any(re.search(r"dub|дубл|\bд\b", a["title"], re.I) for a in ru)
+               or bool(re.search(r"\bДБ\b|\bDub\b|\| D\b|\bD,", title)),
+        "mvo": any(re.search(r"mvo|dvo|многогол|двухгол", a["title"], re.I) for a in ru)
+               or bool(re.search(r"\bПМ\b|\bПД\b|\bMVO\b|\bDVO\b|\| P\b|, P\b", title)),
+        "en_atmos": any(a["raw"] == "truehd" and a["ch"] >= 8 and not is_ru(a) for a in aud),
+        "aud": aud,
+    }
+    # одноголосые (АП/AVO/ЛО) сами по себе не годятся — нужен дубляж, многоголосый или русский lossless
+    f["voiced"] = f["dub"] or f["mvo"] or f["ru_lossless"]
+    return f
+
+
+def wanted(t, f, kind):
+    q = t.get("quality") or 0
+    size = t.get("size") or 0
+    if q < 1080 or not f["voiced"]:
+        return False
+    if re.search(r"\b3D\b|\bTS\b|camrip|\bCAM\b", t.get("title") or "", re.I):
+        return False
+    if kind == "serial":
+        return q >= 2160 and not f["rip"]
+    if f["remux"]:
+        return True
+    if f["ru_atmos"] and q >= 2160 and size >= 12e9 and not f["rip"]:
+        return True        # WEB-DL с русским TrueHD/Atmos от энтузиастов
+    return size >= 40e9 and not f["rip"]
+
+
+def release_score(t, f):
+    s, why = 0, []
+    q = t.get("quality") or 0
+    if f["remux"]:
+        s += 20 if q >= 2160 else 10
+        why.append("Remux")
+    elif q >= 2160:
+        s += 5
+    if f["ru_atmos"]:
+        s += 50; why.append("русский TrueHD/Atmos")
+    elif f["ru_lossless"]:
+        s += 25; why.append("русская lossless-дорожка")
+    if f["dub"] and f["ru_51"]:
+        s += 20; why.append("дубляж 5.1")
+    elif f["mvo"]:
+        s += 5
+    text = (t.get("title") or "") + " " + " ".join(t.get("voices") or []) + " " + \
+        " ".join(a["title"] for a in f["aud"])
+    for st in OPT["studios"]:
+        if st and st.lower() in text.lower():
+            s += 10; why.append(st); break
+    for au in OPT["authors"]:
+        if au and re.search(r"\b" + re.escape(au) + r"\b", text, re.I):
+            s += 15; why.append("автор " + au); break
+    return s, why
+
+
+def btih(magnet):
+    m = re.search(r"btih:([a-zA-Z0-9]+)", magnet or "")
+    return m[1].lower() if m else None
+
+
+# ---------------------------------------------------------------- синхронизация
+def sync_once():
+    o = OPT
+    cursor = state_get("cursor")
+    since = time.time() - o["lookback_days"] * 86400
+    if not cursor:
+        cursor = str(filetime(datetime.now(timezone.utc) - timedelta(days=o["lookback_days"])))
+    STATUS.update(syncing=True, pages=0, seen=0, kept=0)
+    while True:
+        url = "%s/sync/fdb/torrents?time=%s&start=-1" % (o["jacred_url"], cursor)
+        data = http_json(url, timeout=300)
+        cols = data.get("collections") or []
+        rows = []
+        for col in cols:
+            key = col.get("Key") or ""
+            val = col.get("Value") or {}
+            for t in (val.get("torrents") or {}).values():
+                STATUS["seen"] += 1
+                if not t.get("title") or not t.get("magnet"):
+                    continue
+                created = parse_dt(t.get("createTime"))
+                if created < since:
+                    continue
+                types = set(t.get("types") or [])
+                kind = "serial" if types & SERIAL_TYPES else "movie"
+                ff = t.get("ffprobe") or []
+                f = classify(t, ff)
+                if not wanted(t, f, kind):
+                    continue
+                h = btih(t["magnet"])
+                if not h:
+                    continue
+                sc, why = release_score(t, f)
+                rows.append((key, kind, t, ff, h, created, sc, why))
+            ft = val.get("fileTime")
+            if ft:
+                cursor = str(ft)
+        store(rows)
+        STATUS["kept"] += len(rows)
+        STATUS["pages"] += 1
+        state_set("cursor", cursor)
+        if not data.get("nextread") or not cols:
+            break
+    STATUS.update(syncing=False, last_sync=time.time(), last_error=None)
+    prune()
+
+
+def store(rows):
+    if not rows:
+        return
+    now = time.time()
+    with LOCK, db() as c:
+        for key, kind, t, ff, h, created, sc, why in rows:
+            c.execute("""INSERT INTO films(key,kind,name,orig,year,first_seen) VALUES(?,?,?,?,?,?)
+                         ON CONFLICT(key) DO NOTHING""",
+                      (key, kind, t.get("name") or t.get("title"), t.get("originalname") or "",
+                       t.get("relased") or 0, now))
+            tracker = t.get("trackerName") or t.get("tracker") or ""
+            old = c.execute("SELECT trackers FROM releases WHERE hash=?", (h,)).fetchone()
+            trackers = set(json.loads(old["trackers"])) if old else set()
+            trackers.add(tracker)
+            c.execute("""INSERT INTO releases(hash,film_key,title,trackers,url,magnet,size,quality,videotype,
+                           voices,ffprobe,created,sid,pir,score,why,first_seen)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                         ON CONFLICT(hash) DO UPDATE SET trackers=excluded.trackers, sid=MAX(sid,excluded.sid),
+                           pir=excluded.pir, ffprobe=CASE WHEN length(excluded.ffprobe)>2 THEN excluded.ffprobe ELSE ffprobe END,
+                           score=excluded.score, why=excluded.why,
+                           url=CASE WHEN excluded.url LIKE '%kinozal%' THEN excluded.url ELSE url END""",
+                      (h, key, t["title"], json.dumps(sorted(trackers)), t.get("url") or "", t["magnet"],
+                       t.get("size") or 0, t.get("quality") or 0, t.get("videotype") or "",
+                       json.dumps(t.get("voices") or [], ensure_ascii=False), json.dumps(ff, ensure_ascii=False),
+                       created, t.get("sid") or 0, t.get("pir") or 0, sc, json.dumps(why, ensure_ascii=False), now))
+
+
+def prune():
+    border = time.time() - (OPT["lookback_days"] + 60) * 86400
+    with LOCK, db() as c:
+        c.execute("DELETE FROM releases WHERE created < ? AND downloaded=0", (border,))
+        c.execute("DELETE FROM films WHERE hidden=0 AND key NOT IN (SELECT film_key FROM releases)")
+
+
+# ---------------------------------------------------------------- TMDB
+def tmdb(path, **params):
+    params["api_key"] = OPT["tmdb_api_key"]
+    params.setdefault("language", "ru-RU")
+    return http_json("%s%s?%s" % (TMDB_API, path, urllib.parse.urlencode(params)), timeout=20)
+
+
+def tmdb_find(film):
+    kinds = ["tv", "movie"] if film["kind"] == "serial" else ["movie", "tv"]
+    queries = [q for q in (film["orig"], film["name"]) if q]
+    for kind in kinds:
+        for q in queries:
+            for yr in ([film["year"], None] if film["year"] else [None]):
+                p = {"query": q}
+                if yr:
+                    p["year" if kind == "movie" else "first_air_date_year"] = yr
+                res = tmdb("/search/" + kind, **p).get("results") or []
+                if res:
+                    return kind, res[0]["id"]
+    return None, None
+
+
+def film_score(f):
+    s, why = 0, []
+    dirs = json.loads(f["directors"] or "[]")
+    cast = json.loads(f["cast"] or "[]")
+    for d in OPT["directors"]:
+        if any(d.lower() == x.lower() for x in dirs):
+            s += 30; why.append("режиссёр " + d); break
+    for a in OPT["actors"]:
+        if any(a.lower() == x.lower() for x in cast):
+            s += 30; why.append(a); break
+    hay = " ".join([f["collection"] or "", f["name"] or "", f["orig"] or ""]).lower()
+    for fr in OPT["franchises"]:
+        if fr and fr.lower() in hay:
+            s += 40; why.append("франшиза: " + fr); break
+    r, v = f["rating"] or 0, f["votes"] or 0
+    if r >= 8 and v >= 300:
+        s += 25; why.append("рейтинг %.1f" % r)
+    elif r >= 7.5 and v >= 300:
+        s += 15
+    elif r and r < 6 and v >= 100:
+        s -= 20
+    return s, why
+
+
+def enrich():
+    if not OPT["tmdb_api_key"]:
+        return
+    while True:
+        with db() as c:
+            todo = c.execute("SELECT * FROM films WHERE tmdb_done=0 AND hidden=0 LIMIT 100").fetchall()
+        if not todo or not enrich_batch(todo):
+            return
+
+
+def enrich_batch(todo):
+    progress = False
+    for f in todo:
+        upd = {"tmdb_done": 1}
+        try:
+            kind, tid = tmdb_find(f)
+            if tid:
+                d = tmdb("/%s/%s" % (kind, tid), append_to_response="credits")
+                crew = (d.get("credits") or {}).get("crew") or []
+                cast = (d.get("credits") or {}).get("cast") or []
+                dirs = [p["name"] for p in crew if p.get("job") == "Director"] or \
+                       [p["name"] for p in d.get("created_by") or []]
+                upd.update(tmdb_id=tid, tmdb_kind=kind, poster=d.get("poster_path") or "",
+                           rating=d.get("vote_average") or 0, votes=d.get("vote_count") or 0,
+                           directors=json.dumps(dirs, ensure_ascii=False),
+                           cast=json.dumps([p["name"] for p in cast[:10]], ensure_ascii=False),
+                           collection=(d.get("belongs_to_collection") or {}).get("name") or "",
+                           genres=", ".join(g["name"] for g in d.get("genres") or []),
+                           overview=d.get("overview") or "",
+                           name=d.get("title") or d.get("name") or f["name"])
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                STATUS["last_error"] = "TMDB: ключ не принят (401)"
+                return False
+            upd = {}
+        except Exception as e:
+            STATUS["last_error"] = "TMDB: %s" % e
+            upd = {}
+        if not upd:
+            continue
+        progress = True
+        with LOCK, db() as c:
+            sets = ", ".join("%s=?" % k for k in upd)
+            c.execute("UPDATE films SET %s WHERE key=?" % sets, (*upd.values(), f["key"]))
+            row = c.execute("SELECT * FROM films WHERE key=?", (f["key"],)).fetchone()
+            sc, why = film_score(row)
+            c.execute("UPDATE films SET film_score=?, why=? WHERE key=?",
+                      (sc, json.dumps(why, ensure_ascii=False), f["key"]))
+        time.sleep(0.15)
+    return progress
+
+
+def rescore_all():
+    with LOCK, db() as c:
+        for f in c.execute("SELECT * FROM films WHERE tmdb_done=1").fetchall():
+            sc, why = film_score(f)
+            c.execute("UPDATE films SET film_score=?, why=? WHERE key=?",
+                      (sc, json.dumps(why, ensure_ascii=False), f["key"]))
+        for r in c.execute("SELECT * FROM releases").fetchall():
+            t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"),
+                 "quality": r["quality"], "videotype": r["videotype"], "size": r["size"]}
+            fl = classify(t, json.loads(r["ffprobe"] or "[]"))
+            sc, why = release_score(t, fl)
+            c.execute("UPDATE releases SET score=?, why=? WHERE hash=?",
+                      (sc, json.dumps(why, ensure_ascii=False), r["hash"]))
+
+
+def worker():
+    rescore_all()
+    while True:
+        try:
+            sync_once()
+            enrich()
+        except Exception as e:
+            STATUS.update(syncing=False, last_error="%s: %s" % (type(e).__name__, e))
+            log("ошибка:", STATUS["last_error"])
+            traceback.print_exc()
+        log("цикл: страниц %(pages)s, раздач просмотрено %(seen)s, отобрано %(kept)s" % STATUS)
+        time.sleep(max(5, int(OPT["poll_minutes"])) * 60)
+
+
+# ---------------------------------------------------------------- Transmission
+SID = {"v": ""}
+
+
+def transmission(method, args):
+    o = OPT
+    auth = (o["transmission_user"], o["transmission_password"]) if o["transmission_password"] else None
+    for _ in range(2):
+        try:
+            return http_json(o["transmission_url"], {"method": method, "arguments": args},
+                             headers={"X-Transmission-Session-Id": SID["v"]}, timeout=20, auth=auth)
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                SID["v"] = e.headers.get("X-Transmission-Session-Id", "")
+                continue
+            if e.code == 401:
+                raise RuntimeError("Transmission не принял логин или пароль")
+            raise
+    raise RuntimeError("Transmission не выдал ключ сессии")
+
+
+# ---------------------------------------------------------------- выдача
+def human_size(b):
+    return "%.1f ГБ" % (b / 2**30) if b else ""
+
+
+def release_view(r):
+    ff = json.loads(r["ffprobe"] or "[]")
+    t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"),
+         "quality": r["quality"], "videotype": r["videotype"], "size": r["size"]}
+    fl = classify(t, ff)
+    aud = fl["aud"]
+    aud.sort(key=lambda a: (not is_ru(a), -(a["ch"] or 0)))
+    badges = []
+    if fl["ru_atmos"]:
+        badges.append(["accent", "RU " + ("Atmos" if any(a["atmos"] for a in aud if is_ru(a)) else "TrueHD 7.1")])
+    if r["quality"] >= 2160:
+        badges.append(["", "2160p" + (" DV" if fl["dv"] else (" HDR" if fl["hdr"] else ""))])
+    else:
+        badges.append(["", "%sp" % r["quality"]])
+    if fl["remux"]:
+        badges.append(["", "Remux"])
+    elif fl["webdl"]:
+        badges.append(["", "WEB-DL"])
+    if fl["en_atmos"]:
+        badges.append(["", "EN " + ("Atmos" if any(a["atmos"] for a in aud if not is_ru(a)) else "TrueHD 7.1")])
+    vi = video_info(ff, r["size"])
+    return {
+        "hash": r["hash"], "title": r["title"], "size": human_size(r["size"]),
+        "trackers": json.loads(r["trackers"] or "[]"), "url": r["url"], "sid": r["sid"],
+        "created": r["created"], "score": r["score"], "why": json.loads(r["why"] or "[]"),
+        "downloaded": r["downloaded"], "badges": badges, "video": vi,
+        "audio": [{"ru": is_ru(a), "codec": a["codec"], "ch": a["chl"], "kbps": a["kbps"],
+                   "title": a["title"], "lang": a["lang"]} for a in aud],
+    }
+
+
+def films_view(tab, kind):
+    days = {"week": 7, "month": 30, "top": 30}.get(tab, 7)
+    since = time.time() - days * 86400
+    with db() as c:
+        rels = c.execute("""SELECT r.* FROM releases r JOIN films f ON f.key=r.film_key
+                            WHERE r.hidden=0 AND f.hidden=0 AND f.kind=? AND r.created>=?""",
+                         (kind, since)).fetchall()
+        keys = {r["film_key"] for r in rels}
+        films = {f["key"]: f for f in c.execute(
+            "SELECT * FROM films WHERE key IN (%s)" % ",".join("?" * len(keys)), tuple(keys)).fetchall()} if keys else {}
+    groups = {}
+    for r in rels:
+        groups.setdefault(r["film_key"], []).append(r)
+    out = []
+    for key, rs in groups.items():
+        f = films[key]
+        rs.sort(key=lambda r: (-r["score"], -r["size"]))
+        # одинаковые раздачи с разных трекеров — одна строка
+        seen, uniq = set(), []
+        for r in rs:
+            sig = round(r["size"] / 2**20)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            uniq.append(r)
+        best = uniq[0]
+        total = (f["film_score"] or 0) + best["score"]
+        if kind == "serial" and f["tmdb_done"] and ((f["rating"] or 0) < 7.8 or (f["votes"] or 0) < 500):
+            continue
+        if total < OPT["min_score"] and tab != "month":
+            continue
+        out.append({
+            "key": key, "name": f["name"], "orig": f["orig"], "year": f["year"],
+            "poster": ("/poster/w342" + f["poster"]) if f["poster"] else "",
+            "rating": f["rating"], "votes": f["votes"],
+            "directors": json.loads(f["directors"] or "[]"), "genres": f["genres"],
+            "overview": f["overview"], "collection": f["collection"],
+            "score": total, "why": json.loads(f["why"] or "[]") + json.loads(best["why"] or "[]"),
+            "newest": max(r["created"] for r in rs),
+            "releases": [release_view(r) for r in uniq[:8]],
+        })
+    if tab == "top":
+        out.sort(key=lambda x: -x["score"])
+    else:
+        out.sort(key=lambda x: (-x["newest"]))
+    return out[:150]
+
+
+def poster(path):
+    m = re.fullmatch(r"/poster/(w\d+|original)/([A-Za-z0-9_\-]+\.(?:jpg|png))", path)
+    if not m:
+        return None
+    fn = os.path.join(POSTERS, m[1] + "_" + m[2])
+    if not os.path.exists(fn):
+        req = urllib.request.Request("%s/%s/%s" % (TMDB_IMG, m[1], m[2]), headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = r.read()
+        with open(fn + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(fn + ".tmp", fn)
+    with open(fn, "rb") as f:
+        return f.read()
+
+
+def make_icon(n=180):
+    """Иконка для экрана «Домой»: тёмный фон, янтарная плашка с треугольником «плей»."""
+    bg, acc, dark = (18, 20, 26), (232, 163, 61), (18, 20, 26)
+    rows = []
+    r = n * 0.22
+    for y in range(n):
+        row = bytearray([0])
+        for x in range(n):
+            col = bg
+            cx, cy = x - n / 2, y - n / 2
+            if abs(cx) < n * 0.34 and abs(cy) < n * 0.24:
+                col = acc
+                tx, ty = cx + n * 0.06, cy
+                if tx > -n * 0.09 and abs(ty) < (n * 0.12 - (tx + n * 0.09) * 0.62):
+                    col = dark
+            row += bytes(col) + b"\xff"
+        rows.append(bytes(row))
+    raw = zlib.compress(b"".join(rows), 9)
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 6, 0, 0, 0)) + \
+        chunk(b"IDAT", raw) + chunk(b"IEND", b"")
+
+
+ICON = make_icon()
+MANIFEST = json.dumps({"name": "Витрина", "short_name": "Витрина", "start_url": "/", "display": "standalone",
+                       "background_color": "#121419", "theme_color": "#121419",
+                       "icons": [{"src": "/icon.png", "sizes": "180x180", "type": "image/png"}]},
+                      ensure_ascii=False).encode()
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="application/json; charset=utf-8", cache=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache or "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        qs = dict(urllib.parse.parse_qsl(u.query))
+        try:
+            if u.path in ("/", "/index.html"):
+                return self.send(200, PAGE, "text/html; charset=utf-8")
+            if u.path == "/manifest.webmanifest":
+                return self.send(200, MANIFEST, "application/manifest+json", "max-age=86400")
+            if u.path in ("/icon.png", "/apple-touch-icon.png"):
+                return self.send(200, ICON, "image/png", "max-age=86400")
+            if u.path == "/api/films":
+                return self.send(200, films_view(qs.get("tab", "week"), qs.get("kind", "movie")))
+            if u.path == "/api/status":
+                with db() as c:
+                    n = c.execute("SELECT COUNT(*) n FROM releases").fetchone()["n"]
+                    nf = c.execute("SELECT COUNT(*) n FROM films").fetchone()["n"]
+                return self.send(200, dict(STATUS, releases=n, films=nf, tmdb=bool(OPT["tmdb_api_key"])))
+            if u.path.startswith("/poster/"):
+                data = poster(u.path)
+                if data is None:
+                    return self.send(404, {"error": "not found"})
+                return self.send(200, data, "image/jpeg", "max-age=2592000")
+            return self.send(404, {"error": "not found"})
+        except Exception as e:
+            return self.send(500, {"error": str(e)})
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if u.path == "/api/download":
+                with db() as c:
+                    r = c.execute("SELECT magnet FROM releases WHERE hash=?", (body.get("hash"),)).fetchone()
+                if not r:
+                    return self.send(404, {"error": "раздача не найдена"})
+                res = transmission("torrent-add", {"filename": r["magnet"]})
+                if res.get("result") != "success":
+                    return self.send(502, {"error": res.get("result")})
+                args = res.get("arguments") or {}
+                with LOCK, db() as c:
+                    c.execute("UPDATE releases SET downloaded=1 WHERE hash=?", (body["hash"],))
+                return self.send(200, {"ok": True, "duplicate": "torrent-duplicate" in args})
+            if u.path == "/api/hide":
+                with LOCK, db() as c:
+                    if body.get("film"):
+                        c.execute("UPDATE films SET hidden=1 WHERE key=?", (body["film"],))
+                    if body.get("hash"):
+                        c.execute("UPDATE releases SET hidden=1 WHERE hash=?", (body["hash"],))
+                return self.send(200, {"ok": True})
+            return self.send(404, {"error": "not found"})
+        except Exception as e:
+            return self.send(500, {"error": str(e)})
+
+
+PAGE = r"""<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Витрина">
+<meta name="theme-color" content="#121419">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<title>Витрина</title>
+<style>
+:root{--bg:#121419;--card:#1b1e25;--line:#2a2e37;--text:#eef0f3;--muted:#9aa1ad;--acc:#e8a33d;--acc2:#2b2214;--ok:#4caf7a}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif}
+header{position:sticky;top:0;z-index:5;background:rgba(18,20,25,.92);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+  padding:calc(env(safe-area-inset-top) + 10px) 16px 10px;border-bottom:1px solid var(--line)}
+.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+h1{font-size:22px;margin:0;letter-spacing:-.02em}
+#st{font-size:12px;color:var(--muted);text-align:right}
+.seg{display:flex;background:#22252d;border-radius:10px;padding:2px;gap:2px}
+.seg button{flex:1;border:0;background:none;color:var(--muted);font:600 14px/1 inherit;padding:9px 0;border-radius:8px}
+.seg button.on{background:#3a3f4a;color:var(--text)}
+.row{display:flex;gap:8px;margin-top:8px}
+.row .seg{flex:1}
+main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
+.empty{color:var(--muted);text-align:center;padding:48px 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;margin-bottom:14px;overflow:hidden}
+.head{display:flex;gap:12px;padding:12px}
+.pst{width:96px;height:144px;border-radius:10px;object-fit:cover;background:#262a33;flex:none}
+.meta{min-width:0;flex:1}
+.name{font-weight:700;font-size:17px;line-height:1.25}
+.sub{color:var(--muted);font-size:13px;margin-top:2px}
+.why{margin-top:6px;font-size:12px;color:var(--acc)}
+.badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.b{font-size:11.5px;font-weight:600;padding:3px 7px;border-radius:6px;background:#2a2e37;color:#cfd3da}
+.b.accent{background:var(--acc2);color:var(--acc)}
+.rel{border-top:1px solid var(--line);padding:10px 12px}
+.rel .t{font-size:12.5px;color:var(--muted);word-break:break-word}
+.aud{margin:6px 0 2px;font-size:13px}
+.aud div{display:flex;gap:6px;padding:1px 0}
+.aud .l{flex:none;width:26px;color:var(--muted);font-size:11px;font-weight:700;padding-top:2px}
+.aud .ru{color:var(--text)}
+.aud .other{color:var(--muted)}
+.vid{font-size:12px;color:var(--muted)}
+.acts{display:flex;gap:8px;margin-top:10px}
+.btn{flex:1;border:0;border-radius:11px;padding:12px 0;font:600 15px/1 inherit;color:#fff;background:#3a3f4a}
+.btn.dl{background:var(--acc);color:#1b1306}
+.btn.done{background:#1f3a2b;color:var(--ok)}
+.more{display:block;width:100%;border:0;border-top:1px solid var(--line);background:none;color:var(--acc);
+  font:600 14px/1 inherit;padding:12px}
+.extra{display:none}.extra.open{display:block}
+.ovw{font-size:13px;color:#c3c8d0;margin-top:6px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.sheet{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-end;z-index:20}
+.sheet.on{display:flex}
+.sheet .box{width:100%;background:#1f232b;border-radius:16px 16px 0 0;padding:12px 12px calc(env(safe-area-inset-bottom) + 12px)}
+.sheet button{display:block;width:100%;margin:6px 0;padding:15px;border:0;border-radius:12px;background:#2d323c;color:var(--text);font:600 16px/1 inherit}
+.sheet .cancel{background:none;color:var(--muted)}
+#toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 20px);transform:translateX(-50%);
+  background:#2d323c;color:var(--text);padding:10px 16px;border-radius:12px;font-size:14px;opacity:0;transition:opacity .2s;z-index:30;max-width:90%}
+#toast.on{opacity:1}
+a{color:inherit}
+</style></head>
+<body>
+<header>
+  <div class="top"><h1>Витрина</h1><div id="st"></div></div>
+  <div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button></div>
+  <div class="row"><div class="seg" id="kinds"><button data-v="movie" class="on">Фильмы</button><button data-v="serial">Сериалы</button></div></div>
+</header>
+<main id="list"><div class="empty">Загрузка…</div></main>
+<div class="sheet" id="sheet"><div class="box">
+  <button id="hideFilm">Скрыть фильм совсем</button>
+  <button id="hideRel">Скрыть только эту раздачу</button>
+  <button class="cancel" id="cancel">Отмена</button>
+</div></div>
+<div id="toast"></div>
+<script>
+const S={tab:'week',kind:'movie'};let pend=null;
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function toast(t){const e=document.getElementById('toast');e.textContent=t;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2600)}
+function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
+seg('tabs','tab');seg('kinds','kind');
+function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d+' дн. назад'}
+function audio(a){if(!a.length)return '<div class="aud"><div class="other">дорожки ещё не известны</div></div>';
+  return '<div class="aud">'+a.slice(0,7).map(x=>`<div class="${x.ru?'ru':'other'}"><span class="l">${esc((x.lang||'?').slice(0,3).toUpperCase())}</span><span>${esc(x.codec)} ${esc(x.ch)}${x.kbps?' · '+x.kbps+' кбит/с':''}${x.title?' — '+esc(x.title):''}</span></div>`).join('')+(a.length>7?`<div class="other"><span class="l"></span><span>ещё ${a.length-7}…</span></div>`:'')+'</div>'}
+function rel(f,r){
+  const v=r.video||{};const vid=[v.codec,v.avg_mbps?('~'+v.avg_mbps+' Мбит/с'):'',v.minutes?(v.minutes+' мин'):''].filter(Boolean).join(' · ');
+  return `<div class="rel">
+   <div class="badges">${r.badges.map(b=>`<span class="b ${b[0]}">${esc(b[1])}</span>`).join('')}<span class="b">${esc(r.size)}</span></div>
+   ${audio(r.audio)}
+   ${vid?`<div class="vid">${esc(vid)}</div>`:''}
+   <div class="t">${esc(r.trackers.join(', '))} · ${ago(r.created)} · сидов ${r.sid} · <a href="${esc(r.url)}" target="_blank">${esc(r.title)}</a></div>
+   <div class="acts"><button class="btn dl ${r.downloaded?'done':''}" data-dl="${r.hash}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>
+   <button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button></div></div>`}
+function card(f){
+  const [best,...rest]=f.releases;
+  const sub=[f.orig&&f.orig!==f.name?f.orig:'',f.year||'',f.rating?('★ '+f.rating.toFixed(1)):'',f.directors.slice(0,2).join(', ')].filter(Boolean).join(' · ');
+  return `<article class="card">
+   <div class="head">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="">`:'<div class="pst"></div>'}
+   <div class="meta"><div class="name">${esc(f.name)}</div><div class="sub">${esc(sub)}</div>
+   ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
+   ${f.overview?`<div class="ovw">${esc(f.overview)}</div>`:''}</div></div>
+   ${rel(f,best)}
+   ${rest.length?`<button class="more" data-more>Ещё ${rest.length} ${rest.length==1?'раздача':rest.length<5?'раздачи':'раздач'}</button><div class="extra">${rest.map(r=>rel(f,r)).join('')}</div>`:''}
+  </article>`}
+async function load(){
+  const L=document.getElementById('list');
+  try{const r=await fetch(`/api/films?tab=${S.tab}&kind=${S.kind}`);const d=await r.json();
+    L.innerHTML=d.length?d.map(card).join(''):'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>';
+  }catch(e){L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
+  status()}
+async function status(){try{const s=await (await fetch('/api/status')).json();
+  document.getElementById('st').innerHTML=(s.syncing?'обновляю…':s.last_sync?('обновлено '+new Date(s.last_sync*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})):'')+
+  (s.last_error?'<br><span style="color:#e06c6c">'+esc(s.last_error)+'</span>':'')}catch(e){}}
+document.addEventListener('click',async e=>{
+  const t=e.target;
+  if(t.dataset.more!==undefined){const x=t.nextElementSibling;t._l=t._l||t.textContent;x.classList.toggle('open');t.textContent=x.classList.contains('open')?'Свернуть':t._l;return}
+  if(t.dataset.dl){if(t.classList.contains('done'))return;t.disabled=true;t.textContent='Отправляю…';
+    try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({hash:t.dataset.dl})});const d=await r.json();
+      if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено в Transmission на роутере')}
+    catch(err){t.disabled=false;t.textContent='Скачать';toast('Не получилось: '+err.message)}return}
+  if(t.dataset.hide){pend={hash:t.dataset.hide,film:t.dataset.film,el:t.closest('.card'),rel:t.closest('.rel')};document.getElementById('sheet').classList.add('on')}});
+async function hide(body,el){document.getElementById('sheet').classList.remove('on');
+  await fetch('/api/hide',{method:'POST',body:JSON.stringify(body)});el.remove();toast('Скрыто')}
+document.getElementById('hideFilm').onclick=()=>hide({film:pend.film},pend.el);
+document.getElementById('hideRel').onclick=()=>{const card=pend.el,relEl=pend.rel;hide({hash:pend.hash},relEl);
+  setTimeout(()=>{if(!card.querySelector('.rel'))card.remove()},50)};
+document.getElementById('cancel').onclick=()=>document.getElementById('sheet').classList.remove('on');
+document.getElementById('sheet').onclick=e=>{if(e.target.id==='sheet')e.target.classList.remove('on')};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
+load();setInterval(status,30000);
+</script></body></html>"""
+
+
+def main():
+    init_db()
+    log("Витрина: JacRed %s, Transmission %s, TMDB %s" % (
+        OPT["jacred_url"], OPT["transmission_url"], "ключ есть" if OPT["tmdb_api_key"] else "БЕЗ КЛЮЧА"))
+    threading.Thread(target=worker, daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

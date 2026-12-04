@@ -1,0 +1,100 @@
+name: Витрина
+version: "0.1.0"
+slug: vitrina
+description: Новинки в коллекционном качестве из JacRed с постерами TMDB и кнопкой «Скачать» в Transmission на роутере.
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+init: false
+ports:
+  8099/tcp: 8099
+ports_description:
+  8099/tcp: Витрина (открывать на iPhone и добавить на экран «Домой»)
+webui: "http://[HOST]:[PORT:8099]/"
+options:
+  jacred_url: http://192.168.1.117:9117
+  transmission_url: http://192.168.1.1:8090/transmission/rpc
+  transmission_user: vitrina
+  transmission_password: ""
+  tmdb_api_key: ""
+  lookback_days: 45
+  poll_minutes: 30
+  min_score: 25
+  directors:
+    - Christopher Nolan
+    - Denis Villeneuve
+    - Steven Spielberg
+    - Ridley Scott
+    - James Cameron
+    - Quentin Tarantino
+    - Guillermo del Toro
+  actors:
+    - Tom Cruise
+    - Leonardo DiCaprio
+    - Brad Pitt
+  franchises:
+    - Star Wars
+    - Звёздные войны
+    - Lord of the Rings
+    - Властелин колец
+    - Hobbit
+    - Хоббит
+    - Harry Potter
+    - Гарри Поттер
+    - Fantastic Beasts
+    - Фантастические твари
+    - James Bond
+    - Джеймс Бонд
+    - Mission: Impossible
+    - Миссия невыполнима
+    - Avengers
+    - Мстители
+    - Iron Man
+    - Железный человек
+    - Deadpool
+    - Дэдпул
+    - Pirates of the Caribbean
+    - Пираты Карибского моря
+    - Back to the Future
+    - Назад в будущее
+    - Dune
+    - Дюна
+    - Top Gun
+    - Топ Ган
+  studios:
+    - Red Head Sound
+    - LostFilm
+  authors:
+    - krat11
+    - DaTmoSX
+    - shepp2003
+    - hlebNyamNyam
+    - mihailalex
+    - Vladi141073
+    - seleZen
+    - селезень
+    - Нечипорук
+    - Wild_Cat
+    - iP27
+    - DVT
+schema:
+  jacred_url: url
+  transmission_url: url
+  transmission_user: str
+  transmission_password: password
+  tmdb_api_key: password
+  lookback_days: int(7,120)
+  poll_minutes: int(5,360)
+  min_score: int(0,200)
+  directors:
+    - str
+  actors:
+    - str
+  franchises:
+    - str
+  studios:
+    - str
+  authors:
+    - str
