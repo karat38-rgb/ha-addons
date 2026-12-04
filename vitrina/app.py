@@ -230,7 +230,7 @@ def classify(t, ff):
         "rip": bool(re.search(r"rip\b|bdrip|webrip|hdrip|dvdrip", title, re.I)) and not re.search(r"remux", title, re.I),
         "dv": bool(re.search(r"dolby vision|\bdv\b|dovi", title, re.I)),
         "hdr": (t.get("videotype") == "hdr") or bool(re.search(r"hdr", title, re.I)),
-        "ru_atmos": any(a["raw"] == "truehd" and a["ch"] >= 8 for a in ru) or any(a["atmos"] for a in ru),
+        "ru_atmos": any(a["raw"] == "truehd" and (a["ch"] >= 8 or a["atmos"]) for a in ru) or any(a["dtsx"] for a in ru),
         "ru_lossless": bool(ru_lossless),
         "ru_51": any(a["ch"] >= 6 for a in ru),
         "dub": ("Дубляж" in voices) or any(re.search(r"dub|дубл|\bд\b", a["title"], re.I) for a in ru)
@@ -548,7 +548,7 @@ def enrich():
     while True:
         with db() as c:
             todo = c.execute("""SELECT * FROM films WHERE tmdb_done=0 AND hidden=0 AND key IN
-                                (SELECT film_key FROM releases WHERE created>=?) LIMIT 100""",
+                                (SELECT film_key FROM releases WHERE created>=? OR ra>=3) LIMIT 100""",
                              (time.time() - OPT["lookback_days"] * 86400,)).fetchall()
         if not todo or not enrich_batch(todo):
             return
@@ -746,10 +746,10 @@ def release_view(r):
     aud.sort(key=lambda a: (not is_ru(a), -(a["ch"] or 0)))
     badges = []
     if fl["ru_atmos"]:
-        top = [a for a in aud if is_ru(a) and (a["atmos"] or (a["raw"] == "truehd" and a["ch"] >= 8))]
+        top = [a for a in aud if is_ru(a) and (a["dtsx"] or (a["raw"] == "truehd" and (a["atmos"] or a["ch"] >= 8)))]
         sure = any(a["lang"] in ("rus", "ru") for a in top)     # язык указан в файле, а не угадан по названию
         badges.append(["accent", ("RU " if sure or not top else "RU? ") +
-                       ("Atmos" if any(a["atmos"] for a in top) else "TrueHD 7.1")])
+                       ("Atmos" if any(a["atmos"] for a in top) else "DTS:X" if any(a["dtsx"] for a in top) else "TrueHD 7.1")])
     if r["quality"] >= 2160:
         badges.append(["", "2160p" + (" DV" if fl["dv"] else (" HDR" if fl["hdr"] else ""))])
     else:
@@ -781,7 +781,8 @@ def res_level(h):
 
 def audio_rank(a):
     raw, title = a["raw"], a["title"]
-    if a["atmos"] or a["dtsx"] or (raw == "truehd" and a["ch"] >= 8):
+    # Atmos поверх сжатого DD+ (веб-раздачи) — не TrueHD: считаем обычным многоканальным
+    if a["dtsx"] or (raw == "truehd" and (a["atmos"] or a["ch"] >= 8)):
         return 4
     lossless = raw in ("truehd", "flac", "mlp") or raw.startswith("pcm") or \
         (raw == "dts" and (re.search(r"MA|HD|X", a.get("profile") or "") or re.search(r"\bMA\b|DTS-HD", title, re.I)
@@ -791,7 +792,7 @@ def audio_rank(a):
     return 2 if a["ch"] >= 6 else 1
 
 
-def main_ru_track(aud):
+def main_ru_track(aud, rel_title=""):
     """Русская дорожка, по которой судим о звуке: дубляж, если есть; иначе многоголосый; иначе любая русская.
     Авторские и двухголосые переводы не перебивают дубляж, даже если они без потерь."""
     ru = [a for a in aud if is_ru(a)]
@@ -800,7 +801,17 @@ def main_ru_track(aud):
     pool, kind = (dub, "дубляж") if dub else (mvo, "многоголосый") if mvo else (ru, "")
     if not pool:
         return None, ""
-    return max(pool, key=lambda a: (audio_rank(a), a["ch"], a["kbps"] or 0)), kind
+    tr = max(pool, key=lambda a: (audio_rank(a), a["ch"], a["kbps"] or 0))
+    if not kind:
+        t = tr["title"]
+        kind = "двухголосый" if re.search(r"dvo|двухгол|\bПД\b", t, re.I) else \
+            "одноголосый" if re.search(r"avo|\bvo\b|авторск|одноголос|\bАП\b|\bЛО\b|goblin|гоблин|пучков", t, re.I) else ""
+    if not kind and not any(a["title"] for a in ru):
+        # у русских дорожек нет подписей — тип перевода берём из названия раздачи
+        kind = "дубляж" if re.search(r"\bДБ\b|дубляж|\bDub\b", rel_title, re.I) else \
+            "многоголосый" if re.search(r"\bПМ\b|\bMVO\b", rel_title) else \
+            "одноголосый" if re.search(r"\bАП\b|\bAVO\b", rel_title) else ""
+    return tr, kind
 
 
 def track_name(a):
@@ -816,7 +827,7 @@ def track_name(a):
 
 def rank_tf(t, fl):
     v = 10 * res_level(t.get("quality") or 0) + (2 if fl["dv"] else 1 if fl["hdr"] else 0) + (1 if fl["remux"] else 0)
-    tr, _ = main_ru_track(fl["aud"])
+    tr, _ = main_ru_track(fl["aud"], t.get("title") or "")
     # дорожки неизвестны — считаем скромно: дубляж/многоголосый как обычный многоканальный
     a = audio_rank(tr) if tr else (2 if fl["dub"] or fl["mvo"] else 0)
     return v, a
@@ -922,7 +933,7 @@ def release_label(r):
          "videotype": r["videotype"], "size": r["size"]}
     fl = classify(t, json.loads(r["ffprobe"] or "[]"))
     v, a = release_rank(r)
-    tr, kind = main_ru_track(fl["aud"])
+    tr, kind = main_ru_track(fl["aud"], r["title"] or "")
     snd = ("%s %s" % (kind, track_name(tr))).strip() if tr else \
         {4: "Atmos/DTS:X", 3: "без потерь", 2: "5.1", 1: "стерео", 0: "?"}[a]
     return "%s%s%s, RUS %s" % ({3: "4K", 2: "1080p", 1: "720p"}.get(res_level(r["quality"] or 0), "SD"),
@@ -1399,6 +1410,59 @@ def person_card(keys, kind, year, x, have):
     }
 
 
+def sound_view(level, sort, kind):
+    """Все фильмы (за всё время) с русским дубляжом/многоголосым не хуже уровня: 4 — Atmos/DTS:X, 3 — без потерь."""
+    with db() as c:
+        rows = c.execute("""SELECT r.film_key, r.year, r.ra, r.rv, r.size, r.sid, r.hash, r.title, r.voices, r.quality,
+                                   r.videotype, r.ffprobe, r.score, r.episodes, r.seasons
+                            FROM releases r JOIN films f ON f.key=r.film_key
+                            WHERE r.ra>=? AND r.hidden=0 AND f.hidden=0 AND f.kind=?""", (level, kind)).fetchall()
+        keys = {r["film_key"] for r in rows}
+        films = {f["key"]: f for f in c.execute("SELECT * FROM films WHERE key IN (%s)" % ",".join("?" * len(keys)),
+                                                   tuple(keys))} if keys else {}
+    lib = library()
+    groups = {}
+    for r in rows:
+        f = films[r["film_key"]]
+        if kind == "movie" and f["year"] and r["year"] and abs(r["year"] - f["year"]) > 1:
+            continue
+        groups.setdefault(r["film_key"], []).append(r)
+    out = []
+    for key, rs in groups.items():
+        f = films[key]
+        if film_rejected(f, kind):
+            continue
+        have = owned(f, lib) if kind == "movie" else []
+        if have:
+            sizes = [h["gb"] * 2**30 for h in have if h.get("gb")]
+            hv, ha = max(h["v"] for h in have), max(h["a"] for h in have)
+            rs = [r for r in rs if not any(abs(r["size"] - sz) <= max(0.15 * 2**30, sz * 0.003) for sz in sizes)
+                  and r["rv"] >= hv and r["ra"] >= ha and (r["rv"], r["ra"]) != (hv, ha)]
+            if not rs:
+                continue
+        best = max(rs, key=lambda r: (r["ra"], r["rv"], 1 if (r["sid"] or 0) > 0 else 0, r["size"]))
+        out.append({"key": key, "year": f["year"] or 0, "title": f["name"], "orig": f["orig"] if f["orig"] != f["name"] else "",
+                    "rating": round(f["rating"], 1) if f["rating"] and (f["votes"] or 0) >= 20 else None,
+                    "votes": f["votes"] or 0, "rel": release_label(best).replace(", RUS ", " · "),
+                    "have": [h.get("label") for h in have][:2], "kind": kind})
+    if sort == "year":
+        out.sort(key=lambda x: (-x["year"], -(x["rating"] or 0)))
+    else:
+        out.sort(key=lambda x: (-(x["rating"] or 0), -x["votes"]))
+    return out
+
+
+def film_card(key):
+    with db() as c:
+        f = c.execute("SELECT * FROM films WHERE key=?", (key,)).fetchone()
+    if not f:
+        return None
+    x = {"title": f["name"], "overview": f["overview"], "vote_average": f["rating"], "vote_count": f["votes"],
+         "poster_path": f["poster"]}
+    have = owned(f, library()) if f["kind"] == "movie" else []
+    return person_card({key}, f["kind"], f["year"] or 0, x, have)
+
+
 def poster(path):
     m = re.fullmatch(r"/poster/(w\d+|original)/([A-Za-z0-9_\-]+\.(?:jpg|png))", path)
     if not m:
@@ -1477,6 +1541,10 @@ class H(BaseHTTPRequestHandler):
                 if qs.get("tab") == "dl":
                     return self.send(200, downloads_view())
                 return self.send(200, films_view(qs.get("tab", "week"), qs.get("kind", "movie")))
+            if u.path == "/api/sound":
+                return self.send(200, sound_view(int(qs.get("level") or 4), qs.get("sort", "rating"), qs.get("kind", "movie")))
+            if u.path == "/api/card":
+                return self.send(200, film_card(qs.get("key") or "") or {"error": "нет раздач"})
             if u.path == "/api/audit":
                 return self.send(200, audit(int(qs.get("days") or 45)))
             if u.path == "/api/person":
@@ -1583,7 +1651,8 @@ header{position:sticky;top:0;z-index:5;background:rgba(18,20,25,.92);-webkit-bac
 h1{font-size:22px;margin:0;letter-spacing:-.02em}
 #st{font-size:12px;color:var(--muted);text-align:right}
 .seg{display:flex;background:#22252d;border-radius:10px;padding:2px;gap:2px}
-.seg button{flex:1;border:0;background:none;color:var(--muted);font:600 14px/1 inherit;padding:9px 0;border-radius:8px}
+.seg button{flex:1;border:0;background:none;color:var(--muted);font:600 14px/1 inherit;padding:9px 0;border-radius:8px;white-space:nowrap}
+#tabs button{font-size:13px}
 .seg button.on{background:#3a3f4a;color:var(--text)}
 .row{display:flex;gap:8px;margin-top:8px}
 .row .seg{flex:1}
@@ -1668,8 +1737,10 @@ a{color:inherit}
 <body>
 <header>
   <div class="top"><h1>Витрина</h1><div id="st"></div></div>
-  <div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button><button data-v="dl">Загрузки</button></div>
+  <div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button><button data-v="snd">Звук</button><button data-v="dl">Загрузки</button></div>
   <div class="row" id="kindrow"><div class="seg" id="kinds"><button data-v="movie" class="on">Фильмы</button><button data-v="serial">Сериалы</button></div></div>
+  <div class="row" id="sndrow" style="display:none"><div class="seg" id="lvl"><button data-v="4" class="on">Atmos / DTS:X</button><button data-v="3">Без потерь+</button></div>
+    <div class="seg" id="srt" style="flex:.7"><button data-v="rating" class="on">★</button><button data-v="year">Год</button></div></div>
 </header>
 <main id="list"><div class="empty">Загрузка…</div></main>
 <div class="sheet" id="sheet"><div class="box">
@@ -1679,12 +1750,12 @@ a{color:inherit}
 </div></div>
 <div id="toast"></div>
 <script>
-const S={tab:'week',kind:'movie'};let pend=null;
+const S={tab:'week',kind:'movie',lvl:'4',srt:'rating'};let pend=null;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(t){const e=document.getElementById('toast');e.textContent=t;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2600)}
 function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
-seg('tabs','tab');seg('kinds','kind');
+seg('tabs','tab');seg('kinds','kind');seg('lvl','lvl');seg('srt','srt');
 function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d<60?d+' дн. назад':d<730?Math.round(d/30.4)+' мес. назад':Math.floor(d/365)+' г. назад'}
 function audio(a){if(!a.length)return '<div class="aud"><div class="other">дорожки ещё не известны</div></div>';
   return '<div class="aud">'+a.slice(0,7).map(x=>`<div class="${x.ru?'ru':'other'}"><span class="l">${esc((x.lang||'?').slice(0,3).toUpperCase())}</span><span>${esc(x.codec)} ${esc(x.ch)}${x.kbps?' · '+x.kbps+' кбит/с':''}${x.title?' — '+esc(x.title):''}</span></div>`).join('')+(a.length>7?`<div class="other"><span class="l"></span><span>ещё ${a.length-7}…</span></div>`:'')+'</div>'}
@@ -1754,6 +1825,15 @@ function card(f){
 async function load(){
   const L=document.getElementById('list');
   document.getElementById('kindrow').style.display=S.tab==='dl'?'none':'';
+  document.getElementById('sndrow').style.display=S.tab==='snd'?'':'none';
+  if(S.tab==='snd'){L.innerHTML='<div class="empty">Загрузка…</div>';
+    try{const d=await (await fetch(`/api/sound?level=${S.lvl}&sort=${S.srt}&kind=${S.kind}`)).json();
+      L.innerHTML=d.length?`<div class="sub" style="padding:0 4px 6px">${d.length} ${S.kind==='serial'?'сериалов':'фильмов'}</div>`+d.map(r=>`<div class="prow has" data-skey="${esc(r.key)}">
+        <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
+        <div class="rl">${esc(r.rel)}</div>${r.have&&r.have.length?`<div class="hv">У вас есть: ${esc(r.have.join('; '))}</div>`:''}</div><div class="pcard" hidden></div>`).join('')
+        :'<div class="empty">Ничего не нашлось</div>'}
+    catch(e){L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
+    return status()}
   try{const r=await fetch(`/api/films?tab=${S.tab}&kind=${S.kind}`);const d=await r.json();
     L.innerHTML=d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>');
   }catch(e){L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
@@ -1768,6 +1848,11 @@ document.addEventListener('click',async e=>{
   if(t.dataset.back!==undefined){history.back();return}
   if(t.dataset.close!==undefined){history.go(-PV.length);return}
   if(t.dataset.pf){const L=pvTop();L.only=t.dataset.pf==='rel';t.parentNode.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b===t));renderRows(L);return}
+  const sr=t.closest&&t.closest('[data-skey]');
+  if(sr){const box=sr.nextElementSibling;if(!box.innerHTML){box.hidden=false;box.innerHTML='<div class="empty">Загрузка…</div>';
+      const d=await (await fetch('/api/card?key='+encodeURIComponent(sr.dataset.skey))).json();
+      box.innerHTML=d.error?'<div class="empty">'+esc(d.error)+'</div>':card(d);return}
+    box.hidden=!box.hidden;return}
   const pr=t.closest&&t.closest('.prow.has');
   if(pr&&!t.closest('.pcard')){const L=pvTop(),i=pr.dataset.row,box=L.el.querySelector(`[data-pc="${i}"]`);
     if(!box.innerHTML)box.innerHTML=card(L.rows[i].card);box.hidden=!box.hidden;return}
@@ -1787,7 +1872,7 @@ document.getElementById('hideRel').onclick=()=>{const card=pend.el,relEl=pend.re
   setTimeout(()=>{if(!card.querySelector('.rel'))card.remove()},50)};
 document.getElementById('cancel').onclick=()=>document.getElementById('sheet').classList.remove('on');
 document.getElementById('sheet').onclick=e=>{if(e.target.id==='sheet')e.target.classList.remove('on')};
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!PV.length)load()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!PV.length&&S.tab!=='snd')load()});
 load();setInterval(status,30000);setInterval(()=>{if(S.tab==='dl'&&!document.hidden)load()},20000);
 </script></body></html>"""
 
