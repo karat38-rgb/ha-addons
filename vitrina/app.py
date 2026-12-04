@@ -990,7 +990,7 @@ def films_view(tab, kind):
                 v["tag"] = ""
             if have:
                 rv_, ra_ = release_rank(r)
-                better = [w for w, ok in (("видео", rv_ > hv), ("звук", ra_ > ha)) if ok]
+                better = [w for w, ok in (("видео", rv_ > hv), ("звуку", ra_ > ha)) if ok]
                 v["vs"] = "Эта: %s — лучше вашей по %s" % (release_label(r), " и ".join(better)) if better else \
                     "Эта: %s — не лучше вашей" % release_label(r)
             if kind == "serial":
