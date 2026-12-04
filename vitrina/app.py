@@ -809,7 +809,7 @@ def dl_state(t):
     """Понятное состояние загрузки и признак «что-то не так»."""
     if t is None:
         return "Нет в Transmission (удалена?)", True, False
-    if t.get("error"):
+    if t.get("error") == 3:     # 1–2 — временные сбои трекера, загрузка от них не встаёт
         return "Ошибка: " + (t.get("errorString") or "неизвестная"), True, False
     pct = int((t.get("percentDone") or 0) * 100)
     if (t.get("percentDone") or 0) >= 1:
