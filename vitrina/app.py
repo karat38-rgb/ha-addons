@@ -1426,6 +1426,12 @@ def sound_view(level, sort, kind):
         f = films[r["film_key"]]
         if kind == "movie" and f["year"] and r["year"] and abs(r["year"] - f["year"]) > 1:
             continue
+        # во вкладке «Звук» считаем только дубляж и профессиональный многоголосый
+        t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"), "quality": r["quality"],
+             "videotype": r["videotype"], "size": r["size"]}
+        tr, tkind = main_ru_track(classify(t, json.loads(r["ffprobe"] or "[]"))["aud"], r["title"] or "")
+        if not tr or tkind not in ("дубляж", "многоголосый") or audio_rank(tr) < level:
+            continue
         groups.setdefault(r["film_key"], []).append(r)
     out = []
     for key, rs in groups.items():
