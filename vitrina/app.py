@@ -729,11 +729,34 @@ def audio_rank(a):
     return 2 if a["ch"] >= 6 else 1
 
 
+def main_ru_track(aud):
+    """Русская дорожка, по которой судим о звуке: дубляж, если есть; иначе многоголосый; иначе любая русская.
+    Авторские и двухголосые переводы не перебивают дубляж, даже если они без потерь."""
+    ru = [a for a in aud if is_ru(a)]
+    dub = [a for a in ru if re.search(r"dub|дубл|\bD\b", a["title"], re.I)]
+    mvo = [a for a in ru if re.search(r"mvo|многогол|\bП?М\b", a["title"], re.I)]
+    pool, kind = (dub, "дубляж") if dub else (mvo, "многоголосый") if mvo else (ru, "")
+    if not pool:
+        return None, ""
+    return max(pool, key=lambda a: (audio_rank(a), a["ch"], a["kbps"] or 0)), kind
+
+
+def track_name(a):
+    raw = a["raw"]
+    if a["dtsx"]:
+        return "DTS:X"
+    if a["atmos"] or (raw == "truehd" and a["ch"] >= 8):
+        return "TrueHD Atmos" if raw == "truehd" else a["codec"] + " Atmos"
+    if raw == "dts" and audio_rank(a) == 3:
+        return "DTS-HD MA " + a["chl"]
+    return "%s %s" % (a["codec"], a["chl"])
+
+
 def rank_tf(t, fl):
     v = 10 * res_level(t.get("quality") or 0) + (2 if fl["dv"] else 1 if fl["hdr"] else 0) + (1 if fl["remux"] else 0)
-    ru = [audio_rank(a) for a in fl["aud"] if is_ru(a)]
+    tr, _ = main_ru_track(fl["aud"])
     # дорожки неизвестны — считаем скромно: дубляж/многоголосый как обычный многоканальный
-    a = max(ru) if ru else (2 if fl["dub"] or fl["mvo"] else 0)
+    a = audio_rank(tr) if tr else (2 if fl["dub"] or fl["mvo"] else 0)
     return v, a
 
 
@@ -837,9 +860,11 @@ def release_label(r):
          "videotype": r["videotype"], "size": r["size"]}
     fl = classify(t, json.loads(r["ffprobe"] or "[]"))
     v, a = release_rank(r)
+    tr, kind = main_ru_track(fl["aud"])
+    snd = ("%s %s" % (kind, track_name(tr))).strip() if tr else \
+        {4: "Atmos/DTS:X", 3: "без потерь", 2: "5.1", 1: "стерео", 0: "?"}[a]
     return "%s%s%s, RUS %s" % ({3: "4K", 2: "1080p", 1: "720p"}.get(res_level(r["quality"] or 0), "SD"),
-                               " DV" if fl["dv"] else " HDR" if fl["hdr"] else "", " Remux" if fl["remux"] else "",
-                               {4: "Atmos/DTS:X", 3: "без потерь", 2: "5.1", 1: "стерео", 0: "?"}[a])
+                               " DV" if fl["dv"] else " HDR" if fl["hdr"] else "", " Remux" if fl["remux"] else "", snd)
 
 
 def torrents_status():
@@ -1059,6 +1084,9 @@ def films_view(tab, kind):
                 continue           # этот сезон уже скачан
         have = (owned(f, lib) + dl_have.get(key, [])) if kind == "movie" else []
         if have:
+            # раздача того же размера, что ваш файл, — это он и есть
+            sizes = [x["gb"] * 2**30 for x in have if x.get("gb")]
+            rs = [r for r in rs if not any(abs(r["size"] - sz) <= max(0.15 * 2**30, sz * 0.003) for sz in sizes)]
             hv = max(x["v"] for x in have)
             ha = max(x["a"] for x in have)
             rs = [r for r in rs if release_rank(r)[0] >= hv and release_rank(r)[1] >= ha and release_rank(r) != (hv, ha)]
@@ -1096,8 +1124,10 @@ def films_view(tab, kind):
             if have:
                 rv_, ra_ = release_rank(r)
                 better = [w for w, ok in (("видео", rv_ > hv), ("звуку", ra_ > ha)) if ok]
-                v["vs"] = "Эта: %s — лучше вашей по %s" % (release_label(r), " и ".join(better)) if better else \
-                    "Эта: %s — не лучше вашей" % release_label(r)
+                worse = [w for w, ok in (("видео", rv_ < hv), ("звуку", ra_ < ha)) if ok]
+                v["vs"] = "Эта: %s — %s" % (release_label(r), "; ".join(
+                    (["лучше вашей по " + " и ".join(better)] if better else []) +
+                    (["хуже по " + " и ".join(worse)] if worse else [])) or "как ваша")
             if kind == "serial":
                 ss = json.loads(r["seasons"] or "[]")
                 ep = json.loads(r["episodes"] or "null")
