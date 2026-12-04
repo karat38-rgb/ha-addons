@@ -200,8 +200,21 @@ def video_info(ff, size):
     return info
 
 
+NOT_RU_WORDS = re.compile(r"оригинал|английск|комментар|украин|\bукр|китайск|корейск|японск|французск|немецк|"
+                          r"испанск|итальянск|казахск|english|original|commentary|ukr", re.I)
+
+
 def is_ru(t):
-    return t["lang"] in ("rus", "ru") or bool(re.search(r"[а-яё]", t["title"], re.I))
+    """Русская ли дорожка. Указанному языку верим; по русским буквам в названии судим, только если язык не указан
+    (на трекерах английские дорожки часто подписаны «Оригинал»/«Английский», а украинские — «Дубляж»)."""
+    lang = (t.get("lang") or "").lower()
+    if lang in ("rus", "ru"):
+        return True
+    if lang and lang not in ("und", "unk", "mul", "zxx"):
+        return False
+    title = t.get("title") or ""
+    return bool(re.search(r"[а-яё]", title, re.I)) and not re.search(r"[іїєґ]", title, re.I) \
+        and not NOT_RU_WORDS.search(title)
 
 
 def classify(t, ff):
@@ -733,7 +746,10 @@ def release_view(r):
     aud.sort(key=lambda a: (not is_ru(a), -(a["ch"] or 0)))
     badges = []
     if fl["ru_atmos"]:
-        badges.append(["accent", "RU " + ("Atmos" if any(a["atmos"] for a in aud if is_ru(a)) else "TrueHD 7.1")])
+        top = [a for a in aud if is_ru(a) and (a["atmos"] or (a["raw"] == "truehd" and a["ch"] >= 8))]
+        sure = any(a["lang"] in ("rus", "ru") for a in top)     # язык указан в файле, а не угадан по названию
+        badges.append(["accent", ("RU " if sure or not top else "RU? ") +
+                       ("Atmos" if any(a["atmos"] for a in top) else "TrueHD 7.1")])
     if r["quality"] >= 2160:
         badges.append(["", "2160p" + (" DV" if fl["dv"] else (" HDR" if fl["hdr"] else ""))])
     else:
@@ -1207,6 +1223,35 @@ def films_view(tab, kind):
     return out[:150]
 
 
+# ---------------------------------------------------------------- самопроверка
+def audit(days=45):
+    """Противоречия в разборе дорожек у свежих раздач: чтобы ловить ложные «RU TrueHD» и упущенный русский звук."""
+    since = time.time() - days * 86400
+    with db() as c:
+        rows = c.execute("""SELECT r.hash, r.title, r.voices, r.quality, r.videotype, r.size, r.ffprobe, f.name
+                            FROM releases r JOIN films f ON f.key=r.film_key WHERE r.created>=?""", (since,)).fetchall()
+    out = []
+    for r in rows:
+        ff = json.loads(r["ffprobe"] or "[]")
+        if not ff:
+            continue
+        t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"), "quality": r["quality"],
+             "videotype": r["videotype"], "size": r["size"]}
+        fl = classify(t, ff)
+        probs = []
+        for a in fl["aud"]:
+            if a["lang"] in ("rus", "ru") and NOT_RU_WORDS.search(a["title"]):
+                probs.append("дорожка помечена русской, но названа «%s»" % a["title"])
+            if is_ru(a) and a["lang"] not in ("rus", "ru") and (a["raw"] == "truehd" or a["atmos"] or a["dtsx"]):
+                probs.append("русский язык угадан по названию: %s %s «%s»" % (a["codec"], a["chl"], a["title"]))
+        if re.search(r"rus\s*atmos|русск\w*\s+atmos|RU\s*TrueHD", r["title"], re.I) and not fl["ru_atmos"]:
+            probs.append("в названии раздачи есть русский Atmos/TrueHD, а в дорожках не нашёлся")
+        if probs:
+            out.append({"film": r["name"], "title": r["title"], "hash": r["hash"], "problems": probs,
+                        "audio": [(a["lang"], a["codec"], a["chl"], a["title"]) for a in fl["aud"]]})
+    return out
+
+
 # ---------------------------------------------------------------- фильмография человека
 PERSON_CACHE = {}
 INDEX = {"ts": 0}
@@ -1432,6 +1477,8 @@ class H(BaseHTTPRequestHandler):
                 if qs.get("tab") == "dl":
                     return self.send(200, downloads_view())
                 return self.send(200, films_view(qs.get("tab", "week"), qs.get("kind", "movie")))
+            if u.path == "/api/audit":
+                return self.send(200, audit(int(qs.get("days") or 45)))
             if u.path == "/api/person":
                 return self.send(200, person_view(int(qs.get("id") or 0)))
             if u.path == "/api/hidden":
