@@ -79,7 +79,15 @@ def init_db():
         CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
         CREATE TABLE IF NOT EXISTS hide_log(
           id INTEGER PRIMARY KEY, ts REAL, what TEXT, film_key TEXT, hash TEXT, film TEXT, rel TEXT);
+        CREATE TABLE IF NOT EXISTS hidden_seasons(film_key TEXT, season INT, ts REAL, PRIMARY KEY(film_key, season));
+        CREATE TABLE IF NOT EXISTS tv_seasons(tmdb_id INT, season INT, episodes INT, name TEXT, overview TEXT,
+          air TEXT, ts REAL, PRIMARY KEY(tmdb_id, season));
         """)
+        for col in ("seasons TEXT", "episodes TEXT", "year INT", "rv INT", "ra INT"):
+            try:
+                c.execute("ALTER TABLE releases ADD COLUMN " + col)
+            except sqlite3.OperationalError:
+                pass
 
 
 def state_get(k, default=None):
@@ -258,6 +266,53 @@ def release_score(t, f):
     return s, why
 
 
+def parse_seasons(t):
+    """Номера сезонов раздачи: из поля JacRed, иначе из названия."""
+    ss = [int(x) for x in (t.get("seasons") or []) if str(x).isdigit() and 0 < int(x) < 100]
+    if ss:
+        return sorted(set(ss))
+    title = t.get("title") or ""
+    for rx in (r"(\d{1,2})\s*[-–]\s*(\d{1,2})\s*сезон", r"(\d{1,2})\s*сезон()",
+               r"сезон[ыа]?\s*:?\s*(\d{1,2})(?:\s*[-–]\s*(\d{1,2})(?!\s*сери))?", r"\bS(\d{1,2})(?:E\d+)?(?:\s*[-–]\s*S(\d{1,2}))?\b",
+               r"season\s*(\d{1,2})(?:\s*[-–]\s*(\d{1,2}))?", r"\b(\d{1,2})x\d{1,3}()"):
+        m = re.search(rx, title, re.I)
+        if m:
+            a = int(m[1]); b = int(m[2]) if m[2] else a
+            if 0 < a <= b < 100:
+                return list(range(a, b + 1))
+    return []
+
+
+def parse_episodes(title):
+    """Серии в раздаче: (с, по, всего) или None."""
+    for rx in (r"сери[ияй]\s*:?\s*(\d+)\s*[-–]\s*(\d+)\s*из\s*(\d+)", r"(\d+)\s*[-–]\s*(\d+)\s*сери[ияй]\s*из\s*(\d+)",
+               r"сери[ия]\s*(\d+)()\s*из\s*(\d+)", r"(\d+)()\s*сери[яи]\s*из\s*(\d+)"):
+        m = re.search(rx, title or "", re.I)
+        if m:
+            a = int(m[1]); b = int(m[2]) if m[2] else a
+            return [a, b, int(m[3])]
+    m = re.search(r"\b\d{1,2}x(\d{1,3})(?:\s*-\s*(\d{1,3}))?\s*из\s*(\d{1,3})", title or "")
+    if m:
+        return [int(m[1]), int(m[2] or m[1]), int(m[3])]
+    m = re.search(r"S\d{1,2}E(\d{1,3})\s*-\s*E?(\d{1,3})\b", title or "", re.I)
+    if m:
+        return [int(m[1]), int(m[2]), 0]
+    return None
+
+
+def compact_ff(ff):
+    """Из ffprobe оставляем только то, что нужно для оценки и показа."""
+    out = []
+    for s in ff or []:
+        if s.get("codec_type") not in ("video", "audio"):
+            continue
+        tags = s.get("tags") or {}
+        x = {k: s[k] for k in ("codec_type", "codec_name", "channels", "profile", "bit_rate", "width", "height") if s.get(k)}
+        x["tags"] = {k: tags[k] for k in ("title", "language", "BPS", "DURATION") if tags.get(k)}
+        out.append(x)
+    return out
+
+
 def btih(magnet):
     m = re.search(r"btih:([a-zA-Z0-9]+)", magnet or "")
     return m[1].lower() if m else None
@@ -267,7 +322,6 @@ def btih(magnet):
 def sync_once():
     o = OPT
     cursor = state_get("cursor")
-    since = time.time() - o["lookback_days"] * 86400
     if not cursor:
         cursor = str(filetime(datetime.now(timezone.utc) - timedelta(days=o["lookback_days"])))
     STATUS.update(syncing=True, pages=0, seen=0, kept=0)
@@ -284,8 +338,6 @@ def sync_once():
                 if not t.get("title") or not t.get("magnet"):
                     continue
                 created = parse_dt(t.get("createTime"))
-                if created < since:
-                    continue
                 types = set(t.get("types") or [])
                 kind = "serial" if types & SERIAL_TYPES else "movie"
                 ff = t.get("ffprobe") or []
@@ -320,27 +372,38 @@ def store(rows):
                          ON CONFLICT(key) DO NOTHING""",
                       (key, kind, t.get("name") or t.get("title"), t.get("originalname") or "",
                        t.get("relased") or 0, now))
+            # ремейк с тем же названием: карточка следует за свежей раздачей, TMDB ищем заново
+            yr = t.get("relased") or 0
+            if kind == "movie" and yr and created >= now - OPT["lookback_days"] * 86400:
+                c.execute("""UPDATE films SET year=?, tmdb_done=0 WHERE key=? AND hidden=0
+                             AND (year IS NULL OR year=0 OR abs(year-?)>1)""", (yr, key, yr))
             tracker = t.get("trackerName") or t.get("tracker") or ""
             old = c.execute("SELECT trackers FROM releases WHERE hash=?", (h,)).fetchone()
             trackers = set(json.loads(old["trackers"])) if old else set()
             trackers.add(tracker)
+            ff = compact_ff(ff)
+            rv, ra = rank_tf(t, classify(t, ff))
             c.execute("""INSERT INTO releases(hash,film_key,title,trackers,url,magnet,size,quality,videotype,
-                           voices,ffprobe,created,sid,pir,score,why,first_seen)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                           voices,ffprobe,created,sid,pir,score,why,first_seen,seasons,episodes,year,rv,ra)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                          ON CONFLICT(hash) DO UPDATE SET trackers=excluded.trackers, sid=MAX(sid,excluded.sid),
                            pir=excluded.pir, ffprobe=CASE WHEN length(excluded.ffprobe)>2 THEN excluded.ffprobe ELSE ffprobe END,
-                           score=excluded.score, why=excluded.why,
+                           score=excluded.score, why=excluded.why, seasons=excluded.seasons, episodes=excluded.episodes,
+                           year=excluded.year, rv=excluded.rv,
+                           ra=CASE WHEN length(excluded.ffprobe)>2 OR ra IS NULL THEN excluded.ra ELSE ra END,
                            url=CASE WHEN excluded.url LIKE '%kinozal%' THEN excluded.url ELSE url END""",
                       (h, key, t["title"], json.dumps(sorted(trackers)), t.get("url") or "", t["magnet"],
                        t.get("size") or 0, t.get("quality") or 0, t.get("videotype") or "",
                        json.dumps(t.get("voices") or [], ensure_ascii=False), json.dumps(ff, ensure_ascii=False),
-                       created, t.get("sid") or 0, t.get("pir") or 0, sc, json.dumps(why, ensure_ascii=False), now))
+                       created, t.get("sid") or 0, t.get("pir") or 0, sc, json.dumps(why, ensure_ascii=False), now,
+                       json.dumps(parse_seasons(t)) if kind == "serial" else "[]",
+                       json.dumps(parse_episodes(t["title"])) if kind == "serial" else "null",
+                       t.get("relased") or 0, rv, ra))
 
 
 def prune():
-    border = time.time() - (OPT["lookback_days"] + 60) * 86400
+    # старые раздачи храним: из них выбирается лучшая версия за всё время
     with LOCK, db() as c:
-        c.execute("DELETE FROM releases WHERE created < ? AND downloaded=0", (border,))
         c.execute("DELETE FROM films WHERE hidden=0 AND key NOT IN (SELECT film_key FROM releases)")
 
 
@@ -395,7 +458,9 @@ def enrich():
         return
     while True:
         with db() as c:
-            todo = c.execute("SELECT * FROM films WHERE tmdb_done=0 AND hidden=0 LIMIT 100").fetchall()
+            todo = c.execute("""SELECT * FROM films WHERE tmdb_done=0 AND hidden=0 AND key IN
+                                (SELECT film_key FROM releases WHERE created>=?) LIMIT 100""",
+                             (time.time() - OPT["lookback_days"] * 86400,)).fetchall()
         if not todo or not enrich_batch(todo):
             return
 
@@ -448,21 +513,88 @@ def rescore_all():
             sc, why = film_score(f)
             c.execute("UPDATE films SET film_score=?, why=? WHERE key=?",
                       (sc, json.dumps(why, ensure_ascii=False), f["key"]))
+        kinds = {f["key"]: (f["kind"], f["year"]) for f in c.execute("SELECT key, kind, year FROM films")}
         for r in c.execute("SELECT * FROM releases").fetchall():
             t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"),
                  "quality": r["quality"], "videotype": r["videotype"], "size": r["size"]}
-            fl = classify(t, json.loads(r["ffprobe"] or "[]"))
+            ff = compact_ff(json.loads(r["ffprobe"] or "[]"))
+            fl = classify(t, ff)
             sc, why = release_score(t, fl)
-            c.execute("UPDATE releases SET score=?, why=? WHERE hash=?",
-                      (sc, json.dumps(why, ensure_ascii=False), r["hash"]))
+            rv, ra = rank_tf(t, fl)
+            kind, fy = kinds.get(r["film_key"], ("movie", 0))
+            c.execute("""UPDATE releases SET score=?, why=?, rv=?, ra=?, ffprobe=?,
+                           seasons=COALESCE(seasons, ?), episodes=COALESCE(episodes, ?), year=COALESCE(year, ?) WHERE hash=?""",
+                      (sc, json.dumps(why, ensure_ascii=False), rv, ra, json.dumps(ff, ensure_ascii=False),
+                       json.dumps(parse_seasons(t)) if kind == "serial" else "[]",
+                       json.dumps(parse_episodes(t["title"])) if kind == "serial" else "null", fy or 0, r["hash"]))
+
+
+def migrate_hidden_serials():
+    """Раньше «Неинтересно» скрывало сериал целиком. Теперь — только сезоны, которые вы видели."""
+    if state_get("mig_seasons") == "1":
+        return
+    with LOCK, db() as c:
+        for f in c.execute("SELECT key FROM films WHERE kind='serial' AND hidden=1").fetchall():
+            ss = set()
+            for h in c.execute("SELECT rel FROM hide_log WHERE film_key=? AND rel IS NOT NULL", (f["key"],)):
+                rel = json.loads(h["rel"] or "null") or {}
+                ss |= set(parse_seasons({"seasons": json.loads(rel.get("seasons") or "[]"), "title": rel.get("title")}))
+            if not ss:
+                for r in c.execute("SELECT seasons FROM releases WHERE film_key=?", (f["key"],)):
+                    ss |= set(json.loads(r["seasons"] or "[]"))
+            if not ss:
+                continue
+            for n in ss:
+                c.execute("INSERT OR IGNORE INTO hidden_seasons(film_key, season, ts) VALUES(?,?,?)", (f["key"], n, time.time()))
+            c.execute("UPDATE films SET hidden=0 WHERE key=?", (f["key"],))
+            log("сериал %s: скрыты сезоны %s вместо всего сериала" % (f["key"], sorted(ss)))
+    state_set("mig_seasons", "1")
+
+
+def enrich_seasons():
+    """Число серий и описание сезона из TMDB для сериалов со свежими раздачами."""
+    if not OPT["tmdb_api_key"]:
+        return
+    since = time.time() - OPT["lookback_days"] * 86400
+    with db() as c:
+        rows = c.execute("""SELECT DISTINCT f.tmdb_id, r.seasons FROM releases r JOIN films f ON f.key=r.film_key
+                            WHERE f.kind='serial' AND f.tmdb_kind='tv' AND f.tmdb_id AND r.created>=?""", (since,)).fetchall()
+        have = {(x["tmdb_id"], x["season"]): x for x in c.execute("SELECT * FROM tv_seasons")}
+    need = set()
+    for r in rows:
+        for n in json.loads(r["seasons"] or "[]"):
+            old = have.get((r["tmdb_id"], n))
+            # идущий сезон перепроверяем раз в неделю
+            if not old or (time.time() - (old["ts"] or 0) > 7 * 86400 and (old["air"] or "") >= time.strftime("%Y", time.gmtime(time.time() - 365 * 86400))):
+                need.add((r["tmdb_id"], n))
+    for tid, n in sorted(need):
+        try:
+            d = tmdb("/tv/%s/season/%s" % (tid, n))
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                continue
+            d = {}
+        except Exception:
+            continue
+        with LOCK, db() as c:
+            c.execute("INSERT OR REPLACE INTO tv_seasons VALUES(?,?,?,?,?,?,?)",
+                      (tid, n, len(d.get("episodes") or []), d.get("name") or "", d.get("overview") or "",
+                       d.get("air_date") or "", time.time()))
+        time.sleep(0.15)
 
 
 def worker():
     rescore_all()
+    migrate_hidden_serials()
+    if state_get("history") != "1":
+        # один раз проходим всю базу JacRed, чтобы знать лучшие раздачи за всё время
+        state_set("cursor", filetime(datetime(2010, 1, 1, tzinfo=timezone.utc)))
+        state_set("history", "1")
     while True:
         try:
             sync_once()
             enrich()
+            enrich_seasons()
         except Exception as e:
             STATUS.update(syncing=False, last_error="%s: %s" % (type(e).__name__, e))
             log("ошибка:", STATUS["last_error"])
@@ -548,19 +680,33 @@ def audio_rank(a):
     return 2 if a["ch"] >= 6 else 1
 
 
-def release_rank(r):
-    ff = json.loads(r["ffprobe"] or "[]")
-    t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"),
-         "quality": r["quality"], "videotype": r["videotype"], "size": r["size"]}
-    fl = classify(t, ff)
-    v = 10 * res_level(r["quality"] or 0) + (2 if fl["dv"] else 1 if fl["hdr"] else 0) + (1 if fl["remux"] else 0)
+def rank_tf(t, fl):
+    v = 10 * res_level(t.get("quality") or 0) + (2 if fl["dv"] else 1 if fl["hdr"] else 0) + (1 if fl["remux"] else 0)
     ru = [audio_rank(a) for a in fl["aud"] if is_ru(a)]
-    a = max(ru) if ru else (3 if fl["ru_lossless"] else 2 if fl["ru_51"] else 0)
+    # дорожки неизвестны — считаем скромно: дубляж/многоголосый как обычный многоканальный
+    a = max(ru) if ru else (2 if fl["dub"] or fl["mvo"] else 0)
     return v, a
 
 
+def release_rank(r):
+    return r["rv"] or 0, r["ra"] or 0
+
+
+TRANSLIT = dict(zip("абвгдежзийклмнопрстуфхцчшщъыьэюя",
+                    ["a", "b", "v", "g", "d", "e", "zh", "z", "i", "i", "k", "l", "m", "n", "o", "p", "r", "s", "t",
+                     "u", "f", "h", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya"]))
+ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9", "x": "10"}
+WORDNUM = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "первая": "1", "вторая": "2", "третья": "3"}
+
+
 def norm_title(s):
-    return re.sub(r"[^0-9a-zа-я]", "", (s or "").lower().replace("ё", "е"))
+    """Название к общему виду: латиница, без знаков, римские и словесные номера частей — цифрами."""
+    s = (s or "").lower().replace("ё", "е").replace("&", " and ")
+    words = re.findall(r"[0-9a-zа-я]+", s)
+    words = [ROMAN.get(w, WORDNUM.get(w, w)) for w in words if w not in ("the", "a", "an", "part", "часть")]
+    s = "".join(words)
+    s = "".join(TRANSLIT.get(ch, ch) for ch in s)
+    return s.replace("kh", "h").replace("j", "i").replace("y", "i").replace("w", "v")
 
 
 def library():
@@ -580,12 +726,14 @@ def owned(f, lib):
     if f["tmdb_id"] and f["tmdb_kind"] == "movie" and f["tmdb_id"] in by_tmdb:
         return by_tmdb[f["tmdb_id"]]
     for n in (f["orig"], f["name"]):
-        if n and f["year"] and (norm_title(n), f["year"]) in by_name:
-            return by_name[(norm_title(n), f["year"])]
+        for dy in (0, -1, 1):
+            k = (norm_title(n), (f["year"] or 0) + dy)
+            if n and f["year"] and k in by_name:
+                return by_name[k]
     return []
 
 
-def film_rejected(f):
+def film_rejected(f, kind="movie"):
     """Жёсткие правила: жанры, слабые комедии, старое кино кроме признанной классики."""
     if not f["tmdb_done"]:
         return False
@@ -595,67 +743,139 @@ def film_rejected(f):
     r, v = f["rating"] or 0, f["votes"] or 0
     if "комедия" in genres and r < OPT["comedy_min_rating"]:
         return True
-    if f["year"] and f["year"] < OPT["min_year"] and not (r >= OPT["classic_min_rating"] and v >= OPT["classic_min_votes"]):
+    if kind == "movie" and f["year"] and f["year"] < OPT["min_year"] and not (r >= OPT["classic_min_rating"] and v >= OPT["classic_min_votes"]):
         return True
     return False
+
+
+def season_label(ss):
+    if not ss:
+        return ""
+    if len(ss) == 1:
+        return "Сезон %d" % ss[0]
+    return "Сезоны %d–%d" % (ss[0], ss[-1]) if ss == list(range(ss[0], ss[-1] + 1)) else "Сезоны " + ", ".join(map(str, ss))
+
+
+def episodes_label(ep, total_tmdb):
+    if not ep:
+        return ""
+    a, b, n = ep
+    n = n or total_tmdb or 0
+    txt = ("серия %d" % a if a == b else "серии %d–%d" % (a, b)) + (" из %d" % n if n else "")
+    if a > 1:
+        txt += " — не весь сезон"
+    elif n and b < n:
+        txt += " — сезон ещё не полный"
+    return txt
+
+
+def quality_key(r):
+    """Качество: сезон целиком (если известно), видео, звук."""
+    ep = json.loads(r["episodes"] or "null") if "episodes" in r.keys() else None
+    complete = 0 if (ep and (ep[0] > 1 or (ep[2] and ep[1] < ep[2]))) else 1
+    v, a = release_rank(r)
+    return (complete, v, a)
+
+
+def rel_key(r):
+    """Чем лучше раздача: качество, затем оценка, живые сиды, размер."""
+    return quality_key(r) + (r["score"] or 0, 1 if (r["sid"] or 0) > 0 else 0, r["size"] or 0)
 
 
 def films_view(tab, kind):
     days = {"week": 7, "month": 30, "top": 30}.get(tab, 7)
     since = time.time() - days * 86400
     with db() as c:
-        rels = c.execute("""SELECT r.* FROM releases r JOIN films f ON f.key=r.film_key
-                            WHERE r.hidden=0 AND f.hidden=0 AND f.kind=? AND r.created>=?""",
-                         (kind, since)).fetchall()
-        keys = {r["film_key"] for r in rels}
-        films = {f["key"]: f for f in c.execute(
-            "SELECT * FROM films WHERE key IN (%s)" % ",".join("?" * len(keys)), tuple(keys)).fetchall()} if keys else {}
+        keys = [r["film_key"] for r in c.execute(
+            """SELECT DISTINCT r.film_key FROM releases r JOIN films f ON f.key=r.film_key
+               WHERE r.hidden=0 AND f.hidden=0 AND f.kind=? AND r.created>=?""", (kind, since))]
+        if not keys:
+            return []
+        q = ",".join("?" * len(keys))
+        films = {f["key"]: f for f in c.execute("SELECT * FROM films WHERE key IN (%s)" % q, keys)}
+        rels = c.execute("SELECT * FROM releases WHERE hidden=0 AND film_key IN (%s)" % q, keys).fetchall()
+        hidden_s = {}
+        for x in c.execute("SELECT film_key, season FROM hidden_seasons WHERE film_key IN (%s)" % q, keys):
+            hidden_s.setdefault(x["film_key"], set()).add(x["season"])
+        tvs = {(x["tmdb_id"], x["season"]): x for x in c.execute("SELECT * FROM tv_seasons")}
     groups = {}
     for r in rels:
-        groups.setdefault(r["film_key"], []).append(r)
+        f = films[r["film_key"]]
+        if kind == "movie":
+            # у JacRed ремейки с тем же названием в одной карточке — разводим по году
+            if f["year"] and r["year"] and abs(r["year"] - f["year"]) > 1:
+                continue
+            sig = ()
+        else:
+            sig = tuple(json.loads(r["seasons"] or "[]"))
+        groups.setdefault((r["film_key"], sig), []).append(r)
     lib = library()
     out = []
-    for key, rs in groups.items():
+    for (key, sig), rs in groups.items():
         f = films[key]
-        if kind == "movie" and film_rejected(f):
+        if film_rejected(f, kind):
             continue
+        if kind == "serial":
+            if f["tmdb_done"] and ((f["rating"] or 0) < 7.8 or (f["votes"] or 0) < 500):
+                continue
+            hs = hidden_s.get(key, set())
+            if set(sig or (0,)) <= hs:
+                continue
         have = owned(f, lib) if kind == "movie" else []
         if have:
             hv = max(x["v"] for x in have)
             ha = max(x["a"] for x in have)
-            better = []
-            for r in rs:
-                v, a = release_rank(r)
-                if v >= hv and a >= ha and (v > hv or a > ha):
-                    better.append(r)
-            if not better:
-                continue
-            rs = better
-        rs.sort(key=lambda r: (-r["score"], -r["size"]))
-        # одинаковые раздачи с разных трекеров — одна строка
-        seen, uniq = set(), []
-        for r in rs:
-            sig = round(r["size"] / 2**20)
-            if sig in seen:
-                continue
-            seen.add(sig)
-            uniq.append(r)
-        best = uniq[0]
-        total = (f["film_score"] or 0) + best["score"]
-        if kind == "serial" and f["tmdb_done"] and ((f["rating"] or 0) < 7.8 or (f["votes"] or 0) < 500):
+            rs = [r for r in rs if release_rank(r)[0] >= hv and release_rank(r)[1] >= ha and release_rank(r) != (hv, ha)]
+        fresh = [r for r in rs if r["created"] >= since]
+        if not fresh:
             continue
+        rs.sort(key=rel_key, reverse=True)
+        fresh.sort(key=rel_key, reverse=True)
+        best = rs[0]
+        if quality_key(fresh[0]) == quality_key(best):
+            best = fresh[0]          # свежая не хуже лучшей — её и показываем первой
+        best_is_fresh = best["created"] >= since
+        order = [best] + fresh + rs[1:4]
+        seen, uniq = set(), []
+        for r in order:
+            sz = round(r["size"] / 2**20)
+            if r["hash"] in seen or sz in seen:
+                continue
+            seen.update((r["hash"], sz))
+            uniq.append(r)
+        total = (f["film_score"] or 0) + best["score"]
         if total < OPT["min_score"] and tab != "month":
             continue
+        season = list(sig)
+        tv = tvs.get((f["tmdb_id"], season[0])) if len(season) == 1 and f["tmdb_id"] else None
+        views = []
+        for r in uniq[:8]:
+            v = release_view(r)
+            if r is best:
+                v["tag"] = "Лучшая версия" if best_is_fresh else "Лучшая за всё время"
+            elif r["created"] >= since:
+                v["tag"] = "Новая, качество как у лучшей" if quality_key(r) == quality_key(best) else "Новая раздача — хуже лучшей"
+            else:
+                v["tag"] = ""
+            if kind == "serial":
+                ss = json.loads(r["seasons"] or "[]")
+                ep = json.loads(r["episodes"] or "null")
+                v["episodes"] = episodes_label(ep, tv["episodes"] if tv and len(ss) == 1 else 0)
+            views.append(v)
+        hs = hidden_s.get(key, set()) - {0}
         out.append({
-            "key": key, "name": f["name"], "orig": f["orig"], "year": f["year"],
+            "key": key + ("#" + "-".join(map(str, sig)) if kind == "serial" else ""),
+            "name": f["name"], "orig": f["orig"], "year": f["year"],
             "poster": ("/poster/w342" + f["poster"]) if f["poster"] else "",
             "rating": f["rating"], "votes": f["votes"],
             "directors": json.loads(f["directors"] or "[]"), "genres": f["genres"],
-            "overview": f["overview"], "collection": f["collection"],
+            "overview": (tv["overview"] if tv and tv["overview"] else f["overview"]), "collection": f["collection"],
+            "season": season_label(season) + (" · %d серий" % tv["episodes"] if tv and tv["episodes"] else ""),
+            "new_season": bool(hs and season and min(season) > max(hs)),
             "score": total, "why": json.loads(f["why"] or "[]") + json.loads(best["why"] or "[]"),
             "have": [x.get("label") for x in have][:3],
-            "newest": max(r["created"] for r in rs),
-            "releases": [release_view(r) for r in uniq[:8]],
+            "newest": max(r["created"] for r in fresh),
+            "releases": views,
         })
     if tab == "top":
         out.sort(key=lambda x: -x["score"])
@@ -794,18 +1014,25 @@ class H(BaseHTTPRequestHandler):
                 state_set("library", json.dumps(items, ensure_ascii=False))
                 return self.send(200, {"ok": True, "items": len(items)})
             if u.path == "/api/hide":
+                film, _, sig = (body.get("film") or "").partition("#")
+                seasons = [int(x) for x in sig.split("-") if x.isdigit()] if "#" in (body.get("film") or "") else None
                 with LOCK, db() as c:
-                    fr = c.execute("SELECT * FROM films WHERE key=?", (body.get("film") or "",)).fetchone()
+                    fr = c.execute("SELECT * FROM films WHERE key=?", (film,)).fetchone()
                     rr = c.execute("SELECT * FROM releases WHERE hash=?", (body.get("hash") or "",)).fetchone()
                     if fr is None and rr is not None:
                         fr = c.execute("SELECT * FROM films WHERE key=?", (rr["film_key"],)).fetchone()
                     snap = lambda r, drop=(): json.dumps({k: r[k] for k in r.keys() if k not in drop}, ensure_ascii=False) if r else None
                     c.execute("INSERT INTO hide_log(ts,what,film_key,hash,film,rel) VALUES(?,?,?,?,?,?)",
-                              (time.time(), "film" if body.get("film") else "release",
+                              (time.time(), ("season %s" % (sig or "?")) if seasons is not None else
+                               "film" if body.get("film") else "release",
                                fr["key"] if fr else None, body.get("hash"),
                                snap(fr, ("overview", "poster")), snap(rr, ("magnet", "ffprobe"))))
-                    if body.get("film"):
-                        c.execute("UPDATE films SET hidden=1 WHERE key=?", (body["film"],))
+                    if seasons is not None:
+                        for n in seasons or [0]:
+                            c.execute("INSERT OR IGNORE INTO hidden_seasons(film_key, season, ts) VALUES(?,?,?)",
+                                      (film, n, time.time()))
+                    elif film:
+                        c.execute("UPDATE films SET hidden=1 WHERE key=?", (film,))
                     if body.get("hash"):
                         c.execute("UPDATE releases SET hidden=1 WHERE hash=?", (body["hash"],))
                 return self.send(200, {"ok": True})
@@ -867,6 +1094,10 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
   font:600 14px/1 inherit;padding:12px}
 .extra{display:none}.extra.open{display:block}
 .ovw{font-size:13px;color:#c3c8d0;margin-top:6px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer}
+.season{font-weight:700;font-size:15px;color:var(--acc);margin-top:3px}
+.tag{font-size:12px;font-weight:700;color:var(--muted);margin-bottom:4px}
+.tag.best{color:#8fd19e}
+.eps{font-size:13px;color:var(--text);margin-bottom:4px}
 .have{font-size:12px;color:#8fd19e;margin-top:6px}
 .ovw.full{display:block;-webkit-line-clamp:unset;overflow:visible}
 .sheet{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-end;z-index:20}
@@ -899,12 +1130,14 @@ function toast(t){const e=document.getElementById('toast');e.textContent=t;e.cla
 function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
 seg('tabs','tab');seg('kinds','kind');
-function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d+' дн. назад'}
+function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d<60?d+' дн. назад':d<730?Math.round(d/30.4)+' мес. назад':Math.floor(d/365)+' г. назад'}
 function audio(a){if(!a.length)return '<div class="aud"><div class="other">дорожки ещё не известны</div></div>';
   return '<div class="aud">'+a.slice(0,7).map(x=>`<div class="${x.ru?'ru':'other'}"><span class="l">${esc((x.lang||'?').slice(0,3).toUpperCase())}</span><span>${esc(x.codec)} ${esc(x.ch)}${x.kbps?' · '+x.kbps+' кбит/с':''}${x.title?' — '+esc(x.title):''}</span></div>`).join('')+(a.length>7?`<div class="other"><span class="l"></span><span>ещё ${a.length-7}…</span></div>`:'')+'</div>'}
 function rel(f,r){
   const v=r.video||{};const vid=[v.codec,v.avg_mbps?('~'+v.avg_mbps+' Мбит/с'):'',v.minutes?(v.minutes+' мин'):''].filter(Boolean).join(' · ');
   return `<div class="rel">
+   ${r.tag?`<div class="tag ${r.tag.startsWith('Лучшая')?'best':''}">${esc(r.tag)}</div>`:''}
+   ${r.episodes?`<div class="eps">${esc(r.episodes)}</div>`:''}
    <div class="badges">${r.badges.map(b=>`<span class="b ${b[0]}">${esc(b[1])}</span>`).join('')}<span class="b">${esc(r.size)}</span></div>
    ${audio(r.audio)}
    ${vid?`<div class="vid">${esc(vid)}</div>`:''}
@@ -916,7 +1149,9 @@ function card(f){
   const sub=[f.orig&&f.orig!==f.name?f.orig:'',f.year||'',f.rating?('★ '+f.rating.toFixed(1)):'',f.directors.slice(0,2).join(', ')].filter(Boolean).join(' · ');
   return `<article class="card">
    <div class="head">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="">`:'<div class="pst"></div>'}
-   <div class="meta"><div class="name">${esc(f.name)}</div><div class="sub">${esc(sub)}</div>
+   <div class="meta"><div class="name">${esc(f.name)}</div>
+   ${f.season?`<div class="season">${esc(f.season)}${f.new_season?' <span class="b accent">Новый сезон</span>':''}</div>`:''}
+   <div class="sub">${esc(sub)}</div>
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
    ${f.have&&f.have.length?`<div class="have">У вас есть: ${esc(f.have.join('; '))}</div>`:''}
    ${f.overview?`<div class="ovw" onclick="this.classList.toggle('full')">${esc(f.overview)}</div>`:''}</div></div>
@@ -939,7 +1174,9 @@ document.addEventListener('click',async e=>{
     try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({hash:t.dataset.dl})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено в Transmission на роутере')}
     catch(err){t.disabled=false;t.textContent='Скачать';toast('Не получилось: '+err.message)}return}
-  if(t.dataset.hide){pend={hash:t.dataset.hide,film:t.dataset.film,el:t.closest('.card'),rel:t.closest('.rel')};document.getElementById('sheet').classList.add('on')}});
+  if(t.dataset.hide){pend={hash:t.dataset.hide,film:t.dataset.film,el:t.closest('.card'),rel:t.closest('.rel')};
+    document.getElementById('hideFilm').textContent=pend.film.includes('#')?'Скрыть этот сезон':'Скрыть фильм совсем';
+    document.getElementById('sheet').classList.add('on')}});
 async function hide(body,el){document.getElementById('sheet').classList.remove('on');
   await fetch('/api/hide',{method:'POST',body:JSON.stringify(body)});el.remove();toast('Скрыто')}
 document.getElementById('hideFilm').onclick=()=>hide({film:pend.film,hash:pend.hash},pend.el);
