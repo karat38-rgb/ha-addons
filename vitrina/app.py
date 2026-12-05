@@ -44,7 +44,7 @@ def load_opts():
 
 
 OPT = load_opts()
-STATUS = {"last_sync": None, "last_error": None, "syncing": False, "pages": 0, "seen": 0, "kept": 0}
+STATUS = {"last_sync": None, "last_error": None, "syncing": False, "pages": 0, "seen": 0, "kept": 0, "moving": ""}
 LOCK = threading.Lock()
 
 
@@ -82,6 +82,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS hidden_seasons(film_key TEXT, season INT, ts REAL, PRIMARY KEY(film_key, season));
         CREATE TABLE IF NOT EXISTS replace_jobs(hash TEXT PRIMARY KEY, film_key TEXT, old TEXT, state TEXT,
           msg TEXT, created REAL, updated REAL, woke REAL, tries INT DEFAULT 0, fails INT DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS offload_log(id INTEGER PRIMARY KEY, ts REAL, name TEXT, gb REAL, dest TEXT,
+          up_per_day REAL, leechers INT, result TEXT);
         CREATE TABLE IF NOT EXISTS tv_seasons(tmdb_id INT, season INT, episodes INT, name TEXT, overview TEXT,
           air TEXT, ts REAL, PRIMARY KEY(tmdb_id, season));
         """)
@@ -90,6 +92,10 @@ def init_db():
                 c.execute("ALTER TABLE releases ADD COLUMN " + col)
             except sqlite3.OperationalError:
                 pass
+        try:
+            c.execute("ALTER TABLE replace_jobs ADD COLUMN dest TEXT")
+        except sqlite3.OperationalError:
+            pass
         for tbl in ("films", "tv_seasons"):
             try:
                 c.execute("ALTER TABLE %s ADD COLUMN trailer TEXT" % tbl)
@@ -1021,7 +1027,11 @@ def episodes_worker():
 PC_IP, PC_MAC = "192.168.1.142", "f4:b5:20:29:eb:31"
 LOCS = {"pc:Films1": ("192.168.1.142", "Films1", ""),
         "pc:1 5Gb": ("192.168.1.142", "1 5Gb", ""),
+        "pc:Films SSD": ("192.168.1.142", "Films SSD", ""),
         "router:download": ("192.168.1.1", "EXT4-6gxQUz90", "Transmision/download")}
+DISKS = ["pc:Films1", "pc:1 5Gb", "pc:Films SSD"]      # куда класть на компьютере: 6 ТБ, потом 1,5 ТБ, потом SSD
+MARGIN = 20 * 2**30                                    # диск не забиваем под завязку
+OFFLOAD_LOW, OFFLOAD_TARGET = 200 * 2**30, 300 * 2**30  # на роутере меньше 200 ГБ — освобождаем до 300 ГБ
 MSK = timezone(timedelta(hours=3))
 REPLACE = {}    # хеш -> {"pct": N} — ход переноса для «Загрузок»
 SMB_LOCK = threading.Lock()
@@ -1084,6 +1094,44 @@ def unc(loc, rel):
     rel = unicodedata.normalize("NFC", rel)     # Мак пишет «й»/«ё» разложенными, Windows — составными
     parts = [x for x in (base + "/" + rel).replace("\\", "/").split("/") if x]
     return "\\\\%s\\%s" % (srv, share) + "".join("\\" + x for x in parts)
+
+
+def disk_free(loc):
+    return smb(LOCS[loc][0]).stat_volume(unc(loc, "")).caller_available_size
+
+
+def pick_disk(need):
+    frees = []
+    for loc in DISKS:
+        free = disk_free(loc)
+        if free >= need + MARGIN:
+            return loc
+        frees.append("%s %.0f ГБ" % (LOCS[loc][1], free / 2**30))
+    raise RuntimeError("на всех дисках компьютера мало места (нужно %.0f ГБ; свободно: %s)" % (need / 2**30, ", ".join(frees)))
+
+
+def sidecars(loc, d, base):
+    """Постер, фон, описание рядом с видео: «<имя>-poster.jpg», «<имя>.nfo» и т. п."""
+    try:
+        names = smb(LOCS[loc][0]).listdir(unc(loc, d))
+    except OSError:
+        return []
+    return [nm for nm in names if nm.startswith(base) and len(nm) > len(base) and nm[len(base)] in "-."
+            and not nm.lower().endswith(VIDEO_EXT)]
+
+
+def move_small(src_loc, src_rel, dst_loc, dst_rel):
+    """Переложить небольшой файл (постер, nfo): в той же папке — переименованием, иначе копией."""
+    sc = smb(LOCS[src_loc][0])
+    smb(LOCS[dst_loc][0])
+    if src_loc == dst_loc:
+        sc.rename(unc(src_loc, src_rel), unc(dst_loc, dst_rel))
+        return
+    with sc.open_file(unc(src_loc, src_rel), "rb") as f:
+        data = f.read()
+    with sc.open_file(unc(dst_loc, dst_rel), "wb") as w:
+        w.write(data)
+    sc.remove(unc(src_loc, src_rel))
 
 
 def unit_of(rel):
@@ -1192,17 +1240,23 @@ def replace_job(j, t, rel):
         todo = [vids[0]] if single else files
         total = sum(f["length"] for f in todo)
         sc_pc = smb(PC_IP)
-        free = sc_pc.stat_volume(unc(main["loc"], old_dir or "")).caller_available_size
-        if free < total + 2 * 2**30:
-            raise RuntimeError("на диске компьютера мало места: свободно %.0f ГБ, нужно %.0f ГБ" % (free / 2**30, total / 2**30))
+        # куда: в папку старой копии; не влезает — на следующий диск по очереди (выбор запоминаем для повторов)
+        if j["dest"]:
+            dest_loc, _, dest_dir = j["dest"].partition("|")
+        else:
+            dest_loc, dest_dir = main["loc"], old_dir
+            if disk_free(dest_loc) < total + MARGIN:
+                dest_loc, dest_dir = pick_disk(total), ""
+            with LOCK, db() as c:
+                c.execute("UPDATE replace_jobs SET dest=? WHERE hash=?", (dest_loc + "|" + dest_dir, h))
         new_rels = []
         tr_pause_all()
         try:
             done = 0
             for f in todo:
                 name = f["name"].rsplit("/", 1)[-1] if single else f["name"]
-                dst_rel = (old_dir + "/" if old_dir else "") + name
-                dst = unc(main["loc"], dst_rel)
+                dst_rel = (dest_dir + "/" if dest_dir else "") + name
+                dst = unc(dest_loc, dst_rel)
                 if "/" in dst_rel:
                     sc_pc.makedirs(dst.rsplit("\\", 1)[0], exist_ok=True)
                 try:
@@ -1215,8 +1269,8 @@ def replace_job(j, t, rel):
                 new_rels.append(dst_rel)
         finally:
             tr_resume()
-        new_loc = main["loc"]
-        new_video = (old_dir + "/" if old_dir else "") + (vids[0]["name"].rsplit("/", 1)[-1] if single else vids[0]["name"]) if vids else new_rels[0]
+        new_loc = dest_loc
+        new_video = (dest_dir + "/" if dest_dir else "") + (vids[0]["name"].rsplit("/", 1)[-1] if single else vids[0]["name"]) if vids else new_rels[0]
     else:
         new_loc = "router:download"
         new_video = vids[0]["name"] if vids else files[0]["name"]
@@ -1224,19 +1278,13 @@ def replace_job(j, t, rel):
     # 2. постер и описание старой копии — под имя новой (Zidoo находит их по имени файла)
     new_dir = new_video.rsplit("/", 1)[0] if "/" in new_video else ""
     new_base = os.path.splitext(new_video.rsplit("/", 1)[-1])[0]
-    if single and new_dir == old_dir and old_base != new_base:
-        sco = smb(LOCS[main["loc"]][0])
-        try:
-            names = sco.listdir(unc(main["loc"], old_dir))
-        except OSError:
-            names = []
-        for nm in names:
-            if nm.startswith(old_base) and len(nm) > len(old_base) and nm[len(old_base)] in "-." \
-                    and not nm.lower().endswith(VIDEO_EXT):
-                newnm = new_base + nm[len(old_base):]
-                if newnm not in names:
-                    pre = (old_dir + "/" if old_dir else "")
-                    sco.rename(unc(main["loc"], pre + nm), unc(main["loc"], pre + newnm))
+    if single and (old_base != new_base or (main["loc"], old_dir) != (new_loc, new_dir)):
+        have_new = set(sidecars(new_loc, new_dir, new_base))
+        for nm in sidecars(main["loc"], old_dir, old_base):
+            newnm = new_base + nm[len(old_base):]
+            if newnm not in have_new:
+                move_small(main["loc"], (old_dir + "/" if old_dir else "") + nm,
+                           new_loc, (new_dir + "/" if new_dir else "") + newnm)
 
     # 3. удаляем старые копии (новая уже на месте и сверена)
     res = transmission("torrent-get", {"fields": ["id", "hashString", "name", "downloadDir"]})
@@ -1349,6 +1397,114 @@ def replace_tick():
             REPLACE.pop(h, None)
 
 
+def offload_candidates(ts, now):
+    """Докачанное на роутере, старше 3 дней, не в работе у замены — от наименее востребованного."""
+    with db() as c:
+        busy = {r["hash"] for r in c.execute("SELECT hash FROM replace_jobs WHERE state NOT IN ('done','error')")}
+    out = []
+    for t in ts:
+        if (t.get("percentDone") or 0) < 1 or not t["downloadDir"].rstrip("/").endswith("/Transmision/download"):
+            continue
+        if t["hashString"].lower() in busy or now - (t.get("doneDate") or t.get("addedDate") or now) < 3 * 86400:
+            continue
+        days = max((now - (t.get("doneDate") or t.get("addedDate"))) / 86400, 1)
+        lc = max([s.get("leecherCount", -1) for s in t.get("trackerStats") or []] or [-1])
+        out.append(((t.get("uploadedEver") or 0) / days, max(lc, 0), t))
+    out.sort(key=lambda x: (x[0], x[1]))
+    return out
+
+
+def offload_one(t, upd_, lc):
+    """Раздачу с роутера — на компьютер (диск по очереди), с постерами; сверка размера; потом с роутера долой."""
+    h = t["hashString"].lower()
+    files = t["files"]
+    total = sum(f["length"] for f in files)
+    dest = pick_disk(total)
+    sc = smb(PC_IP)
+    STATUS["moving"] = "переношу «%s» на компьютер" % t["name"][:40]
+    STATUS["mv_hash"] = h
+    tr_pause_all()
+    try:
+        done = 0
+        for f in files:
+            dst = unc(dest, f["name"])
+            if "/" in f["name"]:
+                sc.makedirs(dst.rsplit("\\", 1)[0], exist_ok=True)
+            try:
+                have = sc.stat(dst).st_size
+            except OSError:
+                have = -1
+            if have != f["length"]:
+                REPLACE[h] = {"pct": 0}
+                copy_file(unc("router:download", f["name"]), dst, f["length"], h, done, total)
+            done += f["length"]
+    finally:
+        tr_resume()
+        REPLACE.pop(h, None)
+        STATUS["mv_hash"] = ""
+    # постер и описание одиночного файла лежат рядом в корне загрузок
+    side = []
+    if "/" not in files[0]["name"] and len(files) == 1:
+        side = sidecars("router:download", "", os.path.splitext(files[0]["name"])[0])
+        for nm in side:
+            with smb(LOCS["router:download"][0]).open_file(unc("router:download", nm), "rb") as fr:
+                data = fr.read()
+            with sc.open_file(unc(dest, nm), "wb") as w:
+                w.write(data)
+    transmission("torrent-remove", {"ids": [t["id"]], "delete-local-data": True})
+    for nm in side:
+        try:
+            smb(LOCS["router:download"][0]).remove(unc("router:download", nm))
+        except OSError:
+            pass
+    lib = json.loads(state_get("library", "[]"))
+    for x in lib:
+        if x.get("loc") == "router:download" and (x.get("path") == t["name"] or (x.get("path") or "").startswith(t["name"] + "/")):
+            x["loc"] = dest
+    state_set("library", json.dumps(lib, ensure_ascii=False))
+    with LOCK, db() as c:
+        c.execute("INSERT INTO offload_log(ts,name,gb,dest,up_per_day,leechers,result) VALUES(?,?,?,?,?,?,?)",
+                  (time.time(), t["name"], round(total / 2**30, 1), LOCS[dest][1], round(upd_ / 2**30, 1), lc, "ok"))
+    log("уборка роутера: «%s» (%.0f ГБ, отдавала %.1f ГБ/день) -> %s" % (t["name"], total / 2**30, upd_ / 2**30, LOCS[dest][1]))
+    return total
+
+
+def offload_tick():
+    """На SSD роутера меньше 200 ГБ — переносим на компьютер наименее востребованное, пока не станет 300 ГБ."""
+    if is_night():
+        return
+    free = disk_free("router:download")
+    if free >= OFFLOAD_LOW:
+        STATUS["moving"] = ""
+        return
+    now = time.time()
+    res = transmission("torrent-get", {"fields": ["id", "hashString", "name", "downloadDir", "files", "percentDone",
+                                                  "doneDate", "addedDate", "uploadedEver", "trackerStats", "status"]})
+    cands = offload_candidates((res.get("arguments") or {}).get("torrents") or [], now)
+    if not cands:
+        STATUS["moving"] = "на роутере мало места, а переносить нечего"
+        return
+    if not pc_online():
+        if now - float(state_get("offload_woke", "0")) > 600:
+            STATUS["moving"] = "на роутере мало места — включаю компьютер, чтобы перенести фильмы"
+            state_set("offload_woke", now)
+            wake_pc()
+        return
+    for upd_, lc, t in cands:
+        if free >= OFFLOAD_TARGET:
+            break
+        try:
+            free += offload_one(t, upd_, lc)
+        except Exception as e:
+            STATUS["moving"] = "уборка роутера: %s" % e
+            log("уборка роутера: «%s»: %s" % (t["name"], e))
+            traceback.print_exc()
+            smb_drop(PC_IP)
+            smb_drop(LOCS["router:download"][0])
+            return
+    STATUS["moving"] = ""
+
+
 def replace_worker():
     try:
         tr_resume()     # если Витрина перезапускалась посреди переноса — вернуть остановленные раздачи
@@ -1360,6 +1516,11 @@ def replace_worker():
                 replace_tick()
         except Exception as e:
             log("замена:", e)
+        try:
+            if OPT["transmission_password"]:
+                offload_tick()
+        except Exception as e:
+            log("уборка роутера:", e)
         time.sleep(60)
 
 
@@ -2060,8 +2221,14 @@ class H(BaseHTTPRequestHandler):
                         out[loc] = len(smb(LOCS[loc][0]).listdir(unc(loc, "")))
                     except Exception as e:
                         out[loc] = "ошибка: %s" % e
+                try:
+                    out["free_gb"] = {LOCS[l][1]: round(disk_free(l) / 2**30) for l in LOCS if out["pc_online"] or not l.startswith("pc:")}
+                except Exception as e:
+                    out["free_gb"] = str(e)
                 with db() as c:
-                    out["jobs"] = [dict(x) for x in c.execute("SELECT hash,state,msg,updated FROM replace_jobs ORDER BY created DESC LIMIT 10")]
+                    out["jobs"] = [dict(x) for x in c.execute("SELECT hash,state,msg,dest,updated FROM replace_jobs ORDER BY created DESC LIMIT 10")]
+                    out["offload"] = [dict(x) for x in c.execute("SELECT * FROM offload_log ORDER BY id DESC LIMIT 20")]
+                out["moving"] = STATUS["moving"]
                 return self.send(200, out)
             if u.path == "/api/search":
                 return self.send(200, search_view(qs.get("q") or ""))
@@ -2097,7 +2264,10 @@ class H(BaseHTTPRequestHandler):
                 with db() as c:
                     n = c.execute("SELECT COUNT(*) n FROM releases").fetchone()["n"]
                     nf = c.execute("SELECT COUNT(*) n FROM films").fetchone()["n"]
-                return self.send(200, dict(STATUS, releases=n, films=nf, tmdb=bool(OPT["tmdb_api_key"])))
+                st = dict(STATUS)
+                if st.get("mv_hash") in REPLACE:
+                    st["moving"] += " · %d%%" % REPLACE[st["mv_hash"]]["pct"]
+                return self.send(200, dict(st, releases=n, films=nf, tmdb=bool(OPT["tmdb_api_key"])))
             if u.path.startswith("/poster/"):
                 data = poster(u.path)
                 if data is None:
@@ -2430,7 +2600,7 @@ async function load(){
   status()}
 async function status(){try{const s=await (await fetch('/api/status')).json();
   document.getElementById('st').innerHTML=(s.syncing?'обновляю…':s.last_sync?('обновлено '+new Date(s.last_sync*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})):'')+
-  (s.last_error?'<br><span style="color:#e06c6c">'+esc(s.last_error)+'</span>':'')}catch(e){}}
+  (s.moving?'<br>'+esc(s.moving):'')+(s.last_error?'<br><span style="color:#e06c6c">'+esc(s.last_error)+'</span>':'')}catch(e){}}
 document.addEventListener('click',async e=>{
   const t=e.target;
   const pb=t.closest&&t.closest('[data-person]');
