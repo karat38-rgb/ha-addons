@@ -1516,8 +1516,14 @@ def zidoo_idle():
     return "Dreaming" in out and out.strip().endswith("0")
 
 
-def zidoo_focus():
-    return zadb("dumpsys window | grep -m1 mCurrentFocus")
+def zidoo_focus(want=None, secs=15):
+    """Какое окно сейчас на экране Zidoo; с want — ждём его до secs секунд."""
+    end = time.time() + secs
+    while True:
+        f = zadb("dumpsys window | grep -m1 mCurrentFocus")
+        if not want or want in f or time.time() > end:
+            return f
+        time.sleep(2)
 
 
 def ztap(name, pause=3):
@@ -1531,10 +1537,10 @@ def zidoo_open_library():
     time.sleep(1)
     zadb("am start -n com.zidoo.poster/.main.WelcomeActivity >/dev/null; echo ok")
     time.sleep(6)
-    if "HomeActivity" not in zidoo_focus():
+    if "HomeActivity" not in zidoo_focus("HomeActivity"):
         raise RuntimeError("не открылся «Кинотеатр»")
     ztap("settings", 4)
-    if "SettingActivity" not in zidoo_focus():
+    if "SettingActivity" not in zidoo_focus("SettingActivity"):
         raise RuntimeError("не открылись настройки «Кинотеатра»")
     ztap("library", 2)
 
@@ -1657,7 +1663,7 @@ def zidoo_sync(moves, extra_sql=""):
     zadb("mkdir -p /sdcard/backups/vitrina; mv /sdcard/BACKUP-*.ztb /sdcard/backups/vitrina/ 2>/dev/null; "
          "ls -t /sdcard/backups/vitrina/*.ztb | tail -n +4 | xargs rm -f; echo ok")
     zidoo_push("/sdcard/%s.ztb" % stem2, out.getvalue())
-    if "SettingActivity" not in zidoo_focus():
+    if "SettingActivity" not in zidoo_focus("SettingActivity", 4):
         raise RuntimeError("Zidoo ушёл с экрана настроек")
     ztap("pick", 3)
     ztap("memory", 3)
