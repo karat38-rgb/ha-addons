@@ -22,6 +22,16 @@ DEFAULTS = {
     "artists_hours": 6,
     "artists": [],
     "genres": [],
+    # вкус: что не показывать (кроме «моих» и keep_artists)
+    "hide_genres": ["metal", "hard rock", "heavy", "thrash", "death", "doom", "grindcore", "metalcore", "deathcore", "djent", "sludge",
+                    "stoner", "hardcore", "eurodance", "euro disco", "euro-disco", "eurodisco", "italo disco", "italo-disco", "europop",
+                    "euro pop", "hi-nrg", "disco", "метал", "хард-рок", "хеви", "евродиско", "диско"],
+    "hide_foreign_genres": ["rap", "hip-hop", "hip hop", "trap", "drill", "grime", "gangsta", "рэп", "хип-хоп"],
+    "hide_artists": ["Modern Talking", "Ace of Base", "C.C. Catch", "Bad Boys Blue", "Blue System", "Dieter Bohlen", "Boney M.",
+                     "Army of Lovers", "Dr. Alban", "E-Type", "Haddaway", "Captain Jack", "La Bouche", "Real McCoy", "Snap!",
+                     "2 Unlimited", "Culture Beat", "Scooter", "Sandra", "Joy", "London Boys", "Arabesque", "Fancy", "Savage",
+                     "Den Harrow", "Secret Service", "Eruption", "Baccara", "Silent Circle", "Twenty 4 Seven", "Corona", "Alexia"],
+    "keep_artists": ["Metallica"],
 }
 
 
@@ -801,6 +811,44 @@ def origin(r, o=None):
     return n
 
 
+METAL_FORUMS = {1890, 1766}
+TASTE = {"t": 0}
+
+
+def taste():
+    """Правила вкуса из настроек + жанры артистов из MusicBrainz (обновляется раз в 5 минут)."""
+    if NOW() - TASTE["t"] < 300:
+        return TASTE
+    rx = lambda words: re.compile(r"(?<![\w-])(?:%s)(?![\w])" % "|".join(re.escape(w.lower()) for w in words if w.strip()) or r"$^", re.I)
+    mbg = {}
+    with db() as c:
+        for r in c.execute("SELECT akey, about FROM artists WHERE about IS NOT NULL"):
+            try:
+                mbg[r["akey"]] = (json.loads(r["about"]).get("genres") or [])[:2]
+            except ValueError:
+                pass
+    TASTE.update(t=NOW(), g=rx(OPT["hide_genres"]), fg=rx(OPT["hide_foreign_genres"]), mbg=mbg,
+                 artists={norm(x) for x in OPT["hide_artists"]}, keep={norm(x) for x in OPT["keep_artists"]})
+    return TASTE
+
+
+def taste_hidden(r, favs, t=None, o=None):
+    """Не в моём вкусе: металл и хард-рок, зарубежный рэп, евродиско (по жанру раздачи, разделу трекера, жанрам MusicBrainz)."""
+    t = t or taste()
+    a = r["akey"] or ""
+    if a in t["keep"] or is_fav(r, favs):
+        return False
+    if a and a in t["artists"]:
+        return True
+    g = (r["genre"] or "").lower()
+    mg = " / ".join(t["mbg"].get(a) or [])
+    if r["cat"] in METAL_FORUMS or t["g"].search(g) or (mg and t["g"].search(mg)):
+        return True
+    if t["fg"].search(g) or (mg and t["fg"].search(mg.split(" / ")[0])):
+        return origin(r, o) == "fo"
+    return False
+
+
 def is_fav(r, favs):
     if not favs:
         return False
@@ -854,6 +902,8 @@ def list_view(tab, kind, flt, period="all", cn="", limit=200):
         args.append(NOW() - (7 if period == "week" else 31) * 86400)
     with db() as c:
         rows = [r for r in c.execute(q, args).fetchall() if r["akey"] not in blocked]
+    t = taste()
+    rows = [r for r in rows if not taste_hidden(r, favs, t, o)]
     if cn in ("ru", "fo"):
         rows = [r for r in rows if origin(r, o) == cn]
     if tab == "top":
@@ -1187,12 +1237,16 @@ def artists_view(cn=""):
     o = origins()
     ok = lambda k, n: cn not in ("ru", "fo") or origin_of_artist(k, n, o) == cn
     with db() as c:
-        rows = c.execute("SELECT akey, artist, rank FROM rel WHERE hidden=0 AND rank>=4 AND akey!=''").fetchall()
+        rows = c.execute("SELECT * FROM rel WHERE hidden=0 AND rank>=4 AND akey!=''").fetchall()
         arts = {r["akey"]: dict(r) for r in c.execute("SELECT * FROM artists")}
         allr = c.execute("SELECT akey, artist, rank FROM rel WHERE hidden=0 AND rank>=2").fetchall()
-    cnt = {}
+    cnt, bad = {}, {}
+    t = taste()
     for r in rows:
         cnt[r["akey"]] = cnt.get(r["akey"], 0) + 1
+        if taste_hidden(r, favs, t, o):
+            bad[r["akey"]] = bad.get(r["akey"], 0) + 1
+    cnt = {k: n for k, n in cnt.items() if bad.get(k, 0) * 2 < n}      # у артиста больше половины раздач «не по вкусу» — не показываем
     fav_out = []
     for k, n in sorted(favs.items(), key=lambda x: x[1].lower()):
         m = sum(1 for r in allr if r["akey"] == k or " %s " % k in " " + norm(r["artist"]) + " ")

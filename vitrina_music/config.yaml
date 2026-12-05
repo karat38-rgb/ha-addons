@@ -1,5 +1,5 @@
 name: Витрина Музыка
-version: "0.1.5"
+version: "0.1.6"
 slug: vitrina_music
 description: Концерты и альбомы с отличным звуком (Atmos, DTS-HD MA, TrueHD, многоканальный, Hi-Res) с Rutracker через Jackett, кнопка «Скачать» в Transmission.
 arch:
@@ -39,6 +39,10 @@ options:
     - soul
     - джаз
     - соул
+  hide_genres: [metal, hard rock, heavy, thrash, death, doom, grindcore, metalcore, deathcore, djent, sludge, stoner, hardcore, eurodance, euro disco, euro-disco, eurodisco, italo disco, italo-disco, europop, euro pop, hi-nrg, disco, метал, хард-рок, хеви, евродиско, диско]
+  hide_foreign_genres: [rap, hip-hop, hip hop, trap, drill, grime, gangsta, рэп, хип-хоп]
+  hide_artists: [Modern Talking, Ace of Base, C.C. Catch, Bad Boys Blue, Blue System, Dieter Bohlen, Boney M., Army of Lovers, Dr. Alban, E-Type, Haddaway, Captain Jack, La Bouche, Real McCoy, Snap!, 2 Unlimited, Culture Beat, Scooter, Sandra, Joy, London Boys, Arabesque, Fancy, Savage, Den Harrow, Secret Service, Eruption, Baccara, Silent Circle, Twenty 4 Seven, Corona, Alexia]
+  keep_artists: [Metallica]
 schema:
   jackett_url: url
   jackett_api_key: password
@@ -50,4 +54,12 @@ schema:
   artists:
     - str
   genres:
+    - str
+  hide_genres:
+    - str
+  hide_foreign_genres:
+    - str
+  hide_artists:
+    - str
+  keep_artists:
     - str
