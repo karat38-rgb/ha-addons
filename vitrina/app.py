@@ -1104,8 +1104,8 @@ def downloads_view():
 
 
 def films_view(tab, kind):
-    days = {"week": 7, "month": 30, "top": 30}.get(tab, 7)
-    since = time.time() - days * 86400
+    # «Топ» — за всё время: лучшие картины, которых у вас нет в таком качестве
+    since = 0 if tab == "top" else time.time() - {"week": 7, "month": 30}.get(tab, 7) * 86400
     with db() as c:
         keys = [r["film_key"] for r in c.execute(
             """SELECT DISTINCT r.film_key FROM releases r JOIN films f ON f.key=r.film_key
@@ -1148,6 +1148,8 @@ def films_view(tab, kind):
         f = films[key]
         if film_rejected(f, kind):
             continue
+        if tab == "top" and not (f["tmdb_done"] and f["tmdb_id"]):
+            continue           # без TMDB нет ни рейтинга, ни жанров — во «Все времена» не берём
         if kind == "serial":
             if f["tmdb_done"] and ((f["rating"] or 0) < 7.8 or (f["votes"] or 0) < 500):
                 continue
@@ -1196,6 +1198,8 @@ def films_view(tab, kind):
                 v["tag"] = ("Лучшая версия" if best_is_fresh else "Лучшая за всё время") + (" по картинке" if snd else "")
             elif r is snd:
                 v["tag"] = "Лучший звук"
+            elif tab == "top":
+                v["tag"] = ""
             elif r["created"] >= since:
                 v["tag"] = "Новая, качество как у лучшей" if quality_key(r) == quality_key(best) else "Новая раздача — хуже лучшей"
             else:
@@ -1230,7 +1234,7 @@ def films_view(tab, kind):
             "releases": views,
         })
     if tab == "top":
-        out.sort(key=lambda x: -x["score"])
+        out.sort(key=lambda x: (-x["score"], -(x["rating"] or 0)))
     else:
         out.sort(key=lambda x: (-x["newest"]))
     return out[:150]
