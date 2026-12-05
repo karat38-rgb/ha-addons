@@ -597,10 +597,15 @@ def files_summary(files):
     names = [f[0] for f in files]
     ext = lambda n: n.rsplit(".", 1)[-1].lower() if "." in n.rsplit("/", 1)[-1] else ""
     out = []
-    if any("BDMV/" in n or n.startswith("BDMV") for n in names):
-        big = max((f for f in files if ext(f[0]) == "m2ts"), key=lambda f: f[1], default=None)
-        out.append("Диск Blu-ray целиком (папка BDMV)" + (" · основная запись %s" % human_size(big[1]) if big else "") +
-                   " — Zidoo играет как диск, с меню")
+    disc = any("BDMV/" in n or n.startswith("BDMV") for n in names)
+    if disc:
+        m2 = sorted((f for f in files if ext(f[0]) == "m2ts"), key=lambda f: -f[1])
+        out.append("Диск Blu-ray целиком — Zidoo играет его как диск, с меню")
+        if m2:
+            out.append("Основная запись: %s" % human_size(m2[0][1]))
+            extra = [f for f in m2[1:] if f[1] > 50 * 2**20]
+            if extra:
+                out.append("Дополнительные материалы: %d (%s)" % (len(extra), human_size(sum(f[1] for f in extra))))
     isos = [f for f in files if ext(f[0]) == "iso"]
     if isos:
         out.append("Образ диска .iso (%s)" % ", ".join(human_size(f[1]) for f in isos[:4]) + " — Zidoo открывает напрямую")
@@ -617,9 +622,12 @@ def files_summary(files):
         out.append("обложки и сканы: %d" % len(imgs))
     if any(ext(n) in ("txt", "log", "nfo") and re.search(r"mediainfo|log", n, re.I) for n in names):
         out.append("внутри есть отчёт о качестве (MediaInfo / лог)")
-    top = sorted(files, key=lambda f: -f[1])[:12]
-    return {"lines": out, "total": human_size(total), "count": len(files),
-            "files": [[n, human_size(s)] for n, s in top]}
+    # список для «показать файлы»: треки и видео по порядку, без служебных файлов диска
+    show = [f for f in files if ext(f[0]) in AUD_EXT | VID_EXT | {"iso"} and "BDMV/" not in f[0]]
+    show.sort(key=lambda f: f[0].lower())
+    nice = lambda n: re.sub(r"\.[A-Za-z0-9]{2,4}$", "", n.rsplit("/", 1)[-1])
+    return {"v": 2, "lines": out, "total": human_size(total), "count": len(files),
+            "files": [[nice(n), human_size(s)] for n, s in show[:60]], "more": max(0, len(show) - 60)}
 
 
 def torrent_info(r):
@@ -651,6 +659,8 @@ def details(tid):
     if not r:
         raise RuntimeError("раздача не найдена")
     info = json.loads(r["info"]) if r["info"] else None
+    if info is not None and info.get("v") != 2 and "error" not in info:
+        info = None             # старая сводка (со служебными файлами) — пересобрать
     if info is None:
         try:
             info = torrent_info(r)
@@ -1657,7 +1667,7 @@ async function openDet(tid){const L=pvOpen(PV.length?PV[PV.length-1].name||'На
       ${i.snd_files?'<div class="sub">уточнено по именам файлов</div>':''}
       ${r.video?`<h3>Видео</h3><div class="ln">${esc(r.video)}</div>`:''}
       <h3>Что внутри</h3>${i.error?`<div class="sub">${esc(i.error)}</div>`:(i.lines||[]).map(x=>`<div class="ln">${esc(x)}</div>`).join('')+
-        `<div class="sub" style="margin:4px 0 6px">Всего ${i.count} файл(ов), ${esc(i.total)}</div>`+(i.files||[]).map(f=>`<div class="fl"><span>${esc(f[0])}</span><span>${esc(f[1])}</span></div>`).join('')+(i.count>(i.files||[]).length?`<div class="sub">…и ещё ${i.count-i.files.length}</div>`:'')}
+        `<div class="sub" style="margin:4px 0 6px">Всего ${esc(i.total)}</div>`+((i.files||[]).length?`<details class="mem"><summary>${(i.lines||[]).some(x=>x.includes('трек'))?'Треки':'Файлы'} (${i.files.length+(i.more||0)})</summary>`+i.files.map(f=>`<div class="fl"><span>${esc(f[0])}</span><span>${esc(f[1])}</span></div>`).join('')+(i.more?`<div class="sub">…и ещё ${i.more}</div>`:'')+'</details>':'')}
       ${r.tracks&&r.tracks.length?`<h3>Треки (по Deezer)</h3>`+r.tracks.map((t,k)=>`<div class="tk"><span class="n">${k+1}</span><span>${esc(t[0])}</span><span class="d">${esc(t[1])}</span></div>`).join(''):''}
       <div class="acts" style="margin-top:20px">${r.dl?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>`}</div>
       <div class="sub" style="margin-top:14px;word-break:break-word">${esc(r.title)}</div>
