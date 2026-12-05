@@ -363,7 +363,7 @@ def store(items):
         for it in items:
             if not it["url"] or not any(3000 <= x < 3100 and x != 3030 for x in it["cats"]):
                 continue
-            if any(x - 100000 in NOT_MUSIC for x in it["cats"]) or re.search(r"RUS\(|\bMVO\b|\bAVO\b|дубляж|кар[ао]оке|karaoke", it["title"], re.I):
+            if any(x - 100000 in NOT_MUSIC for x in it["cats"]) or re.search(r"RUS\(|\bMVO\b|\bAVO\b|дубляж|кар[ао]оке|karaoke|минусовк", it["title"], re.I):
                 continue
             m = re.search(r"t=(\d+)", it["url"])
             tid = m.group(1) if m else it["url"]
@@ -1275,6 +1275,37 @@ def about_view(akey, name):
     return out
 
 
+DISCO_RX = re.compile(r"дискограф|discograph|\bcollection\b|\bколлекция\b|антолог|anthology|box set|полное собрание|\d+\s*(?:альбом|релиз)", re.I)
+ALB_SEEN = {}
+
+
+def album_view(akey, name, title):
+    """Экран альбома: все раздачи этого альбома (любого качества, лучшие сверху) и дискографии, где он может быть."""
+    words = [w for w in base_title(title).split() if len(w) >= 2] or norm(title).split()
+    an = [w for w in norm(name).split() if len(w) >= 3] or norm(name).split()
+    qn = lambda x: re.sub(r"\s*[\(\[].*?[\)\]]", "", x).replace("ё", "е").replace("Ё", "Е").strip()
+    for q in (qn(name) + " " + qn(title), qn(name)):
+        if NOW() - ALB_SEEN.get(q, 0) > 6 * 3600:
+            try:
+                store(jackett(q, MUSIC_ANY))
+                ALB_SEEN[q] = NOW()
+            except Exception as e:
+                log("альбом на трекере:", e)
+    favs = fav_keys()
+    with db() as c:
+        rows = c.execute("SELECT * FROM rel WHERE kind='music' OR kind='concert'").fetchall()
+    mine = lambda r: (akey and r["akey"] == akey) or all(w in norm(r["title"]) for w in an)
+    rows = [r for r in rows if mine(r) and not re.search(r"минусовк|кар[ао]оке|karaoke", r["title"] or "", re.I)]
+    hit = lambda r: all(w in norm(r["album"]) or w in norm(r["title"]) for w in words)
+    hits = [r for r in rows if hit(r)]
+    disco = [r for r in rows if r["kind"] == "music" and not hit(r) and DISCO_RX.search(r["title"] or "")]
+    order = lambda r: (-(r["rank"] or 0), -(r["seeders"] or 0))
+    hits.sort(key=order)
+    disco.sort(key=order)
+    return {"title": title, "artist": name, "hits": [view(r, favs) for r in hits[:30]],
+            "disco": [view(r, favs) for r in disco[:20]]}
+
+
 def wiki_worker():
     """Готовим справки заранее, по одной в 40 с: мои артисты, «Артисты», свежие концерты и альбомы."""
     time.sleep(120)
@@ -1436,6 +1467,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, artists_view(qs.get("cn", "")))
             if u.path == "/api/details":
                 return self.send(200, details(qs.get("tid") or ""))
+            if u.path == "/api/album":
+                return self.send(200, album_view(qs.get("key") or "", qs.get("name") or "", qs.get("title") or ""))
             if u.path == "/api/about":
                 return self.send(200, about_view(qs.get("key") or "", qs.get("name") or qs.get("key") or ""))
             if u.path == "/api/wiki":
@@ -1594,6 +1627,7 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .ab .at{font-size:12.5px;font-weight:600;line-height:1.25;margin-top:5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;pointer-events:none}
 .ab .ay{font-size:11.5px;color:var(--muted);pointer-events:none}
 .ab .ah{font-size:11.5px;font-weight:700;color:#7fd6a6;pointer-events:none}.ab .ah.r6,.ab .ah.r4{color:var(--acc)}
+.mlb{display:block;width:100%;text-align:left;background:none;border:0;color:inherit;font:inherit;padding:0;cursor:pointer}
 .mem{border-top:1px solid var(--line);padding:11px 4px;margin-top:6px}.mem summary{font-weight:700;font-size:15px}
 .ml{padding:6px 0;font-size:14px;border-bottom:1px solid #22252d}.ml .now{font-size:11px;color:var(--ok);font-weight:700}
 .rel{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px;scrollbar-width:none}.rel::-webkit-scrollbar{display:none}.rel .ac{flex:none;width:84px}
@@ -1726,12 +1760,12 @@ async function loadAbout(L,key,name){const box=L.el.querySelector('.about');if(!
   try{const a=await (await fetch('/api/about?key='+encodeURIComponent(key)+'&name='+encodeURIComponent(name))).json();
     const facts=[a.type,a.country,a.years,(a.genres||[]).join(', ')].filter(Boolean).join(' · ');
     let h=facts?`<div class="facts">${esc(facts)}</div>`:'';
-    if(a.albums&&a.albums.length)h+=`<h2>Знаковые альбомы</h2><div class="hint" style="margin:-4px 4px 8px">по числу слушателей Deezer; зелёная пометка — есть раздача с хорошим звуком</div><div class="alb">`+a.albums.map(x=>
-      `<button class="ab" ${x.rel?`data-det="${esc(x.rel.tid)}"`:`data-sq="${esc(name+' '+x.title)}"`}><img src="${esc(x.cover)}" loading="lazy" alt="" ${x.rel?`data-det="${esc(x.rel.tid)}"`:`data-sq="${esc(name+' '+x.title)}"`}>
-       <div class="at">${esc(x.title)}</div><div class="ay">${esc(x.year||'')}</div>${x.rel?`<div class="ah r${x.rel.rank}">${esc(x.rel.snd)}</div>`:'<div class="ay">искать на трекере</div>'}</button>`).join('')+'</div>';
+    if(a.albums&&a.albums.length)h+=`<h2>Знаковые альбомы</h2><div class="hint" style="margin:-4px 4px 8px">по числу слушателей Deezer; нажмите на альбом — покажу, какие раздачи есть</div><div class="alb">`+a.albums.map(x=>
+      `<button class="ab" data-alb="${esc(x.title)}" data-akey="${esc(key)}" data-aname="${esc(name)}"><img src="${esc(x.cover)}" loading="lazy" alt="">
+       <div class="at">${esc(x.title)}</div><div class="ay">${esc(x.year||'')}</div>${x.rel?`<div class="ah r${x.rel.rank}">${esc(x.rel.snd)}</div>`:'<div class="ay">посмотреть раздачи ›</div>'}</button>`).join('')+'</div>';
     if(a.members&&a.members.length)h+=`<details class="mem"><summary>Состав (${a.members.length})</summary>`+a.members.map(m=>`<div class="ml"><b>${esc(m.name)}</b>${m.now?' <span class="now">сейчас</span>':''}<div class="sub">${esc([m.roles,m.years].filter(Boolean).join(' · '))}</div></div>`).join('')+'</details>';
     if(a.groups&&a.groups.length)h+=`<details class="mem"><summary>Группы (${a.groups.length})</summary>`+a.groups.map(m=>`<div class="ml"><b>${esc(m.name)}</b><div class="sub">${esc([m.roles,m.years].filter(Boolean).join(' · '))}</div></div>`).join('')+'</details>';
-    if(a.studio&&a.studio.length)h+=`<details class="mem"><summary>Студийные альбомы (${a.studio.length})</summary>`+a.studio.map(s=>`<div class="ml"><span class="sub" style="display:inline-block;width:42px">${esc(s[0])}</span>${esc(s[1])}</div>`).join('')+'</details>';
+    if(a.studio&&a.studio.length)h+=`<details class="mem"><summary>Студийные альбомы (${a.studio.length})</summary>`+a.studio.map(s=>`<button class="ml mlb" data-alb="${esc(s[1])}" data-akey="${esc(key)}" data-aname="${esc(name)}"><span class="sub" style="display:inline-block;width:42px">${esc(s[0])}</span>${esc(s[1])} <span class="sub">›</span></button>`).join('')+'</details>';
     if(a.top&&a.top.length)h+=`<details class="mem"><summary>Популярные песни</summary>`+a.top.map((t,i)=>`<div class="ml"><span class="sub" style="display:inline-block;width:22px">${i+1}</span>${esc(t[0])} <span class="sub">— ${esc(t[1])}</span></div>`).join('')+'</details>';
     if(a.related&&a.related.length)h+=`<h2>Похожие артисты</h2><div class="rel">`+a.related.map(r=>`<button class="ac" data-art="${esc(r.akey)}" data-aname="${esc(r.name)}">${aface(r)}<div class="an">${esc(r.name)}</div></button>`).join('')+'</div>';
     box.innerHTML=h||'';}
@@ -1752,6 +1786,14 @@ async function openDet(tid){const L=pvOpen(PV.length?PV[PV.length-1].name||'На
       <div class="acts" style="margin-top:18px">${r.dl?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>`}</div>
       ${(()=>{const fl=(i.files||[]).map(f=>f[0]),tr=fl.length?fl:(r.tracks||[]).map(t=>t[0]);return tr.length?`<details class="mem" style="margin-top:16px"><summary>${fl.length&&!(i.what||'').includes('трек')?'Файлы':'Треки'} (${tr.length+(fl.length?i.more||0:0)})</summary>`+tr.map((t,k)=>`<div class="tk"><span class="n">${k+1}</span><span>${esc(t)}</span></div>`).join('')+'</details>':''})()}
       <a class="ext" target="_blank" rel="noopener" href="${esc(r.url)}" style="font-size:12.5px">Подробно на трекере ↗</a>`}
+  catch(e){box.innerHTML='<div class="empty">Не получилось: '+esc(e.message)+'</div>'}}
+async function openAlbum(key,name,title){const L=pvOpen(PV.length?PV[PV.length-1].name||'Назад':'Музыка');L.name=title;
+  L.el.innerHTML=`<div class="pvh">${navh(PV.length>1?PV[PV.length-2].name||'Назад':'Музыка')}</div><div class="det"><div class="al" style="font-size:19px;font-weight:700">${esc(title)}</div><div class="sub">${esc(name)}</div><div class="alist"><div class="empty">Ищу раздачи этого альбома на трекере…</div></div></div>`;
+  const box=L.el.querySelector('.alist');
+  try{const d=await (await fetch('/api/album?key='+encodeURIComponent(key)+'&name='+encodeURIComponent(name)+'&title='+encodeURIComponent(title))).json();
+    let h=d.hits.length?`<h3>Раздачи альбома — лучшие сверху</h3>`+d.hits.map(item).join(''):'<div class="empty" style="padding:22px 4px">Отдельных раздач этого альбома на трекере нет.</div>';
+    if(d.disco.length)h+=`<h3>${d.hits.length?'Ещё может быть в дискографиях':'Но он может быть в дискографиях'}</h3>`+d.disco.map(item).join('');
+    box.innerHTML=h}
   catch(e){box.innerHTML='<div class="empty">Не получилось: '+esc(e.message)+'</div>'}}
 async function openWiki(key,name){const sh=document.getElementById('wk'),box=sh.querySelector('.box');
   const head=`<div class="grab"><b>${esc(name)}</b><button data-wkclose aria-label="Закрыть">✕</button></div>`;
@@ -1783,8 +1825,9 @@ document.addEventListener('click',async e=>{const t=e.target;
   if(t.dataset.back!==undefined){history.back();return}
   if(t.dataset.close!==undefined){history.go(-PV.length);return}
   const a=t.closest&&t.closest('[data-art]');if(a){openArtist(a.dataset.art,a.dataset.aname);return}
-  if(t.dataset.det){openDet(t.dataset.det);return}
-  if(t.dataset.sq){openSearch(t.dataset.sq);return}
+  const al=t.closest&&t.closest('[data-alb]');if(al){openAlbum(al.dataset.akey,al.dataset.aname,al.dataset.alb);return}
+  const dt=t.closest&&t.closest('[data-det]');if(dt&&!t.closest('[data-dl],[data-hide]')){openDet(dt.dataset.det);return}
+  const sq=t.closest&&t.closest('[data-sq]');if(sq){openSearch(sq.dataset.sq);return}
   const w=t.closest&&t.closest('[data-wiki]');if(w){openWiki(w.dataset.wiki,w.dataset.aname);return}
   if(t.dataset.org){await fetch('/api/origin',{method:'POST',body:JSON.stringify({akey:t.dataset.org,name:t.dataset.aname,ru:t.dataset.ru==='1'})});
     toast('Запомнил');openArtist(t.dataset.org,t.dataset.aname,PV[PV.length-1]);return}
