@@ -626,7 +626,19 @@ def files_summary(files):
     show = [f for f in files if ext(f[0]) in AUD_EXT | VID_EXT | {"iso"} and "BDMV/" not in f[0]]
     show.sort(key=lambda f: f[0].lower())
     nice = lambda n: re.sub(r"\.[A-Za-z0-9]{2,4}$", "", n.rsplit("/", 1)[-1])
-    return {"v": 2, "lines": out, "total": human_size(total), "count": len(files),
+    # одна строка «что это» простыми словами
+    w = []
+    if disc:
+        w.append("Диск Blu-ray с меню")
+    elif isos:
+        w.append("Образ диска")
+    elif vids:
+        w.append("Видео одним файлом" if len(vids) == 1 else "Видео: %d файл%s" % (len(vids), "а" if len(vids) < 5 else "ов"))
+    if auds and not disc:
+        n = len(auds)
+        w.append("%d трек%s" % (n, "" if n % 10 == 1 and n % 100 != 11 else "а" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "ов"))
+    w.append(human_size(total))
+    return {"v": 3, "what": ", ".join(w), "lines": out, "total": human_size(total), "count": len(files),
             "files": [[nice(n), human_size(s)] for n, s in show[:60]], "more": max(0, len(show) - 60)}
 
 
@@ -659,7 +671,7 @@ def details(tid):
     if not r:
         raise RuntimeError("раздача не найдена")
     info = json.loads(r["info"]) if r["info"] else None
-    if info is not None and info.get("v") != 2 and "error" not in info:
+    if info is not None and info.get("v") != 3 and "error" not in info:
         info = None             # старая сводка (со служебными файлами) — пересобрать
     if info is None:
         try:
@@ -884,6 +896,25 @@ def human_size(b):
     return "%.1f ГБ" % (b / 2**30) if b >= 2**30 * 0.95 else "%d МБ" % max(1, b / 2**20)
 
 
+SND_LABEL = {6: (5, "Atmos, без сжатия"), 5: (4, "Объёмный, без сжатия"), 4: (3, "Atmos, сжатый"),
+             3: (2, "Объёмный, сжатый"), 2: (2, "Стерео, как на CD"), 1: (1, "Обычный звук")}
+
+
+def snd_plain(r):
+    if r["snd"] == "hires":
+        return 3, "Стерео высокого качества"
+    return SND_LABEL.get(min(r["rank"] or 1, 6), (1, "Обычный звук"))
+
+
+def video_plain(r):
+    res = (r["res"] or "").lower()
+    q = "4K" if "2160" in res else "Full HD" if "1080" in res else "HD" if "720" in res else \
+        "обычное качество" if res else ""
+    h = r["hdr"] or ""
+    hd = "Dolby Vision" if re.search(r"DV|Dolby", h, re.I) else "HDR" if h else ""
+    return " ".join(x for x in (q, hd) if x)
+
+
 def view(r, favs=None):
     vid = ""
     if r["kind"] == "concert":
@@ -894,7 +925,9 @@ def view(r, favs=None):
             "snd_text": r["snd_text"], "video": vid, "src": r["src"] if r["kind"] == "music" else "",
             "size": human_size(r["size"] or 0), "seeders": r["seeders"], "grabs": r["grabs"], "pub": r["pub"],
             "url": r["url"], "title": r["title"], "downloaded": bool(r["downloaded"]),
-            "fav": is_fav(r, favs) if favs is not None else False}
+            "fav": is_fav(r, favs) if favs is not None else False,
+            "stars": snd_plain(r)[0], "snd_label": snd_plain(r)[1],
+            "pic": video_plain(r) if r["kind"] == "concert" else ""}
 
 
 def list_view(tab, kind, flt, period="all", cn="", limit=200):
@@ -1193,7 +1226,7 @@ def about_view(akey, name):
         hits = [r for r in rows if k and len(k) >= 3 and base_title(r["album"]) and same(k, base_title(r["album"]))]
         if hits:
             b = max(hits, key=lambda r: (r["rank"], r["seeders"] or 0))
-            al["rel"] = {"tid": b["tid"], "snd": b["snd_text"], "rank": b["rank"], "n": len(hits)}
+            al["rel"] = {"tid": b["tid"], "snd": "★" * snd_plain(b)[0] + " " + snd_plain(b)[1], "rank": b["rank"], "n": len(hits)}
     return out
 
 
@@ -1473,6 +1506,8 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .sub{color:var(--muted);font-size:12.5px;margin-top:3px}
 .snd{margin-top:6px;font-size:13px;font-weight:700;color:var(--acc)}
 .snd.r5{color:#7fd6a6}.snd.r4{color:#c9b6ff}.snd.r3,.snd.r2{color:#c3c8d0}.snd.r1{color:var(--muted)}
+.snd .stars{color:#f5c451;letter-spacing:1px}.snd .stars .off{color:#3a3f48}.snd.s5{color:#f5c451}.snd.s4{color:#7fd6a6}.snd.s3{color:#c9b6ff}.snd.s2{color:#c3c8d0}.snd.s1{color:var(--muted)}
+.warn{color:#e8a25c!important}
 .snd .gs{font-weight:500;color:var(--muted);font-size:11.5px;margin-left:4px}
 .vd{font-size:12.5px;color:#c3c8d0;margin-top:2px}
 .acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:9px;align-items:center}
@@ -1580,13 +1615,15 @@ function chips(){const el=document.getElementById('flt');const show=['concert','
   el.innerHTML=FL.map(([v,t])=>`<button data-f="${v}" class="${S.f[S.tab]===v?'on':''}">${t}</button>`).join('')}
 document.getElementById('flt').onclick=e=>{const b=e.target.closest('[data-f]');if(!b)return;S.f[S.tab]=b.dataset.f;load()};
 const ini=n=>esc((n||'?').split(/\s+/).map(w=>w[0]).slice(0,2).join('').toUpperCase());
+function sndp(r,big){return `<div class="snd s${r.stars}"${big?' style="font-size:16px"':''}><span class="stars">${'★'.repeat(r.stars)}<span class="off">${'★'.repeat(5-r.stars)}</span></span> ${esc(r.snd_label)}${r.sure?'':'<span class="gs">скорее всего</span>'}</div>`}
 function item(r){
-  const sub=[r.year,r.genre,r.size,'сидов '+r.seeders,ago(r.pub)].filter(Boolean).join(' · ');
+  const sub=[r.year,r.size].filter(Boolean).join(' · ');
   return `<div class="it ${r.kind}"><img class="cv" loading="lazy" src="/cover/${esc(r.tid)}" alt="" data-det="${esc(r.tid)}">
    <div class="mt">${r.artist?`<button class="ar" data-art="${esc(r.akey)}" data-aname="${esc(r.artist)}">${esc(r.artist)}${r.fav?'<span class="st">★</span>':''}</button>`:''}
    <div class="al" data-det="${esc(r.tid)}">${esc(r.album)}</div><div class="sub">${esc(sub)}</div>
-   <div class="snd r${r.rank>=6?'':r.rank}">${esc(r.snd_text)}${r.sure?'':'<span class="gs">по источнику</span>'}</div>
-   ${r.video?`<div class="vd">Видео: ${esc(r.video)}</div>`:r.src?`<div class="vd">Источник: ${esc(r.src)}</div>`:''}
+   ${sndp(r)}
+   ${r.pic?`<div class="vd">Картинка: ${esc(r.pic)}</div>`:''}
+   ${r.seeders<3&&!r.dl&&!r.downloaded?'<div class="vd warn">Мало раздающих — может качаться долго</div>':''}
    ${r.dl?`<div class="dlst ${r.dl.done?'ok':r.dl.problem?'bad':''}">${esc(r.dl.state)}</div>`:''}
    <div class="acts">${r.dl?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>
      <button class="btn" data-hide="${esc(r.tid)}" data-akey="${esc(r.akey)}">Неинтересно</button>`}
@@ -1646,7 +1683,7 @@ async function loadAbout(L,key,name){const box=L.el.querySelector('.about');if(!
     let h=facts?`<div class="facts">${esc(facts)}</div>`:'';
     if(a.albums&&a.albums.length)h+=`<h2>Знаковые альбомы</h2><div class="hint" style="margin:-4px 4px 8px">по числу слушателей Deezer; зелёная пометка — есть раздача с хорошим звуком</div><div class="alb">`+a.albums.map(x=>
       `<button class="ab" ${x.rel?`data-det="${esc(x.rel.tid)}"`:`data-sq="${esc(name+' '+x.title)}"`}><img src="${esc(x.cover)}" loading="lazy" alt="" ${x.rel?`data-det="${esc(x.rel.tid)}"`:`data-sq="${esc(name+' '+x.title)}"`}>
-       <div class="at">${esc(x.title)}</div><div class="ay">${esc(x.year||'')}</div>${x.rel?`<div class="ah r${x.rel.rank}">${esc(x.rel.snd.split(' (')[0])}</div>`:'<div class="ay">искать на трекере</div>'}</button>`).join('')+'</div>';
+       <div class="at">${esc(x.title)}</div><div class="ay">${esc(x.year||'')}</div>${x.rel?`<div class="ah r${x.rel.rank}">${esc(x.rel.snd)}</div>`:'<div class="ay">искать на трекере</div>'}</button>`).join('')+'</div>';
     if(a.members&&a.members.length)h+=`<details class="mem"><summary>Состав (${a.members.length})</summary>`+a.members.map(m=>`<div class="ml"><b>${esc(m.name)}</b>${m.now?' <span class="now">сейчас</span>':''}<div class="sub">${esc([m.roles,m.years].filter(Boolean).join(' · '))}</div></div>`).join('')+'</details>';
     if(a.groups&&a.groups.length)h+=`<details class="mem"><summary>Группы (${a.groups.length})</summary>`+a.groups.map(m=>`<div class="ml"><b>${esc(m.name)}</b><div class="sub">${esc([m.roles,m.years].filter(Boolean).join(' · '))}</div></div>`).join('')+'</details>';
     if(a.studio&&a.studio.length)h+=`<details class="mem"><summary>Студийные альбомы (${a.studio.length})</summary>`+a.studio.map(s=>`<div class="ml"><span class="sub" style="display:inline-block;width:42px">${esc(s[0])}</span>${esc(s[1])}</div>`).join('')+'</details>';
@@ -1662,16 +1699,14 @@ async function openDet(tid){const L=pvOpen(PV.length?PV[PV.length-1].name||'На
     box.innerHTML=`<img class="big" src="${r.cover?esc(r.cover):'/cover/'+esc(r.tid)}" alt="">
       ${r.artist?`<button class="ar" data-art="${esc(r.akey)}" data-aname="${esc(r.artist)}" style="font-size:19px">${esc(r.artist)}${r.fav?'<span class="st">★</span>':''}</button>`:''}
       <div class="al" style="font-size:16px">${esc(r.album)}</div>
-      <div class="sub">${esc([r.year,r.genre,r.size,'сидов '+r.seeders,r.grabs?'скачали '+r.grabs:'',ago(r.pub)].filter(Boolean).join(' · '))}</div>
-      <h3>Звук</h3><div class="snd r${r.rank>=6?'':r.rank}" style="font-size:15px">${esc(r.snd_text)}${r.sure?'':'<span class="gs">угадан по источнику</span>'}</div>
-      ${i.snd_files?'<div class="sub">уточнено по именам файлов</div>':''}
-      ${r.video?`<h3>Видео</h3><div class="ln">${esc(r.video)}</div>`:''}
-      <h3>Что внутри</h3>${i.error?`<div class="sub">${esc(i.error)}</div>`:(i.lines||[]).map(x=>`<div class="ln">${esc(x)}</div>`).join('')+
-        `<div class="sub" style="margin:4px 0 6px">Всего ${esc(i.total)}</div>`+((i.files||[]).length?`<details class="mem"><summary>${(i.lines||[]).some(x=>x.includes('трек'))?'Треки':'Файлы'} (${i.files.length+(i.more||0)})</summary>`+i.files.map(f=>`<div class="fl"><span>${esc(f[0])}</span><span>${esc(f[1])}</span></div>`).join('')+(i.more?`<div class="sub">…и ещё ${i.more}</div>`:'')+'</details>':'')}
-      ${r.tracks&&r.tracks.length?`<h3>Треки (по Deezer)</h3>`+r.tracks.map((t,k)=>`<div class="tk"><span class="n">${k+1}</span><span>${esc(t[0])}</span><span class="d">${esc(t[1])}</span></div>`).join(''):''}
-      <div class="acts" style="margin-top:20px">${r.dl?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>`}</div>
-      <div class="sub" style="margin-top:14px;word-break:break-word">${esc(r.title)}</div>
-      <a class="ext" target="_blank" rel="noopener" href="${esc(r.url)}">Полное описание на Rutracker ↗</a>`}
+      <div class="sub">${esc(r.year||'')}</div>
+      <h3>Звук</h3>${sndp(r,1)}
+      ${r.pic?`<h3>Картинка</h3><div class="ln">${esc(r.pic)}</div>`:''}
+      <h3>Что это</h3><div class="ln">${i.error?esc(r.size):esc(i.what||r.size)}</div>
+      ${r.seeders<3?'<div class="sub warn">Мало раздающих — может качаться долго</div>':''}
+      <div class="acts" style="margin-top:18px">${r.dl?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>`}</div>
+      ${(()=>{const fl=(i.files||[]).map(f=>f[0]),tr=fl.length?fl:(r.tracks||[]).map(t=>t[0]);return tr.length?`<details class="mem" style="margin-top:16px"><summary>${fl.length&&!(i.what||'').includes('трек')?'Файлы':'Треки'} (${tr.length+(fl.length?i.more||0:0)})</summary>`+tr.map((t,k)=>`<div class="tk"><span class="n">${k+1}</span><span>${esc(t)}</span></div>`).join('')+'</details>':''})()}
+      <a class="ext" target="_blank" rel="noopener" href="${esc(r.url)}" style="font-size:12.5px">Подробно на трекере ↗</a>`}
   catch(e){box.innerHTML='<div class="empty">Не получилось: '+esc(e.message)+'</div>'}}
 async function openWiki(key,name){const sh=document.getElementById('wk'),box=sh.querySelector('.box');
   const head=`<div class="grab"><b>${esc(name)}</b><button data-wkclose aria-label="Закрыть">✕</button></div>`;
