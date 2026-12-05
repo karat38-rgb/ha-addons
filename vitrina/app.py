@@ -2639,6 +2639,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, sound_view(qs.get("level") or "4", qs.get("sort", "rating"), qs.get("kind", "movie")))
             if u.path == "/api/card":
                 return self.send(200, film_card(qs.get("key") or "", qs.get("full") == "1") or {"error": "нет раздач"})
+            if u.path == "/api/library":
+                return self.send(200, {"items": json.loads(state_get("library", "[]"))})
             if u.path == "/api/replace_check":
                 out = {"night": is_night(), "pc_online": pc_online(), "ha_token": bool(os.environ.get("SUPERVISOR_TOKEN"))}
                 with db() as c:
