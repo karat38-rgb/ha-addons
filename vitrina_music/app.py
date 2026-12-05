@@ -68,10 +68,11 @@ def init_db():
           photo TEXT, fans INT, checked REAL, searched REAL);
         CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
         """)
-        try:
-            c.execute("ALTER TABLE rel ADD COLUMN info TEXT")
-        except sqlite3.OperationalError:
-            pass
+        for sql in ("ALTER TABLE rel ADD COLUMN info TEXT", "ALTER TABLE artists ADD COLUMN ru INT"):
+            try:
+                c.execute(sql)
+            except sqlite3.OperationalError:
+                pass
 
 
 def state_get(k, default=None):
@@ -121,7 +122,10 @@ MCH = [1759, 1927, 1170, 1852]          # многоканальная музы�
 NOT_MUSIC = {185, 809}                  # звуковые дорожки к фильмам
 HIRES = [1164, 1884, 1885, 2513, 1755, 1757, 1890, 1396, 2302, 2346, 2303, 2345, 1893, 1397, 2512]
 JAZZ_SOUL = {2302, 2346, 2303}
-MUSIC_ANY = "3000,3010,3020,3040"      # вся музыка и музыкальное видео (без аудиокниг)
+MUSIC_ANY = "3000,3010,3020,3040"
+# разделы трекера с пометкой «Отечественная / Советская / России и СССР / Шансон» и «Зарубежная / Иностранная»
+RU_FORUMS = {9, 81, 106, 208, 239, 281, 402, 424, 425, 441, 469, 475, 539, 667, 691, 722, 752, 812, 920, 941, 988, 1121, 1122, 1173, 1215, 1217, 1220, 1221, 1282, 1334, 1335, 1361, 1468, 1486, 1586, 1613, 1634, 1635, 1666, 1758, 1772, 1791, 1792, 1900, 2008, 2043, 2045, 2269, 2271, 2295, 2296, 2297, 2298, 2343, 2401, 2426, 2435, 2436, 2453, 2461, 2495, 2511}
+FOREIGN_FORUMS = {7, 101, 119, 166, 189, 209, 313, 399, 428, 429, 431, 446, 484, 489, 499, 521, 525, 731, 785, 786, 877, 909, 930, 986, 1038, 1039, 1172, 1247, 1248, 1264, 1274, 1330, 1331, 1340, 1362, 1444, 1457, 1665, 1698, 1714, 1715, 1716, 1732, 1756, 1783, 1788, 1789, 1790, 1795, 1799, 2041, 2042, 2080, 2183, 2258, 2267, 2268, 2286, 2287, 2288, 2289, 2351, 2362, 2365, 2366, 2378, 2379, 2388, 2413, 2465, 2497, 2508, 2540}      # вся музыка и музыкальное видео (без аудиокниг)
 
 
 def jackett(q, cats):
@@ -332,7 +336,7 @@ def store(items):
         for it in items:
             if not it["url"] or not any(3000 <= x < 3100 and x != 3030 for x in it["cats"]):
                 continue
-            if any(x - 100000 in NOT_MUSIC for x in it["cats"]) or re.search(r"RUS\(|\bMVO\b|\bAVO\b|дубляж", it["title"]):
+            if any(x - 100000 in NOT_MUSIC for x in it["cats"]) or re.search(r"RUS\(|\bMVO\b|\bAVO\b|дубляж|кар[ао]оке|karaoke", it["title"], re.I):
                 continue
             m = re.search(r"t=(\d+)", it["url"])
             tid = m.group(1) if m else it["url"]
@@ -362,6 +366,9 @@ def reparse_all():
         rows = c.execute("SELECT tid,title,cat,kind FROM rel").fetchall()
     with LOCK, db() as c:
         for r in rows:
+            if re.search(r"кар[ао]оке|karaoke", r["title"], re.I):
+                c.execute("DELETE FROM rel WHERE tid=?", (r["tid"],))
+                continue
             cats = [3020 if r["kind"] == "concert" else 3000, 100000 + (r["cat"] or 0)]
             p = parse({"title": r["title"], "cats": cats})
             c.execute("UPDATE rel SET artist=?,akey=?,album=?,year=?,genre=?,src=?,res=?,hdr=?,snd=?,rank=?,sure=?,snd_text=? WHERE tid=?",
@@ -372,7 +379,7 @@ def reparse_all():
 
 
 # ---------------------------------------------------------------- сбор
-PARSER_VER = "4"
+PARSER_VER = "5"
 FEEDS = [("", CONCERTS_UHD), ("", CONCERTS_HD), ("Blu-ray", CONCERTS_HD), ("", ATMOS)] + [("", [c]) for c in MCH + HIRES] + \
         [(q, MUSIC_ANY) for q in ("Atmos", "TrueHD", "DTS-HD", "DTS:X", "SACD", "DVD-Audio", "Multichannel", "5.1", "Blu-ray Audio", "LPCM")]
 
@@ -742,6 +749,56 @@ def blocked_keys():
         return {r["akey"] for r in c.execute("SELECT akey FROM artists WHERE blocked=1")}
 
 
+ORIGIN = {"t": 0, "votes": {}, "over": {}}
+
+
+def origins():
+    """Откуда артист: ручная отметка; иначе — в каких разделах трекера он встречается (отечественных или зарубежных)."""
+    if NOW() - ORIGIN["t"] < 300:
+        return ORIGIN
+    votes = {}
+    with db() as c:
+        for r in c.execute("SELECT akey, cat FROM rel WHERE akey!=''"):
+            v = 1 if r["cat"] in RU_FORUMS else -1 if r["cat"] in FOREIGN_FORUMS else 0
+            if v:
+                votes[r["akey"]] = votes.get(r["akey"], 0) + v
+        over = {r["akey"]: ("ru" if r["ru"] else "fo") for r in c.execute("SELECT akey, ru FROM artists WHERE ru IS NOT NULL")}
+    ORIGIN.update(t=NOW(), votes=votes, over=over)
+    return ORIGIN
+
+
+def name_origin(s):
+    s = s or ""
+    return "ru" if re.search(r"[а-яё]", s, re.I) and not re.search(r"[a-z]{2}", s, re.I) else "fo"
+
+
+def origin_of_artist(akey, name, o=None):
+    o = o or origins()
+    if akey in o["over"]:
+        return o["over"][akey]
+    v = o["votes"].get(akey, 0)
+    return "ru" if v > 0 else "fo" if v < 0 else name_origin(name)
+
+
+def origin(r, o=None):
+    o = o or origins()
+    if r["akey"] in o["over"]:
+        return o["over"][r["akey"]]
+    if r["cat"] in RU_FORUMS:
+        return "ru"
+    if r["cat"] in FOREIGN_FORUMS:
+        return "fo"
+    if r["akey"]:
+        v = o["votes"].get(r["akey"], 0)
+        if v:
+            return "ru" if v > 0 else "fo"
+    n = name_origin(r["artist"] or r["album"] or r["title"])
+    # «Алиса в стране чудес / Talbot & Wheeldon - Alice's…» — русский перевод зарубежного названия
+    if n == "ru" and re.search(r"[а-яё][^/\[\]]*\s/\s*[A-Za-z]{3}", r["title"], re.I):
+        return "fo"
+    return n
+
+
 def is_fav(r, favs):
     if not favs:
         return False
@@ -780,8 +837,9 @@ def view(r, favs=None):
             "fav": is_fav(r, favs) if favs is not None else False}
 
 
-def list_view(tab, kind, flt, period="all", limit=200):
+def list_view(tab, kind, flt, period="all", cn="", limit=200):
     favs = fav_keys()
+    o = origins()
     blocked = blocked_keys()
     snds = FILTERS.get(flt, FILTERS["good"])
     q = "SELECT * FROM rel WHERE hidden=0 AND snd IN (%s)" % ",".join("?" * len(snds))
@@ -794,6 +852,8 @@ def list_view(tab, kind, flt, period="all", limit=200):
         args.append(NOW() - (7 if period == "week" else 31) * 86400)
     with db() as c:
         rows = [r for r in c.execute(q, args).fetchall() if r["akey"] not in blocked]
+    if cn in ("ru", "fo"):
+        rows = [r for r in rows if origin(r, o) == cn]
     if tab == "top":
         rows.sort(key=lambda r: -score(r, favs))
     elif tab == "fav":
@@ -819,14 +879,17 @@ def artist_view(akey):
     mine = [r for r in rows if r["akey"] == akey or " %s " % akey in " " + norm(r["artist"]) + " "]
     mine.sort(key=lambda r: (-r["rank"], -(r["seeders"] or 0)))
     photo = artist_photo(akey, name)
-    return {"akey": akey, "name": name, "fav": bool(a and a["fav"]), "blocked": bool(a and a["blocked"]), "photo": photo,
+    o = origins()
+    return {"akey": akey, "name": name, "origin": origin_of_artist(akey, name, o), "origin_manual": akey in o["over"], "fav": bool(a and a["fav"]), "blocked": bool(a and a["blocked"]), "photo": photo,
             "fans": a["fans"] if a else None, "searched": a["searched"] if a else None,
             "concerts": [view(r, favs) for r in mine if r["kind"] == "concert"],
             "music": [view(r, favs) for r in mine if r["kind"] == "music"]}
 
 
-def artists_view():
+def artists_view(cn=""):
     favs = fav_keys()
+    o = origins()
+    ok = lambda k, n: cn not in ("ru", "fo") or origin_of_artist(k, n, o) == cn
     with db() as c:
         rows = c.execute("SELECT akey, artist, rank FROM rel WHERE hidden=0 AND rank>=4 AND akey!=''").fetchall()
         arts = {r["akey"]: dict(r) for r in c.execute("SELECT * FROM artists")}
@@ -838,9 +901,11 @@ def artists_view():
     for k, n in sorted(favs.items(), key=lambda x: x[1].lower()):
         m = sum(1 for r in allr if r["akey"] == k or " %s " % k in " " + norm(r["artist"]) + " ")
         a = arts.get(k) or {}
-        fav_out.append({"akey": k, "name": n, "photo": a.get("photo") or "", "n": m})
+        if ok(k, n):
+            fav_out.append({"akey": k, "name": n, "photo": a.get("photo") or "", "n": m})
     top = [{"akey": k, "name": (arts.get(k) or {}).get("name") or k, "photo": (arts.get(k) or {}).get("photo") or "", "n": n}
-           for k, n in sorted(cnt.items(), key=lambda x: -x[1]) if k not in favs and not (arts.get(k) or {}).get("blocked")][:40]
+           for k, n in sorted(cnt.items(), key=lambda x: -x[1]) if k not in favs and not (arts.get(k) or {}).get("blocked")
+           and ok(k, (arts.get(k) or {}).get("name") or k)][:40]
     return {"fav": fav_out, "top": top}
 
 
@@ -928,9 +993,9 @@ class H(BaseHTTPRequestHandler):
                 tab = qs.get("tab", "concert")
                 if tab == "dl":
                     return self.send(200, downloads_view())
-                return self.send(200, list_view(tab, qs.get("kind", ""), qs.get("f", "good"), qs.get("period", "all")))
+                return self.send(200, list_view(tab, qs.get("kind", ""), qs.get("f", "good"), qs.get("period", "all"), qs.get("cn", "")))
             if u.path == "/api/artists":
-                return self.send(200, artists_view())
+                return self.send(200, artists_view(qs.get("cn", "")))
             if u.path == "/api/details":
                 return self.send(200, details(qs.get("tid") or ""))
             if u.path == "/api/artist":
@@ -984,6 +1049,12 @@ class H(BaseHTTPRequestHandler):
                     if NOW() - (a["searched"] or 0) > 3600:
                         threading.Thread(target=search_artist, args=(a,), daemon=True).start()
                 return self.send(200, {"ok": True, "akey": k})
+            if u.path == "/api/origin":
+                with LOCK, db() as c:
+                    c.execute("INSERT OR IGNORE INTO artists(akey,name) VALUES(?,?)", (body["akey"], body.get("name") or body["akey"]))
+                    c.execute("UPDATE artists SET ru=? WHERE akey=?", (1 if body.get("ru") else 0, body["akey"]))
+                ORIGIN["t"] = 0
+                return self.send(200, {"ok": True})
             if u.path == "/api/unblock":
                 with LOCK, db() as c:
                     c.execute("UPDATE artists SET blocked=0 WHERE akey=?", (body.get("akey"),))
@@ -1096,6 +1167,7 @@ h2{font-size:17px;margin:14px 4px 8px}
   <div class="seg" id="tabs"><button data-v="concert" class="on">Концерты</button><button data-v="music">Альбомы</button><button data-v="top">Топ</button><button data-v="art">Артисты</button><button data-v="dl">Загрузки</button></div>
   <div class="row" id="toprow" style="display:none"><div class="seg" id="period"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="all">Всё время</button></div></div>
   <div class="row" id="kindrow" style="display:none"><div class="seg" id="kind"><button data-v="" class="on">Всё</button><button data-v="concert">Концерты</button><button data-v="music">Альбомы</button><button data-v="fav">★ Мои</button></div></div>
+  <div class="row" id="cnrow"><div class="seg" id="cn"><button data-v="">Все</button><button data-v="fo">Зарубежные</button><button data-v="ru">Отечественные</button></div></div>
   <div class="chips" id="flt"></div>
 </header>
 <main id="list"><div class="empty">Загрузка…</div></main>
@@ -1114,7 +1186,10 @@ function toast(t){const e=document.getElementById('toast');e.textContent=t;e.cla
 function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d<60?d+' дн. назад':d<730?Math.round(d/30.4)+' мес. назад':Math.floor(d/365)+' г. назад'}
 function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
-seg('tabs','tab');seg('period','period');seg('kind','kind');
+S.cn=localStorage.getItem('cn')||'';
+document.querySelectorAll('#cn button').forEach(b=>b.classList.toggle('on',b.dataset.v===S.cn));
+seg('tabs','tab');seg('period','period');seg('kind','kind');seg('cn','cn');
+document.getElementById('cn').addEventListener('click',()=>localStorage.setItem('cn',S.cn));
 function chips(){const el=document.getElementById('flt');const show=['concert','music','top'].includes(S.tab);el.style.display=show?'':'none';if(!show)return;
   el.innerHTML=FL.map(([v,t])=>`<button data-f="${v}" class="${S.f[S.tab]===v?'on':''}">${t}</button>`).join('')}
 document.getElementById('flt').onclick=e=>{const b=e.target.closest('[data-f]');if(!b)return;S.f[S.tab]=b.dataset.f;load()};
@@ -1135,12 +1210,13 @@ async function load(keep){
   const L=document.getElementById('list'),y=window.scrollY;chips();
   document.getElementById('toprow').style.display=S.tab==='top'?'':'none';
   document.getElementById('kindrow').style.display=S.tab==='top'?'':'none';
+  document.getElementById('cnrow').style.display=S.tab==='dl'?'none':'';
   if(!keep)L.innerHTML='<div class="empty">Загрузка…</div>';
   try{
-    if(S.tab==='art'){const d=await (await fetch('/api/artists')).json();renderArtists(L,d);if(keep)window.scrollTo(0,y);return status()}
+    if(S.tab==='art'){const d=await (await fetch('/api/artists?cn='+S.cn)).json();renderArtists(L,d);if(keep)window.scrollTo(0,y);return status()}
     const k=S.tab==='top'?(S.kind==='fav'?'':S.kind):S.tab;
     const tab=S.tab==='top'&&S.kind==='fav'?'fav':S.tab;
-    const d=await (await fetch(`/api/list?tab=${tab}&kind=${k}&f=${S.f[S.tab]||'good'}&period=${S.period}`)).json();
+    const d=await (await fetch(`/api/list?tab=${tab}&kind=${k}&f=${S.f[S.tab]||'good'}&period=${S.period}&cn=${S.cn}`)).json();
     list(d,L,S.tab==='dl'?'Сейчас ничего не качается.':'Пока ничего. Раздачи подтягиваются с трекера раз в полчаса — первый сбор идёт несколько минут.')
     if(keep)window.scrollTo(0,y)
   }catch(e){if(!keep)L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
@@ -1165,13 +1241,14 @@ function pvOpen(back){if(!PV.length){feedY=window.scrollY;document.body.style.ov
 function closeTop(){const L=PV.pop();if(L)L.el.remove();if(!PV.length){document.body.style.overflow='';window.scrollTo(0,feedY)}}
 window.addEventListener('popstate',e=>{const n=(e.state&&e.state.pv)||0;while(PV.length>n)closeTop()});
 const navh=b=>`<div class="nav"><button data-back>‹ ${esc(b)}</button><button class="x" data-close aria-label="Закрыть">✕</button></div>`;
-async function openArtist(key,name){
-  const back=PV.length?PV[PV.length-1].name||'Назад':'Музыка';const L=pvOpen(back);L.name=name;
+async function openArtist(key,name,reuse){
+  const back=reuse?reuse.back:PV.length?PV[PV.length-1].name||'Назад':'Музыка';const L=reuse||pvOpen(back);L.name=name;
   L.el.innerHTML=`<div class="pvh">${navh(back)}<div class="who"><div class="ini">${ini(name)}</div><div><div class="nm">${esc(name)}</div><div class="dp">загружаю…</div></div></div></div><div class="plist"></div>`;
   try{const d=await (await fetch('/api/artist?key='+encodeURIComponent(key))).json();L.name=d.name;
     const n=d.concerts.length+d.music.length;
     L.el.querySelector('.who').innerHTML=`${aface(d)}<div><div class="nm">${esc(d.name)}</div><div class="dp">${d.fans?Math.round(d.fans/1000).toLocaleString('ru')+' тыс. слушателей Deezer · ':''}${n} раздач с хорошим звуком</div>
-      <button class="favb ${d.fav?'on':''}" data-fav="${esc(d.akey)}" data-aname="${esc(d.name)}">${d.fav?'★ В моих':'☆ Добавить в мои'}</button></div>`;
+      <button class="favb ${d.fav?'on':''}" data-fav="${esc(d.akey)}" data-aname="${esc(d.name)}">${d.fav?'★ В моих':'☆ Добавить в мои'}</button>
+      <div class="sub" style="margin-top:8px">${d.origin==='ru'?'Отечественный':'Зарубежный'} артист${d.origin_manual?' (отмечено вами)':''} · <button class="lnk" style="padding:0;margin:0;font-size:12.5px" data-org="${esc(d.akey)}" data-aname="${esc(d.name)}" data-ru="${d.origin==='ru'?0:1}">${d.origin==='ru'?'это зарубежный':'это отечественный'}</button></div></div>`;
     const pl=L.el.querySelector('.plist');
     pl.innerHTML=(d.concerts.length?'<h2>Концерты</h2>'+d.concerts.map(item).join(''):'')+(d.music.length?'<h2>Альбомы</h2>'+d.music.map(item).join(''):'')+
       (n?'':`<div class="empty">${d.fav&&!d.searched?'Ищу раздачи на трекере — загляните через пару минут':'Раздач с хорошим звуком не нашлось'}</div>`)}
@@ -1213,6 +1290,8 @@ document.addEventListener('click',async e=>{const t=e.target;
   if(t.dataset.close!==undefined){history.go(-PV.length);return}
   const a=t.closest&&t.closest('[data-art]');if(a){openArtist(a.dataset.art,a.dataset.aname);return}
   if(t.dataset.det){openDet(t.dataset.det);return}
+  if(t.dataset.org){await fetch('/api/origin',{method:'POST',body:JSON.stringify({akey:t.dataset.org,name:t.dataset.aname,ru:t.dataset.ru==='1'})});
+    toast('Запомнил');openArtist(t.dataset.org,t.dataset.aname,PV[PV.length-1]);return}
   if(t.dataset.fav){const on=!t.classList.contains('on');
     await fetch('/api/fav',{method:'POST',body:JSON.stringify({akey:t.dataset.fav,name:t.dataset.aname,on})});
     t.classList.toggle('on',on);t.textContent=on?'★ В моих':'☆ Добавить в мои';toast(on?'Добавлен в мои — буду искать его раздачи':'Убран из моих');return}
