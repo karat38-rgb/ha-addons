@@ -962,7 +962,7 @@ def audiodb(name):
         return None
     facts = [x for x in (a.get("strGenre"), a.get("strStyle") if a.get("strStyle") != a.get("strGenre") else "",
                          ("с %s года" % a["intFormedYear"]) if (a.get("intFormedYear") or "0") not in ("0", "") else "", a.get("strCountry")) if x]
-    return {"facts": " · ".join(facts), "genre": " · ".join(facts[:2] if a.get("strStyle") != a.get("strGenre") else facts[:1]), "bio": (a.get("strBiographyRU") or a.get("strBiographyEN") or "").strip()[:4000],
+    return {"facts": " · ".join(facts), "genre": " · ".join(x for x in (a.get("strGenre"), a.get("strStyle")) if x and (x != a.get("strGenre") or x is a.get("strGenre"))), "bio": (a.get("strBiographyRU") or a.get("strBiographyEN") or "").strip()[:4000],
             "photo": a.get("strArtistThumb") or ""}
 
 
