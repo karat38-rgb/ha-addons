@@ -1607,9 +1607,15 @@ def zidoo_fix_db(raw_db, moves, extra_sql=""):
                             "ORDER BY _id DESC LIMIT 1", (dd, dp + m["dst_path"])).fetchone()
             if not new:
                 continue                    # Zidoo ещё не нашёл файл на новом месте — в следующий раз
-            old = z.execute("SELECT _id, ADDED_TIME, LAST_WATCH_TIME, PLAY_POINT FROM VIDEO_INFO WHERE DEVICE_ID=? "
-                            "AND URI=? AND _id<>? ORDER BY _id DESC LIMIT 1",
-                            (sd, (sp or "") + m["src_path"], new[0])).fetchone() if sd else None
+            old = None
+            if sd:
+                # Blu-ray Zidoo хранит папкой диска (…/Фильм), а не путём к m2ts
+                for src in dict.fromkeys([m["src_path"], unit_of(m["src_path"])[0]]):
+                    old = z.execute("SELECT _id, ADDED_TIME, LAST_WATCH_TIME, PLAY_POINT FROM VIDEO_INFO WHERE DEVICE_ID=? "
+                                    "AND URI=? AND _id<>? ORDER BY ADDED_TIME ASC LIMIT 1",
+                                    (sd, (sp or "") + src, new[0])).fetchone()
+                    if old:
+                        break
             when = old[1] if old else int((m["done_ts"] or 0) * 1000)
             if when and (when < new[1] or m.get("force")):
                 z.execute("UPDATE VIDEO_INFO SET ADDED_TIME=? WHERE _id=?", (when, new[0]))
