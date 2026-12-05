@@ -132,6 +132,20 @@ CONCERTS_UHD = [1784]
 ATMOS = [1163]
 MCH = [1759, 1927, 1170, 1852]          # многоканальная музыка, SACD, DVD-Audio (по найденным раздачам)
 NOT_MUSIC = {185, 809}                  # звуковые дорожки к фильмам
+# саундтреки без потерь и Hi-Res: зарубежные фильмы, сериалы, отечественные, аниме, игры, мультфильмы, оцифровки
+OST_LOSSLESS = [786, 1631, 691, 1388, 784, 715, 1625]
+OST_FORUMS = set(OST_LOSSLESS) | {1397}
+OST_GENRE_RX = re.compile(r"soundtrack|саундтрек|\bscore\b|\bost\b|movies?\b|\bfilm|кино|игров|game music|video game", re.I)
+OST_TITLE_RX = re.compile(r"soundtrack|саундтрек|\bOST\b|original (?:motion picture|score|series|television)|music from the (?:motion picture|film|movie)|"
+                          r"музыка (?:из|к) (?:кино)?фильм|музыка из сериала", re.I)
+
+
+def is_ost(r):
+    """Саундтрек: раздел трекера, жанр или название раздачи."""
+    return r["cat"] in OST_FORUMS or bool(OST_GENRE_RX.search(r["genre"] or "")) or \
+        bool(OST_TITLE_RX.search((r["title"] or "") + " " + (r["album"] or "")))
+
+
 HIRES = [1164, 1884, 1885, 2513, 1755, 1757, 1890, 1396, 2302, 2346, 2303, 2345, 1893, 1397, 2512]
 JAZZ_SOUL = {2302, 2346, 2303}
 MUSIC_ANY = "3000,3010,3020,3040"
@@ -173,6 +187,7 @@ FILTERS = {   # фильтры звука на странице
     "mch": ("atmos_hd", "hdma", "atmos_dd", "mch"),
     "hires": ("hires",),
     "good": ("atmos_hd", "hdma", "atmos_dd", "mch", "hires", "lossless"),
+    "ost": ("atmos_hd", "hdma", "atmos_dd", "mch", "hires", "lossless"),   # саундтреки в хорошем звуке
 }
 SRC_RE = [("UHD Blu-ray", r"uhd\s*blu-?ray|uhd\s*bd"), ("BDRemux", r"bd-?remux|remux"), ("Blu-ray", r"blu-?ray|\bbd(?:-?50|-?25|-?66|-?100)?\b|\bbdmv\b"),
           ("BDRip", r"bd-?rip"), ("WEB-DL", r"web-?dl|webrip|\bweb\b"), ("HDTV", r"hdtv|\bdvb|iptv|satrip|hdtvrip"),
@@ -393,7 +408,7 @@ def reparse_all():
 # ---------------------------------------------------------------- сбор
 PARSER_VER = "5"
 FEEDS = [("", CONCERTS_UHD), ("", CONCERTS_HD), ("Blu-ray", CONCERTS_HD), ("", ATMOS)] + [("", [c]) for c in MCH + HIRES] + \
-        [(q, MUSIC_ANY) for q in ("Atmos", "TrueHD", "DTS-HD", "DTS:X", "SACD", "DVD-Audio", "Multichannel", "5.1", "Blu-ray Audio", "LPCM")]
+        [("", OST_LOSSLESS)] + [(q, MUSIC_ANY) for q in ("Atmos", "TrueHD", "DTS-HD", "DTS:X", "SACD", "DVD-Audio", "Multichannel", "5.1", "Blu-ray Audio", "LPCM")]
 
 
 def backfill_queries():
@@ -975,6 +990,8 @@ def list_view(tab, kind, flt, period="all", cn="", limit=200):
         rows = [r for r in c.execute(q, args).fetchall() if r["akey"] not in blocked]
     t = taste()
     rows = [r for r in rows if not taste_hidden(r, favs, t, o)]
+    if flt == "ost":
+        rows = [r for r in rows if is_ost(r)]
     if cn in ("ru", "fo"):
         rows = [r for r in rows if origin(r, o) == cn]
     if tab == "top":
@@ -1627,7 +1644,7 @@ h2{font-size:17px;margin:14px 4px 8px}
 <div class="sheet" id="wk"><div class="box"></div></div>
 <div id="toast"></div>
 <script>
-const FL=[['atmos','Atmos'],['atmos_hd','Atmos без потерь'],['hd','Без потерь 5.1+'],['mch','Многоканальный'],['hires','Hi-Res стерео'],['good','Всё хорошее']];
+const FL=[['atmos','Atmos'],['atmos_hd','Atmos без потерь'],['hd','Без потерь 5.1+'],['mch','Многоканальный'],['hires','Hi-Res стерео'],['good','Всё хорошее'],['ost','Саундтреки']];
 const DEF={concert:'hd',music:'atmos',top:'mch'};
 const S={tab:'concert',period:'week',kind:'',f:{concert:'hd',music:'atmos',top:'mch'}};let pend=null;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
