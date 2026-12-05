@@ -1,5 +1,5 @@
 name: Витрина Музыка
-version: "0.1.0"
+version: "0.1.1"
 slug: vitrina_music
 description: Концерты и альбомы с отличным звуком (Atmos, DTS-HD MA, TrueHD, многоканальный, Hi-Res) с Rutracker через Jackett, кнопка «Скачать» в Transmission.
 arch:
