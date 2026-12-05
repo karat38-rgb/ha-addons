@@ -69,7 +69,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
         """)
         for sql in ("ALTER TABLE rel ADD COLUMN info TEXT", "ALTER TABLE artists ADD COLUMN ru INT",
-                    "ALTER TABLE artists ADD COLUMN wiki TEXT", "ALTER TABLE artists ADD COLUMN wiki_ts REAL"):
+                    "ALTER TABLE artists ADD COLUMN wiki TEXT", "ALTER TABLE artists ADD COLUMN wiki_ts REAL",
+                    "ALTER TABLE artists ADD COLUMN about TEXT", "ALTER TABLE artists ADD COLUMN about_ts REAL"):
             try:
                 c.execute(sql)
             except sqlite3.OperationalError:
@@ -999,6 +1000,143 @@ def artist_wiki(akey, name):
     return out
 
 
+# ---------------------------------------------------------------- об артисте: Deezer (альбомы, песни, похожие) + MusicBrainz (факты, состав)
+MB = {"next": 0.0}
+MB_LOCK = threading.Lock()
+ALB_JUNK = re.compile(r"greatest hits|best of|\bcollection|anthology|\bhits\b|essential|\bgold\b|very best|platinum|definitive|"
+                      r"лучшее|лучшие|сборник|избранное|karaoke|instrumentals?\b|remixes", re.I)
+INSTR = {"guitar": "гитара", "lead guitar": "соло-гитара", "rhythm guitar": "ритм-гитара", "bass guitar": "бас", "bass": "бас",
+         "drums (drum set)": "ударные", "drums": "ударные", "membranophone": "ударные", "drum set": "ударные", "keyboard instrument": "клавишные", "bass guitar (electric)": "бас", "keyboard": "клавишные", "keyboards": "клавишные", "piano": "фортепиано",
+         "lead vocals": "вокал", "vocals": "вокал", "background vocals": "бэк-вокал", "saxophone": "саксофон", "violin": "скрипка",
+         "synthesizer": "синтезатор", "percussion": "перкуссия", "trumpet": "труба", "organ": "орган", "electric guitar": "гитара",
+         "acoustic guitar": "акустическая гитара", "harmonica": "губная гармошка", "cello": "виолончель", "flute": "флейта"}
+COUNTRY = {"GB": "Великобритания", "US": "США", "RU": "Россия", "SU": "СССР", "DE": "Германия", "FR": "Франция", "IT": "Италия",
+           "JP": "Япония", "CA": "Канада", "AU": "Австралия", "SE": "Швеция", "NO": "Норвегия", "IE": "Ирландия", "NL": "Нидерланды",
+           "UA": "Украина", "BY": "Беларусь", "KZ": "Казахстан", "ES": "Испания", "BR": "Бразилия", "FI": "Финляндия", "DK": "Дания",
+           "BE": "Бельгия", "CH": "Швейцария", "AT": "Австрия", "PL": "Польша", "IS": "Исландия", "KR": "Корея", "NZ": "Новая Зеландия", "XW": ""}
+TYPE = {"Group": "Группа", "Person": "Исполнитель", "Orchestra": "Оркестр", "Choir": "Хор", "Character": "Персонаж"}
+
+
+def mb(path, **q):
+    """MusicBrainz: не чаще раза в 1,3 с (их правило — раз в секунду)."""
+    q["fmt"] = "json"
+    url = "https://musicbrainz.org/ws/2/%s?%s" % (path, urllib.parse.urlencode(q))
+    with MB_LOCK:
+        for attempt in range(6):          # MusicBrainz часто отвечает 503 «подождите» — повторяем с паузой
+            time.sleep(max(0, MB["next"] - NOW()))
+            MB["next"] = NOW() + 1.5 + attempt * 1.5
+            try:
+                return json.loads(http_get(url, timeout=25, headers=WK_UA))
+            except urllib.error.HTTPError as e:
+                if e.code not in (503, 429) or attempt == 5:
+                    raise
+
+
+def dz(path):
+    with DZ_LOCK:
+        time.sleep(0.2)
+        try:
+            return http_json("https://api.deezer.com/" + path, timeout=15).get("data") or []
+        except Exception as e:
+            log("Deezer:", e)
+            return []
+
+
+def base_title(t):
+    t = re.sub(r"\s*[\(\[].*?(remaster|deluxe|edition|anniversary|expanded|version|mix|live|bonus|издание|ремастер).*?[\)\]]", "", t or "", flags=re.I)
+    return norm(clean_album(t))
+
+
+def years(ls):
+    b, e = ((ls or {}).get("begin") or "")[:4], ((ls or {}).get("end") or "")[:4]
+    if not b:
+        return ""
+    return "%s–%s" % (b, e) if e else ("с %s" % b)
+
+
+def mb_about(name, akey):
+    arts = (mb("artist", query='artist:"%s"' % name.replace('"', ""), limit=5).get("artists")) or []
+    a = next((x for x in arts if norm(x.get("name")) == akey or any(norm(al.get("name")) == akey for al in x.get("aliases") or [])), None)
+    if not a:
+        a = next((x for x in arts if x.get("score", 0) >= 98), None)
+    if not a:
+        return {}
+    full = mb("artist/" + a["id"], inc="artist-rels+genres")
+    out = {"type": TYPE.get(full.get("type") or "", ""), "country": COUNTRY.get(full.get("country") or "", (full.get("area") or {}).get("name") or ""),
+           "years": years(full.get("life-span")), "genres": [g["name"] for g in sorted(full.get("genres") or [], key=lambda g: -g.get("count", 0))][:4],
+           "mbid": a["id"], "disamb": full.get("disambiguation", "")}
+    mem, grp = {}, {}
+    for r in full.get("relations") or []:
+        if r.get("type") != "member of band":
+            continue
+        who = r["artist"]["name"]
+        ins = [INSTR.get(x, x) for x in r.get("attributes") or [] if x not in ("original", "founder", "additional")]
+        span = "%s–%s" % ((r.get("begin") or "")[:4], (r.get("end") or "")[:4]) if r.get("begin") or r.get("end") else ""
+        target = mem if r.get("direction") == "backward" else grp
+        x = target.setdefault(who, {"name": who, "roles": [], "spans": [], "now": False})
+        x["roles"] += [i for i in ins if i not in x["roles"]]
+        if span and span[:4] == span[-4:] and len(span) == 9:
+            span = span[:4]
+        if span:
+            x["spans"].append(span.rstrip("–") + ("–" if not r.get("end") and not r.get("ended") else ""))
+        if not r.get("ended"):
+            x["now"] = True
+    fmt = lambda x: {"name": x["name"], "roles": ", ".join(x["roles"][:4]), "years": ", ".join(sorted(set(x["spans"]))), "now": x["now"]}
+    out["members"] = sorted((fmt(x) for x in mem.values()), key=lambda x: (not x["now"], x["years"]))
+    out["groups"] = [fmt(x) for x in grp.values()]
+    rgs = mb("release-group", artist=a["id"], type="album", limit=100).get("release-groups") or []
+    studio = sorted([(g.get("first-release-date", "")[:4], g["title"]) for g in rgs if not g.get("secondary-types")])
+    out["studio"] = [[y, t] for y, t in studio]
+    return out
+
+
+def artist_about(akey, name):
+    with db() as c:
+        a = c.execute("SELECT about, about_ts FROM artists WHERE akey=?", (akey,)).fetchone()
+    if a and a["about"] and NOW() - (a["about_ts"] or 0) < 30 * 86400:
+        return json.loads(a["about"])
+    out = {}
+    try:
+        out.update(mb_about(name, akey))
+    except Exception as e:
+        log("MusicBrainz %s: %s" % (name, e))
+    first_year = {base_title(t): y for y, t in out.get("studio", [])}
+    dzh = next((d for d in (deezer("search/artist", name) or []) if norm(d.get("name")) == akey), None)
+    if dzh:
+        albums, best = dz("artist/%s/albums?limit=200" % dzh["id"]), {}
+        for al in albums:
+            if al.get("record_type") != "album" or ALB_JUNK.search(al.get("title") or ""):
+                continue
+            k = base_title(al["title"])
+            if k and (k not in best or (al.get("fans") or 0) > best[k]["fans"]):
+                best[k] = {"title": clean_album(al["title"]) or al["title"], "fans": al.get("fans") or 0, "cover": al.get("cover_medium") or "",
+                           "year": first_year.get(k) or (al.get("release_date") or "")[:4], "studio": k in first_year}
+        out["albums"] = sorted(best.values(), key=lambda x: -x["fans"] * (2 if x["studio"] else 1))[:10]   # студийные — вперёд
+        out["top"] = [[t.get("title"), (t.get("album") or {}).get("title", "")] for t in dz("artist/%s/top?limit=10" % dzh["id"])]
+        out["related"] = [{"name": r["name"], "akey": norm(r["name"]), "photo": r.get("picture_medium") or "", "fans": r.get("nb_fan")}
+                          for r in dz("artist/%s/related?limit=12" % dzh["id"])]
+    if out:
+        with LOCK, db() as c:
+            c.execute("INSERT OR IGNORE INTO artists(akey,name) VALUES(?,?)", (akey, name))
+            c.execute("UPDATE artists SET about=?, about_ts=? WHERE akey=?", (json.dumps(out, ensure_ascii=False), NOW(), akey))
+    return out
+
+
+def about_view(akey, name):
+    """Справка + у каких знаковых альбомов есть раздача с хорошим звуком."""
+    out = dict(artist_about(akey, name))
+    with db() as c:
+        rows = [r for r in c.execute("SELECT * FROM rel WHERE hidden=0 AND rank>=2 AND akey=?", (akey,)).fetchall()]
+    for al in out.get("albums", []):
+        k = base_title(al["title"])
+        same = lambda a, b: a == b or a.startswith(b + " ") or b.startswith(a + " ")
+        hits = [r for r in rows if k and len(k) >= 3 and base_title(r["album"]) and same(k, base_title(r["album"]))]
+        if hits:
+            b = max(hits, key=lambda r: (r["rank"], r["seeders"] or 0))
+            al["rel"] = {"tid": b["tid"], "snd": b["snd_text"], "rank": b["rank"], "n": len(hits)}
+    return out
+
+
 def wiki_worker():
     """Готовим справки заранее, по одной в 40 с: мои артисты, «Артисты», свежие концерты и альбомы."""
     time.sleep(120)
@@ -1011,9 +1149,12 @@ def wiki_worker():
             with db() as c:
                 done = {r["akey"] for r in c.execute("SELECT akey FROM artists WHERE wiki IS NOT NULL")}
             seen = set()
+            with db() as c:
+                done &= {r["akey"] for r in c.execute("SELECT akey FROM artists WHERE about IS NOT NULL")}
             todo = [(k, n) for k, n in want if k not in done and not (k in seen or seen.add(k))]
             for k, n in todo[:60]:
                 try:
+                    artist_about(k, n)
                     artist_wiki(k, n)
                 except RuntimeError:
                     time.sleep(300)
@@ -1153,6 +1294,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, artists_view(qs.get("cn", "")))
             if u.path == "/api/details":
                 return self.send(200, details(qs.get("tid") or ""))
+            if u.path == "/api/about":
+                return self.send(200, about_view(qs.get("key") or "", qs.get("name") or qs.get("key") or ""))
             if u.path == "/api/wiki":
                 return self.send(200, artist_wiki(qs.get("key") or "", qs.get("name") or qs.get("key") or ""))
             if u.path == "/api/artist":
@@ -1300,6 +1443,16 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 #wk details{border-top:1px solid var(--line);padding:10px 0}#wk summary{font-weight:700;font-size:15px;color:var(--text)}
 #wk details .tx{font-size:14px;color:#c9cdd4}
 #wk a.ext{display:block;text-align:center;color:var(--acc);font-size:14px;margin:16px 0 6px;text-decoration:none}
+.about .facts{font-size:14px;color:#c3c8d0;padding:2px 4px 4px}
+.alb{display:flex;gap:10px;overflow-x:auto;padding:0 2px 6px;scrollbar-width:none;-webkit-overflow-scrolling:touch}.alb::-webkit-scrollbar{display:none}
+.ab{flex:none;width:118px;border:0;background:none;color:var(--text);padding:0;text-align:left;font:inherit}
+.ab img{width:118px;height:118px;border-radius:10px;object-fit:cover;background:#262a33;display:block}
+.ab .at{font-size:12.5px;font-weight:600;line-height:1.25;margin-top:5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;pointer-events:none}
+.ab .ay{font-size:11.5px;color:var(--muted);pointer-events:none}
+.ab .ah{font-size:11.5px;font-weight:700;color:#7fd6a6;pointer-events:none}.ab .ah.r6,.ab .ah.r4{color:var(--acc)}
+.mem{border-top:1px solid var(--line);padding:11px 4px;margin-top:6px}.mem summary{font-weight:700;font-size:15px}
+.ml{padding:6px 0;font-size:14px;border-bottom:1px solid #22252d}.ml .now{font-size:11px;color:var(--ok);font-weight:700}
+.rel{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px;scrollbar-width:none}.rel::-webkit-scrollbar{display:none}.rel .ac{flex:none;width:84px}
 .wkb{display:inline-block;margin:8px 0 0 8px;border:1px solid var(--acc);background:none;color:var(--acc);border-radius:16px;padding:7px 12px;font:600 13px/1 inherit}
 #toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 20px);transform:translateX(-50%);
   background:#2d323c;color:var(--text);padding:10px 16px;border-radius:12px;font-size:14px;opacity:0;transition:opacity .2s;z-index:50;max-width:90%}
@@ -1412,16 +1565,31 @@ window.addEventListener('popstate',e=>{const n=(e.state&&e.state.pv)||0;while(PV
 const navh=b=>`<div class="nav"><button data-back>‹ ${esc(b)}</button><button class="x" data-close aria-label="Закрыть">✕</button></div>`;
 async function openArtist(key,name,reuse){
   const back=reuse?reuse.back:PV.length?PV[PV.length-1].name||'Назад':'Музыка';const L=reuse||pvOpen(back);L.name=name;
-  L.el.innerHTML=`<div class="pvh">${navh(back)}<div class="who"><div class="ini">${ini(name)}</div><div><div class="nm">${esc(name)}</div><div class="dp">загружаю…</div></div></div></div><div class="plist"></div>`;
+  L.el.innerHTML=`<div class="pvh">${navh(back)}</div><div style="padding:4px 12px 0"><div class="who"><div class="ini">${ini(name)}</div><div><div class="nm">${esc(name)}</div><div class="dp">загружаю…</div></div></div></div><div class="plist"></div>`;
   try{const d=await (await fetch('/api/artist?key='+encodeURIComponent(key))).json();L.name=d.name;
     const n=d.concerts.length+d.music.length;
     L.el.querySelector('.who').innerHTML=`<div data-wiki="${esc(d.akey)}" data-aname="${esc(d.name)}">${aface(d)}</div><div><div class="nm">${esc(d.name)}</div><div class="dp">${d.fans?Math.round(d.fans/1000).toLocaleString('ru')+' тыс. слушателей Deezer · ':''}${n} раздач с хорошим звуком</div>
       <button class="favb ${d.fav?'on':''}" data-fav="${esc(d.akey)}" data-aname="${esc(d.name)}">${d.fav?'★ В моих':'☆ Добавить в мои'}</button><button class="wkb" data-wiki="${esc(d.akey)}" data-aname="${esc(d.name)}">О группе</button>
       <div class="sub" style="margin-top:8px">${d.origin==='ru'?'Отечественный':'Зарубежный'} артист${d.origin_manual?' (отмечено вами)':''} · <button class="lnk" style="padding:0;margin:0;font-size:12.5px" data-org="${esc(d.akey)}" data-aname="${esc(d.name)}" data-ru="${d.origin==='ru'?0:1}">${d.origin==='ru'?'это зарубежный':'это отечественный'}</button></div></div>`;
     const pl=L.el.querySelector('.plist');
-    pl.innerHTML=(d.concerts.length?'<h2>Концерты</h2>'+d.concerts.map(item).join(''):'')+(d.music.length?'<h2>Альбомы</h2>'+d.music.map(item).join(''):'')+
+    pl.innerHTML='<div class="about"><div class="sub">Загружаю справку…</div></div>'+(d.concerts.length?'<h2>Концерты</h2>'+d.concerts.map(item).join(''):'')+(d.music.length?'<h2>Альбомы</h2>'+d.music.map(item).join(''):'')+
       (n?'':`<div class="empty">${d.fav&&!d.searched?'Ищу раздачи на трекере — загляните через пару минут':'Раздач с хорошим звуком не нашлось'}</div>`)}
-  catch(e){L.el.querySelector('.plist').innerHTML='<div class="empty">Не получилось загрузить</div>'}}
+  catch(e){L.el.querySelector('.plist').innerHTML='<div class="empty">Не получилось загрузить</div>';return}
+  loadAbout(L,key,name)}
+async function loadAbout(L,key,name){const box=L.el.querySelector('.about');if(!box)return;
+  try{const a=await (await fetch('/api/about?key='+encodeURIComponent(key)+'&name='+encodeURIComponent(name))).json();
+    const facts=[a.type,a.country,a.years,(a.genres||[]).join(', ')].filter(Boolean).join(' · ');
+    let h=facts?`<div class="facts">${esc(facts)}</div>`:'';
+    if(a.albums&&a.albums.length)h+=`<h2>Знаковые альбомы</h2><div class="hint" style="margin:-4px 4px 8px">по числу слушателей Deezer; зелёная пометка — есть раздача с хорошим звуком</div><div class="alb">`+a.albums.map(x=>
+      `<button class="ab" ${x.rel?`data-det="${esc(x.rel.tid)}"`:`data-sq="${esc(name+' '+x.title)}"`}><img src="${esc(x.cover)}" loading="lazy" alt="" ${x.rel?`data-det="${esc(x.rel.tid)}"`:`data-sq="${esc(name+' '+x.title)}"`}>
+       <div class="at">${esc(x.title)}</div><div class="ay">${esc(x.year||'')}</div>${x.rel?`<div class="ah r${x.rel.rank}">${esc(x.rel.snd.split(' (')[0])}</div>`:'<div class="ay">искать на трекере</div>'}</button>`).join('')+'</div>';
+    if(a.members&&a.members.length)h+=`<details class="mem"><summary>Состав (${a.members.length})</summary>`+a.members.map(m=>`<div class="ml"><b>${esc(m.name)}</b>${m.now?' <span class="now">сейчас</span>':''}<div class="sub">${esc([m.roles,m.years].filter(Boolean).join(' · '))}</div></div>`).join('')+'</details>';
+    if(a.groups&&a.groups.length)h+=`<details class="mem"><summary>Группы (${a.groups.length})</summary>`+a.groups.map(m=>`<div class="ml"><b>${esc(m.name)}</b><div class="sub">${esc([m.roles,m.years].filter(Boolean).join(' · '))}</div></div>`).join('')+'</details>';
+    if(a.studio&&a.studio.length)h+=`<details class="mem"><summary>Студийные альбомы (${a.studio.length})</summary>`+a.studio.map(s=>`<div class="ml"><span class="sub" style="display:inline-block;width:42px">${esc(s[0])}</span>${esc(s[1])}</div>`).join('')+'</details>';
+    if(a.top&&a.top.length)h+=`<details class="mem"><summary>Популярные песни</summary>`+a.top.map((t,i)=>`<div class="ml"><span class="sub" style="display:inline-block;width:22px">${i+1}</span>${esc(t[0])} <span class="sub">— ${esc(t[1])}</span></div>`).join('')+'</details>';
+    if(a.related&&a.related.length)h+=`<h2>Похожие артисты</h2><div class="rel">`+a.related.map(r=>`<button class="ac" data-art="${esc(r.akey)}" data-aname="${esc(r.name)}">${aface(r)}<div class="an">${esc(r.name)}</div></button>`).join('')+'</div>';
+    box.innerHTML=h||'';}
+  catch(e){box.innerHTML=''}}
 async function openDet(tid){const L=pvOpen(PV.length?PV[PV.length-1].name||'Назад':'Музыка');L.name='Раздача';
   L.el.innerHTML=`<div class="pvh">${navh(PV.length>1?PV[PV.length-2].name||'Назад':'Музыка')}</div><div class="det"><div class="empty">Смотрю, что внутри раздачи…</div></div>`;
   const box=L.el.querySelector('.det');
@@ -1454,7 +1622,7 @@ async function openWiki(key,name){const sh=document.getElementById('wk'),box=sh.
       (d.src?`<div class="fc" style="text-align:center">Описание: ${esc(d.src)}</div>`:'')}
   catch(e){box.innerHTML=head+'<div class="empty">'+esc(e.message)+'</div>'}}
 document.getElementById('wk').addEventListener('click',e=>{if(e.target.id==='wk'||e.target.dataset.wkclose!==undefined)document.getElementById('wk').classList.remove('on')});
-function openSearch(){const L=pvOpen('Музыка');L.name='Поиск';
+function openSearch(q0){const L=pvOpen(PV.length>1?PV[PV.length-2].name||'Назад':PV.length?PV[PV.length-1].name||'Музыка':'Музыка');L.name='Поиск';
   L.el.innerHTML=`<div class="pvh">${navh('Музыка')}<label class="sq"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg><input type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Артист, альбом, концерт"></label>
     <div class="hint">Сразу ищу в сохранённом, по «Найти» — ещё и на трекере</div></div><div class="plist"><div class="empty">Например: Queen Budapest, Dire Straits Atmos, Пугачёва</div></div>`;
   const inp=L.el.querySelector('input'),out=L.el.querySelector('.plist');let tm,seq=0;
@@ -1465,13 +1633,14 @@ function openSearch(){const L=pvOpen('Музыка');L.name='Поиск';
     catch(e){if(my===seq)out.innerHTML='<div class="empty">Нет связи</div>'}};
   inp.addEventListener('input',()=>{clearTimeout(tm);tm=setTimeout(()=>run(false),300)});
   inp.addEventListener('keydown',e=>{if(e.key==='Enter'){clearTimeout(tm);run(true);inp.blur()}});
-  setTimeout(()=>inp.focus(),50)}
-document.getElementById('sbtn').onclick=openSearch;
+  if(q0){inp.value=q0;run(true)}else setTimeout(()=>inp.focus(),50)}
+document.getElementById('sbtn').onclick=()=>openSearch();
 document.addEventListener('click',async e=>{const t=e.target;
   if(t.dataset.back!==undefined){history.back();return}
   if(t.dataset.close!==undefined){history.go(-PV.length);return}
   const a=t.closest&&t.closest('[data-art]');if(a){openArtist(a.dataset.art,a.dataset.aname);return}
   if(t.dataset.det){openDet(t.dataset.det);return}
+  if(t.dataset.sq){openSearch(t.dataset.sq);return}
   const w=t.closest&&t.closest('[data-wiki]');if(w){openWiki(w.dataset.wiki,w.dataset.aname);return}
   if(t.dataset.org){await fetch('/api/origin',{method:'POST',body:JSON.stringify({akey:t.dataset.org,name:t.dataset.aname,ru:t.dataset.ru==='1'})});
     toast('Запомнил');openArtist(t.dataset.org,t.dataset.aname,PV[PV.length-1]);return}
