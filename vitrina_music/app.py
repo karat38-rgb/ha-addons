@@ -840,7 +840,7 @@ CLASSIC_FORUMS = {2352, 1777, 1990, 2309, 556, 2311, 558, 1660, 984, 1812, 445, 
 CLASSIC_MIXED = {1164, 1884}    # классика вместе с кроссовером — решаем по жанру
 CLASSIC_RX = re.compile(r"classical|\bopera\b|operetta|ballet|baroque|chamber music|oratorio|requiem|"
                         r"классик|классическ|академическ|опер[аые]|оперетт|балет|барокко|камерн|оратори|реквием|хоров", re.I)
-CROSSOVER_RX = re.compile(r"crossover|film|movie|\bpop\b|rock|jazz|blues|folk|easy listening|big band|bluegrass|\bпоп|\bрок\b|джаз|score|soundtrack|game|кино|саундтрек|modern classical|neo-?classical|кроссовер|современн\w* обработк|soap opera|rock opera|рок-опер|мюзикл|musical", re.I)
+CROSSOVER_RX = re.compile(r"crossover|film|movie|\bpop\b|rock|jazz|blues|folk|easy listening|big band|bluegrass|\bпоп|\bрок\b|джаз|score|soundtrack|game|кино|саундтрек|modern classical|neo-?classical|кроссовер|современн\w* обработк|soap opera|rock opera|рок-опер|мюзикл|\bmusicals?\b", re.I)
 # что из классики оставить: популярные арии, сборные концерты, Паваротти, Бочелли и подобные
 CLASSIC_KEEP_RX = re.compile(r"pavarotti|паваротти|bocelli|бочелли|three tenors|три тенора|il divo|il volo|sarah brightman|"
                              r"josh groban|andr[eé] rieu|андре рьё|katherine jenkins|(?:famous|popular|great|greatest|best|favou?rite) arias|(?:популярн|знаменит|лучш|любим)\w* (?:арии|арий)|gala|гала|"
