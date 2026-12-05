@@ -1348,6 +1348,9 @@ def replace_job(j, t, rel):
                 "year": main.get("year") or (f["year"] if f else None), "v": v, "a": a, "label": release_label(rel),
                 "gb": round((rel["size"] or 0) / 2**30, 1), "path": new_video, "loc": new_loc})
     state_set("library", json.dumps(lib, ensure_ascii=False))
+    # Zidoo: новая копия встаёт на место старой — с её датой добавления (не «новинкой» в начале списка)
+    for o in olds:
+        zidoo_note(o["loc"], o["path"], new_loc, new_video, 0)
     return "Заменено ✓ · " + ("на компьютере" if new_loc.startswith("pc:") else "на роутере") + ", старая копия удалена"
 
 
@@ -1683,10 +1686,34 @@ def zidoo_note(src_loc, src_path, dst_loc, dst_path, done_ts):
                   "VALUES(?,?,?,?,?,?,'new',0)", (time.time(), src_loc, src_path, dst_loc, dst_path, done_ts or 0))
 
 
+def zidoo_fix_old_replacements():
+    """Разово: замены, сделанные до 0.1.30, — новой копии дата старой (Звёздные войны 4 и 6, Дюна 2)."""
+    if state_get("zidoo_replace_fix1"):
+        return
+    lib = json.loads(state_get("library", "[]"))
+    n = 0
+    with db() as c:
+        jobs = c.execute("SELECT * FROM replace_jobs WHERE state='done'").fetchall()
+        for j in jobs:
+            f = c.execute("SELECT tmdb_id FROM films WHERE key=?", (j["film_key"],)).fetchone()
+            olds = json.loads(j["old"] or "[]")
+            tm = (f["tmdb_id"] if f else None) or next((o.get("tmdb") for o in olds if o.get("tmdb")), None)
+            new = [x for x in lib if tm and x.get("tmdb") == tm and (x.get("loc"), x.get("path")) not in
+                   {(o["loc"], o["path"]) for o in olds}]
+            if not new:
+                continue
+            for o in olds:
+                zidoo_note(o["loc"], o["path"], new[0]["loc"], new[0]["path"], 0)
+                n += 1
+    state_set("zidoo_replace_fix1", "1")
+    log("Zidoo: старые замены — дата старой копии будет перенесена (%d)" % n)
+
+
 def zidoo_tick():
     """Раз в 20 минут: есть переносы — и Zidoo в заставке — правим даты одним заходом."""
     if time.time() - ZD["last"] < 1200:
         return
+    zidoo_fix_old_replacements()
     with db() as c:
         moves = [dict(r) for r in c.execute("SELECT * FROM zidoo_moves WHERE state='new' AND ts < ?",
                                             (time.time() - 300,)).fetchall()]
