@@ -1,5 +1,5 @@
 name: Витрина
-version: "0.1.23"
+version: "0.1.24"
 slug: vitrina
 description: Новинки в коллекционном качестве из JacRed с постерами TMDB и кнопкой «Скачать» в Transmission на роутере.
 arch:
@@ -8,6 +8,7 @@ arch:
 startup: application
 boot: auto
 init: false
+homeassistant_api: true
 ports:
   8099/tcp: 8099
 ports_description:
