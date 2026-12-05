@@ -1346,8 +1346,9 @@ def person_view(pid):
     return out
 
 
-def person_card(keys, kind, year, x, have):
-    """Карточка фильма из фильмографии: лучшие раздачи за всё время (и сравнение с вашей копией)."""
+def person_card(keys, kind, year, x, have, full=False):
+    """Карточка фильма из фильмографии: лучшие раздачи за всё время (и сравнение с вашей копией).
+    full — для поиска: все раздачи (по качеству, затем по сидам), без отсева хуже вашей копии."""
     q = ",".join("?" * len(keys))
     with db() as c:
         rs = c.execute("SELECT * FROM releases WHERE hidden=0 AND film_key IN (%s)" % q, tuple(keys)).fetchall()
@@ -1358,12 +1359,16 @@ def person_card(keys, kind, year, x, have):
         return None
     if have:
         sizes = [h["gb"] * 2**30 for h in have if h.get("gb")]
-        rs = [r for r in rs if not any(abs(r["size"] - sz) <= max(0.15 * 2**30, sz * 0.003) for sz in sizes)]
         hv, ha = max(h["v"] for h in have), max(h["a"] for h in have)
-        rs = [r for r in rs if release_rank(r)[0] >= hv and release_rank(r)[1] >= ha and release_rank(r) != (hv, ha)]
+        if not full:
+            rs = [r for r in rs if not any(abs(r["size"] - sz) <= max(0.15 * 2**30, sz * 0.003) for sz in sizes)]
+            rs = [r for r in rs if release_rank(r)[0] >= hv and release_rank(r)[1] >= ha and release_rank(r) != (hv, ha)]
         if not rs:
             return None
-    rs.sort(key=rel_key, reverse=True)
+    if full:
+        rs.sort(key=lambda r: quality_key(r) + (r["sid"] or 0, r["size"] or 0), reverse=True)
+    else:
+        rs.sort(key=rel_key, reverse=True)
     # лучшая картинка и лучший звук могут быть в разных раздачах — покажем обе
     snd = max(rs, key=lambda r: (release_rank(r)[1], release_rank(r)[0], r["sid"] or 0))
     if release_rank(snd)[1] > release_rank(rs[0])[1]:
@@ -1381,7 +1386,7 @@ def person_card(keys, kind, year, x, have):
     best = uniq[0]
     f = films[best["film_key"]]
     views = []
-    for r in uniq[:4]:
+    for r in uniq[:60 if full else 4]:
         v = release_view(r)
         v["tag"] = "Лучшая картинка" if (r is best and snd) else "Лучший звук" if r is snd else "Лучшая версия" if r is best else ""
         ss = json.loads(r["seasons"] or "[]")
@@ -1471,7 +1476,104 @@ def sound_view(level, sort, kind):
     return out
 
 
-def film_card(key):
+SEARCH_IDX = {"ts": 0, "rows": []}
+
+
+SEARCH_GROUPS = {}
+
+
+def _search_index():
+    """Группы «одна картина»: записи с тем же названием и годом ±1 склеиваются; записи без года
+    (нераспознанные раздачи) — год из названия раздачи, иначе к единственной одноимённой картине."""
+    with db() as c:
+        stat = {r["film_key"]: (r["n"], r["sid"] or 0) for r in c.execute(
+            "SELECT film_key, COUNT(*) n, MAX(sid) sid FROM releases WHERE hidden=0 GROUP BY film_key")}
+        ents = []
+        for f in c.execute("SELECT key, kind, name, orig, year, rating, votes, hidden, tmdb_id, tmdb_kind FROM films"):
+            if f["key"] not in stat:
+                continue
+            f = dict(f)
+            y, orig = f["year"] or 0, f["orig"] or ""
+            if " / " in orig:  # нераспознанная раздача: в orig целиком название раздачи
+                parts = [x.strip() for x in orig.split(" / ")]
+                if not y:
+                    m = re.search(r"\b(19[2-9]\d|20[0-3]\d)\b", orig)
+                    y = int(m.group(1)) if m else 0
+                orig = next((x for x in parts[1:] if re.search(r"[A-Za-z]", x) and not re.fullmatch(r"[\d\s]+", x)), "")
+                orig = re.sub(r"\s*\(.*?\)\s*$", "", orig)
+            ents.append((f, y, orig, stat[f["key"]]))
+    ents.sort(key=lambda e: (bool(e[0]["year"]), bool(e[0]["tmdb_id"]), e[3][0]), reverse=True)
+    by_name, groups = {}, []
+    for f, y, orig, (n, sid) in ents:
+        nn, no = norm_title(f["name"]), norm_title(orig)
+        cand = by_name.get(nn, [])
+        g = None
+        if y:
+            g = next((g for g in cand if g["year"] and abs(g["year"] - y) <= 1 and g["kind"] == f["kind"]), None)
+        elif len(cand) == 1:
+            g = cand[0]
+        if g is None:
+            g = {"f": f, "kind": f["kind"], "year": y, "orig": orig, "keys": [], "norms": set(), "n": 0, "sid": 0,
+                 "hidden": True}
+            groups.append(g)
+            by_name.setdefault(nn, []).append(g)
+        g["keys"].append(f["key"])
+        g["norms"].update(x for x in (nn, no) if x)
+        g["n"] += n
+        g["sid"] = max(g["sid"], sid)
+        g["hidden"] = g["hidden"] and bool(f["hidden"])
+        if not g["orig"] and orig:
+            g["orig"] = orig
+    SEARCH_GROUPS.clear()
+    for g in groups:
+        SEARCH_GROUPS[g["f"]["key"]] = set(g["keys"])
+    return groups
+
+
+def search_view(q):
+    """Поиск по всем фильмам и сериалам за всё время: русское или английское название (любой регистр, ё/е,
+    римские/словесные номера частей, транслит). Скрытые тоже находятся — с пометкой."""
+    nq = norm_title(q)
+    if len(nq) < 2:
+        return []
+    if time.time() - SEARCH_IDX["ts"] > 300:
+        SEARCH_IDX.update(rows=_search_index(), ts=time.time())
+    hits = []
+    for g in SEARCH_IDX["rows"]:
+        if any(nq in x for x in g["norms"]):
+            f = g["f"]
+            exact = nq in g["norms"]
+            prefix = any(x.startswith(nq) for x in g["norms"])
+            hits.append(((exact, prefix, bool(g["year"]), (f["votes"] or 0) >= 50, f["rating"] or 0, g["n"]), g))
+    hits.sort(key=lambda h: h[0], reverse=True)
+    hits = [h[1] for h in hits[:40]]
+    if not hits:
+        return []
+    keys = [k for g in hits for k in g["keys"]]
+    with db() as c:
+        rels = c.execute("SELECT * FROM releases WHERE hidden=0 AND film_key IN (%s)" % ",".join("?" * len(keys)), keys).fetchall()
+    owner = {k: g["f"]["key"] for g in hits for k in g["keys"]}
+    best = {}
+    for r in rels:
+        k = owner[r["film_key"]]
+        if k not in best or rel_key(r) > rel_key(best[k]):
+            best[k] = r
+    lib = library()
+    out = []
+    for g in hits:
+        f, n = g["f"], g["n"]
+        have = owned(dict(f, year=g["year"]), lib) if f["kind"] == "movie" else []
+        b = best.get(f["key"])
+        out.append({"key": f["key"], "kind": f["kind"], "year": g["year"], "title": f["name"],
+                    "orig": g["orig"] if g["orig"] and norm_title(g["orig"]) != norm_title(f["name"]) else "",
+                    "rating": round(f["rating"], 1) if f["rating"] and (f["votes"] or 0) >= 20 else None,
+                    "rel": (release_label(b).replace(", RUS ", " · ") if b else "") + " · %d %s" % (
+                        n, "раздача" if n % 10 == 1 and n % 100 != 11 else "раздачи" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "раздач"),
+                    "have": list(dict.fromkeys(h.get("label") for h in have))[:2], "hidden": g["hidden"]})
+    return out
+
+
+def film_card(key, full=False):
     with db() as c:
         f = c.execute("SELECT * FROM films WHERE key=?", (key,)).fetchone()
     if not f:
@@ -1479,7 +1581,8 @@ def film_card(key):
     x = {"title": f["name"], "overview": f["overview"], "vote_average": f["rating"], "vote_count": f["votes"],
          "poster_path": f["poster"]}
     have = owned(f, library()) if f["kind"] == "movie" else []
-    return person_card({key}, f["kind"], f["year"] or 0, x, have)
+    keys = SEARCH_GROUPS.get(key, {key}) if full else {key}
+    return person_card(keys, f["kind"], f["year"] or 0, x, have, full)
 
 
 def poster(path):
@@ -1563,7 +1666,9 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/sound":
                 return self.send(200, sound_view(qs.get("level") or "4", qs.get("sort", "rating"), qs.get("kind", "movie")))
             if u.path == "/api/card":
-                return self.send(200, film_card(qs.get("key") or "") or {"error": "нет раздач"})
+                return self.send(200, film_card(qs.get("key") or "", qs.get("full") == "1") or {"error": "нет раздач"})
+            if u.path == "/api/search":
+                return self.send(200, search_view(qs.get("q") or ""))
             if u.path == "/api/audit":
                 return self.send(200, audit(int(qs.get("days") or 45)))
             if u.path == "/api/person":
@@ -1682,6 +1787,14 @@ header{position:sticky;top:0;z-index:5;background:rgba(18,20,25,.92);-webkit-bac
 .top{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
 h1{font-size:22px;margin:0;letter-spacing:-.02em}
 #st{font-size:12px;color:var(--muted);text-align:right}
+.tr{display:flex;align-items:center;gap:10px}
+#sbtn{border:0;background:#22252d;color:var(--muted);width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;padding:0;flex:none}
+#sbtn svg,.sq svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:2.2;stroke-linecap:round}
+.sq{display:flex;align-items:center;gap:8px;background:#22252d;border-radius:12px;padding:0 12px;margin-top:6px;color:var(--muted)}
+.sq input{flex:1;min-width:0;border:0;background:none;color:var(--text);font:16px/1.2 inherit;padding:11px 0;outline:none}
+.sq input::placeholder{color:#6f7682}
+.sq .clr{border:0;background:#3a3f4a;color:var(--text);width:20px;height:20px;border-radius:50%;font-size:12px;line-height:20px;padding:0;display:none}
+.prow .hid{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:0 5px;margin-left:6px}
 .seg{display:flex;background:#22252d;border-radius:10px;padding:2px;gap:2px}
 .seg button{flex:1;border:0;background:none;color:var(--muted);font:600 14px/1 inherit;padding:9px 0;border-radius:8px;white-space:nowrap}
 #tabs button,#lvl button{font-size:13px}
@@ -1768,7 +1881,7 @@ a{color:inherit}
 </style></head>
 <body>
 <header>
-  <div class="top"><h1>Витрина</h1><div id="st"></div></div>
+  <div class="top"><h1>Витрина</h1><div class="tr"><div id="st"></div><button id="sbtn" aria-label="Поиск"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg></button></div></div>
   <div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button><button data-v="snd">Звук</button><button data-v="dl">Загрузки</button></div>
   <div class="row" id="kindrow"><div class="seg" id="kinds"><button data-v="movie" class="on">Фильмы</button><button data-v="serial">Сериалы</button></div>
     <div class="seg" id="srt" style="flex:.6;display:none"><button data-v="rating" class="on">★</button><button data-v="year">Год</button></div></div>
@@ -1834,10 +1947,35 @@ async function openPerson(id,name){
     el.querySelector('.who').innerHTML=`${ph(d)}<div><div class="nm">${esc(d.name)}</div><div class="dp">${esc(d.dept)}${d.dept?' · ':''}${d.rows.length} работ, с раздачами ${d.rows.filter(r=>r.card).length}</div></div>`;
     renderRows(L)}
   catch(e){el.querySelector('.plist').innerHTML='<div class="empty">Не получилось загрузить: '+esc(e.message)+'</div>'}}
+const LUPA='<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg>';
+function openSearch(){
+  if(!PV.length){feedY=window.scrollY;document.body.style.overflow='hidden'}
+  const el=document.createElement('div');el.className='pv';el.style.zIndex=15+PV.length;
+  el.innerHTML=`<div class="pvh"><div class="nav"><button data-back>‹ Витрина</button><button class="x" data-close aria-label="Закрыть">✕</button></div>
+    <label class="sq">${LUPA}<input type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Название — по-русски или по-английски"><button class="clr" aria-label="Очистить">✕</button></label></div>
+    <div class="plist"><div class="empty">Найдётся всё, что когда-либо было на трекерах в хорошем качестве — и фильмы, и сериалы</div></div>`;
+  document.body.appendChild(el);
+  const L={name:'Поиск',el,rows:[],search:true};PV.push(L);history.pushState({pv:PV.length},'');
+  const inp=el.querySelector('input'),clr=el.querySelector('.clr'),out=el.querySelector('.plist');let tm,seq=0;
+  const run=async()=>{const q=inp.value.trim(),my=++seq;clr.style.display=q?'block':'none';
+    if(q.length<2){out.innerHTML='<div class="empty">Найдётся всё, что когда-либо было на трекерах в хорошем качестве — и фильмы, и сериалы</div>';return}
+    try{const d=await (await fetch('/api/search?q='+encodeURIComponent(q))).json();if(my!==seq)return;
+      out.innerHTML=d.length?d.map(r=>`<div class="prow has" data-skey="${esc(r.key)}" data-full="1">
+        <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}${r.kind==='serial'?'<span class="hid">сериал</span>':''}${r.hidden?'<span class="hid">скрыт</span>':''}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
+        ${r.orig?`<div class="l2">${esc(r.orig)}</div>`:''}
+        <div class="rl">${esc(r.rel)}</div>${r.have&&r.have.length?`<div class="hv">У вас есть: ${esc(r.have.join('; '))}</div>`:''}</div><div class="pcard" hidden></div>`).join('')
+        :'<div class="empty">Ничего не нашлось. Попробуйте другое написание или оригинальное название</div>'}
+    catch(e){if(my===seq)out.innerHTML='<div class="empty">Нет связи с витриной</div>'}};
+  inp.addEventListener('input',()=>{clearTimeout(tm);tm=setTimeout(run,250)});
+  inp.addEventListener('keydown',e=>{if(e.key==='Enter'){clearTimeout(tm);run();inp.blur()}});
+  clr.onclick=e=>{e.preventDefault();inp.value='';run();inp.focus()};
+  out.addEventListener('touchstart',()=>inp.blur(),{passive:true});
+  setTimeout(()=>inp.focus(),50)}
+document.getElementById('sbtn').onclick=openSearch;
 function renderRows(L){
   const rows=L.rows.map((r,i)=>[r,i]).filter(([r])=>!L.only||r.card);
   L.el.querySelector('.plist').innerHTML=rows.length?rows.map(([r,i])=>`<div class="prow ${r.card?'has':''}" data-row="${i}">
-    <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}${r.media==='serial'?' <span class="b">сериал</span>':''}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
+    <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}${r.media==='serial'?'<span class="hid">сериал</span>':''}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
     ${r.role?`<div class="l2">${esc(r.role)}${r.orig?' · '+esc(r.orig):''}</div>`:''}
     ${r.have&&r.have.length?`<div class="hv">У вас есть: ${esc(r.have.join('; '))}</div>`:''}
     ${r.rel?`<div class="rl">${esc(r.rel)}</div>`:''}
@@ -1891,7 +2029,7 @@ document.addEventListener('click',async e=>{
   if(t.dataset.pf){const L=pvTop();L.only=t.dataset.pf==='rel';t.parentNode.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b===t));renderRows(L);return}
   const sr=t.closest&&t.closest('[data-skey]');
   if(sr){const box=sr.nextElementSibling;if(!box.innerHTML){box.hidden=false;box.innerHTML='<div class="empty">Загрузка…</div>';
-      const d=await (await fetch('/api/card?key='+encodeURIComponent(sr.dataset.skey))).json();
+      const d=await (await fetch('/api/card?key='+encodeURIComponent(sr.dataset.skey)+(sr.dataset.full?'&full=1':''))).json();
       box.innerHTML=d.error?'<div class="empty">'+esc(d.error)+'</div>':card(d);return}
     box.hidden=!box.hidden;return}
   const pr=t.closest&&t.closest('.prow.has');
@@ -1911,7 +2049,7 @@ async function hide(body,el){document.getElementById('sheet').classList.remove('
   await fetch('/api/hide',{method:'POST',body:JSON.stringify(body)});el.remove();toast('Скрыто');
   if(!row)return;
   if(body.film){row.remove();box.remove();return}
-  const d=await (await fetch('/api/card?key='+encodeURIComponent(row.dataset.skey))).json();
+  const d=await (await fetch('/api/card?key='+encodeURIComponent(row.dataset.skey)+(row.dataset.full?'&full=1':''))).json();
   if(d.error){row.remove();box.remove()}else box.innerHTML=card(d)}
 document.getElementById('hideFilm').onclick=()=>hide({film:pend.film,hash:pend.hash},pend.el);
 document.getElementById('hideRel').onclick=()=>{const card=pend.el,relEl=pend.rel;hide({hash:pend.hash},relEl);
