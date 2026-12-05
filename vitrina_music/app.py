@@ -1,0 +1,1086 @@
+#!/usr/bin/env python3
+# Витрина Музыка: концерты и альбомы с хорошим звуком (Atmos, DTS-HD MA, TrueHD, многоканальный, Hi-Res)
+# с Rutracker через Jackett, обложки и фото артистов — Deezer, скачивание — Transmission на роутере.
+import base64, gzip, json, math, os, re, sqlite3, struct, threading, time, traceback, zlib
+import urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DATA = os.environ.get("VM_DATA", "/data")
+OPT_PATH = os.path.join(DATA, "options.json")
+DB_PATH = os.path.join(DATA, "music.db")
+PORT = int(os.environ.get("VM_PORT", "8098"))
+
+DEFAULTS = {
+    "jackett_url": "http://192.168.1.117:9118",
+    "jackett_api_key": "",
+    "transmission_url": "http://192.168.1.1:8090/transmission/rpc",
+    "transmission_user": "vitrina",
+    "transmission_password": "",
+    "poll_minutes": 30,
+    "artists_hours": 6,
+    "artists": [],
+    "genres": [],
+}
+
+
+def load_opts():
+    o = dict(DEFAULTS)
+    try:
+        with open(OPT_PATH, encoding="utf-8") as f:
+            o.update({k: v for k, v in json.load(f).items() if v is not None})
+    except FileNotFoundError:
+        pass
+    o["jackett_url"] = o["jackett_url"].rstrip("/")
+    return o
+
+
+OPT = load_opts()
+STATUS = {"last_sync": None, "syncing": "", "last_error": None}
+LOCK = threading.Lock()
+NOW = time.time
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+# ---------------------------------------------------------------- база
+def db():
+    c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init_db():
+    os.makedirs(DATA, exist_ok=True)
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS rel(
+          tid TEXT PRIMARY KEY, title TEXT, cat INT, kind TEXT, artist TEXT, akey TEXT, album TEXT,
+          year INT, genre TEXT, src TEXT, res TEXT, hdr TEXT, snd TEXT, rank INT, sure INT, snd_text TEXT,
+          size REAL, seeders INT, grabs INT, pub REAL, link TEXT, url TEXT, first_seen REAL, seen REAL,
+          hidden INT DEFAULT 0, downloaded REAL, dl_hash TEXT, cover TEXT);
+        CREATE INDEX IF NOT EXISTS rel_pub ON rel(pub);
+        CREATE INDEX IF NOT EXISTS rel_akey ON rel(akey);
+        CREATE TABLE IF NOT EXISTS artists(akey TEXT PRIMARY KEY, name TEXT, fav INT DEFAULT 0, blocked INT DEFAULT 0,
+          photo TEXT, fans INT, checked REAL, searched REAL);
+        CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
+        """)
+
+
+def state_get(k, default=None):
+    with db() as c:
+        r = c.execute("SELECT v FROM state WHERE k=?", (k,)).fetchone()
+    return r["v"] if r else default
+
+
+def state_set(k, v):
+    with LOCK, db() as c:
+        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES(?,?)", (k, str(v)))
+
+
+# ---------------------------------------------------------------- сеть
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+
+
+def http_get(url, timeout=120, headers=None):
+    h = {"User-Agent": UA, "Accept-Encoding": "gzip"}
+    h.update(headers or {})
+    with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout) as r:
+        raw = r.read()
+        if r.headers.get("Content-Encoding") == "gzip":
+            raw = gzip.decompress(raw)
+    return raw
+
+
+def http_json(url, data=None, headers=None, timeout=60, auth=None):
+    h = {"User-Agent": UA, "Accept": "application/json"}
+    h.update(headers or {})
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        h["Content-Type"] = "application/json"
+    if auth:
+        h["Authorization"] = "Basic " + base64.b64encode(("%s:%s" % auth).encode()).decode()
+    with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=h), timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+# ---------------------------------------------------------------- Rutracker через Jackett
+TZ = "{http://torznab.com/schemas/2015/feed}"
+CONCERTS_HD = [1812, 655, 1777, 2530, 2529, 1781, 2508, 2426, 2351, 1340, 2306, 1795, 2271, 1913]
+CONCERTS_UHD = [1784]
+ATMOS = [1163]
+MCH = [1759, 1927, 1170, 1852]          # многоканальная музыка, SACD, DVD-Audio (по найденным раздачам)
+NOT_MUSIC = {185, 809}                  # звуковые дорожки к фильмам
+HIRES = [1164, 1884, 1885, 2513, 1755, 1757, 1890, 1396, 2302, 2346, 2303, 2345, 1893, 1397, 2512]
+JAZZ_SOUL = {2302, 2346, 2303}
+MUSIC_ANY = "3000,3010,3020,3040"      # вся музыка и музыкальное видео (без аудиокниг)
+
+
+def jackett(q, cats):
+    """Поиск Rutracker через Jackett. cats — список номеров форумов или готовая строка Torznab."""
+    if not OPT["jackett_api_key"]:
+        raise RuntimeError("не задан ключ Jackett")
+    cat = cats if isinstance(cats, str) else ",".join(str(100000 + c) for c in cats)
+    u = OPT["jackett_url"] + "/api/v2.0/indexers/rutracker/results/torznab/api?" + urllib.parse.urlencode(
+        {"apikey": OPT["jackett_api_key"], "t": "search", "q": q, "cat": cat})
+    root = ET.fromstring(http_get(u, timeout=240))
+    out = []
+    for it in root.iter("item"):
+        a = {x.get("name"): x.get("value") for x in it.findall(TZ + "attr")}
+        cats_ = [int(x.text) for x in it.findall("category") if (x.text or "").isdigit()]
+        try:
+            pub = parsedate_to_datetime(it.findtext("pubDate")).timestamp()
+        except Exception:
+            pub = NOW()
+        out.append({"title": it.findtext("title") or "", "url": it.findtext("comments") or it.findtext("guid") or "",
+                    "link": it.findtext("link") or "", "size": int(it.findtext("size") or 0),
+                    "seeders": int(a.get("seeders") or 0), "grabs": int(it.findtext("grabs") or a.get("grabs") or 0),
+                    "pub": pub, "cats": cats_})
+    return out
+
+
+# ---------------------------------------------------------------- разбор названия
+SND_RANK = {"atmos_hd": 6, "hdma": 5, "atmos_dd": 4, "mch": 3, "hires": 3, "lossless": 2, "lossy": 1}
+SND_PTS = {"atmos_hd": 50, "hdma": 40, "atmos_dd": 30, "mch": 14, "hires": 16, "lossless": 8, "lossy": 0}
+FILTERS = {   # фильтры звука на странице
+    "atmos": ("atmos_hd", "atmos_dd"),
+    "atmos_hd": ("atmos_hd",),
+    "hd": ("atmos_hd", "hdma"),
+    "mch": ("atmos_hd", "hdma", "atmos_dd", "mch"),
+    "hires": ("hires",),
+    "good": ("atmos_hd", "hdma", "atmos_dd", "mch", "hires", "lossless"),
+}
+SRC_RE = [("UHD Blu-ray", r"uhd\s*blu-?ray|uhd\s*bd"), ("BDRemux", r"bd-?remux|remux"), ("Blu-ray", r"blu-?ray|\bbd(?:-?50|-?25|-?66|-?100)?\b|\bbdmv\b"),
+          ("BDRip", r"bd-?rip"), ("WEB-DL", r"web-?dl|webrip|\bweb\b"), ("HDTV", r"hdtv|\bdvb|iptv|satrip|hdtvrip"),
+          ("DVD", r"\bdvd(?:-?9|-?5|rip)?\b"), ("Master", r"\bmaster\b"), ("VHS", r"vhs|tvrip")]
+RES_RE = r"\b(2160p|4k|1080[pi]|720p|576[pi]?|480[pi]?)\b"
+
+
+def norm(s):
+    s = (s or "").lower().replace("ё", "е").replace("&", " and ")
+    s = re.sub(r"[^\w]+", " ", s)
+    s = re.sub(r"^the ", "", s.strip())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def first_year(s):
+    m = re.search(r"\b(19[3-9]\d|20[0-4]\d)\b", s or "")
+    return int(m.group(1)) if m else None
+
+
+def parse(it):
+    """Название раздачи -> артист, альбом, год, жанр, источник, разрешение, класс звука и подпись к нему."""
+    t = it["title"]
+    cats = it["cats"]
+    low = t.lower()
+    forum = next((c - 100000 for c in cats if c > 100000), 0)
+    concert = 3020 in cats or forum in CONCERTS_HD + CONCERTS_UHD
+    r = {"title": t, "cat": forum, "kind": "concert" if concert else "music", "artist": "", "album": "",
+         "year": None, "genre": "", "src": "", "res": "", "hdr": ""}
+    if concert:
+        m = None
+        for m_ in re.finditer(r"\[([^\[\]]*)\]", t):
+            if first_year(m_.group(1)):
+                m = m_
+        head = t[:m.start()] if m else t
+        br = m.group(1) if m else ""
+        parts = [p.strip() for p in br.split(",")]
+        r["year"] = first_year(br) or first_year(t)
+        gen = [p for p in parts if p and not first_year(p) and not re.search(RES_RE, p, re.I)
+               and not any(re.search(rx, p, re.I) for _, rx in SRC_RE) and not re.search(r"hdr|dolby vision|\bdv\b|sdr|\d{2,}\s*fps", p, re.I)]
+        r["genre"] = ", ".join(gen[:3])
+        if " - " in head:
+            a, _, b = head.partition(" - ")
+            r["artist"], r["album"] = a.strip(), b.strip()
+        else:
+            r["album"] = head.strip()
+        for name, rx in SRC_RE:
+            if re.search(rx, low):
+                r["src"] = name
+                break
+        mr = re.search(RES_RE, low)
+        if mr:
+            r["res"] = "2160p" if mr.group(1) == "4k" else mr.group(1)
+        if re.search(r"dolby vision|\bdv\b", low):
+            r["hdr"] = "DV"
+        elif "hdr" in low:
+            r["hdr"] = "HDR"
+    else:
+        s = t.strip()
+        tags, gen = [], []
+        while True:
+            m = re.match(r"\s*(\(([^()]*)\)|\[([^\[\]]*)\])", s)
+            if not m:
+                break
+            (gen if m.group(2) is not None else tags).append(m.group(2) if m.group(2) is not None else m.group(3))
+            s = s[m.end():]
+        r["tags"] = tags
+        s = s.strip(" -")
+        main, fmt = s, ""
+        mf = re.search(r",\s*((?:flac|wavpack|alac|ape|wav|dsd|dsf|dff|sacd|iso|mp3|aac|m4a|mka|mkv|mp4|ogg|opus|tta|mlp|thd|dts|ac3|eac3)\b.*)$", s, re.I)
+        if mf:
+            main, fmt = s[:mf.start()], mf.group(1)
+        my = re.search(r"\s[-–]\s*((?:19|20)\d\d)(?:\s*[-–]\s*(?:19|20)?\d\d)?\b(.*)$", main)
+        if my:
+            r["year"] = int(my.group(1))
+            rest = my.group(2)
+            main = main[:my.start()]
+            g2 = re.findall(r"\(([^()]*)\)", rest)
+            gen += [g for g in g2 if not re.search(r"re-?release|remaster|\d{4}", g, re.I)]
+        else:
+            r["year"] = first_year(main)
+        if " - " in main:
+            a, _, b = main.partition(" - ")
+            r["artist"], r["album"] = a.strip(), b.strip(" -")
+        else:
+            r["album"] = main.strip()
+        r["genre"] = ", ".join(g for g in gen if g and len(g) < 60)[:80]
+        r["fmt"] = fmt
+        if re.search(r"\[br\]|blu-?ray", low):
+            r["src"] = "Blu-ray"
+        elif re.search(r"\[tr\d+\]|\[web\]|digital release", low):
+            r["src"] = "стриминг"
+        elif re.search(r"sacd", low):
+            r["src"] = "SACD"
+        elif re.search(r"dvd-?a(udio)?\b|\[advd\]|\bdvda\b", low):
+            r["src"] = "DVD-Audio"
+        elif re.search(r"\[lp\]|vinyl|винил", low):
+            r["src"] = "винил"
+        elif re.search(r"\[cd\]|\bcd\b", low):
+            r["src"] = "CD"
+    r["artist"] = re.sub(r"\s+", " ", r["artist"]).strip()
+    r["akey"] = norm(re.split(r"\s+(?:feat\.?|ft\.|featuring|with|и|&|,|/)\s+|,\s*|\s+/\s+", r["artist"])[0]) if r["artist"] else ""
+    r.update(sound(r, low, forum))
+    return r
+
+
+def sound(r, low, forum):
+    """Класс звука. sure=1 — кодек прямо назван в названии, 0 — угадан по источнику."""
+    expl = []
+    for name, rx in [("DTS:X", r"dts[:\- ]?x\b"), ("TrueHD", r"true-?hd"), ("Atmos", r"atmos"), ("DTS-HD MA", r"dts-?hd(?:\s*ma|\s*master)?"),
+                     ("LPCM", r"\bl?pcm\b"), ("MLP", r"\bmlp\b"), ("DD+", r"\bdd\+|e-?ac-?3|\bddp\b|dolby digital plus"), ("SACD", r"\bsacd\b"),
+                     ("DVD-Audio", r"dvd-?a(?:udio)?\b|\[advd\]|\bdvda\b"), ("DSD", r"\bds[df]\b|\bdsd\d*\b"), ("Auro-3D", r"auro-?3d"), ("5.1", r"\b[4-9][\. ][0-4]\b|multi-?ch|\bmch\b|многоканал|quadr|квадро|\[trm\d*\]")]:
+        if re.search(rx, low):
+            expl.append(name)
+    mch = "5.1" in expl
+    hi = re.search(r"\[(?:trm?)?(?:24|32)\]|\[(?:24|32)/\d+|24[/ ]?(?:bit|бит)|\[24/\d+|24/(?:44|48|88|96|176|192|352)|\bhi-?res|\[\d+\]\[of\]|\b(?:96|192|176|352)\s*khz", low) \
+        or (forum in HIRES and r["kind"] == "music")
+    lossless = re.search(r"\[trm?\d+\]|flac|wavpack|\balac\b|\bape\b|\bwav\b|lossless|\btta\b|\[tr16\]|\[16/", low)
+    lossy = re.search(r"\bmp3\b|\baac\b|\bogg\b|\bopus\b|kbps|кбит", low)
+    sure, txt = 1, ""
+    if "DTS:X" in expl:
+        snd, txt = "atmos_hd", "DTS:X"
+    elif "Auro-3D" in expl:
+        snd, txt = "atmos_hd", "Auro-3D (объёмный, без потерь)"
+    elif "Atmos" in expl and ("TrueHD" in expl or "MLP" in expl):
+        snd, txt = "atmos_hd", "Dolby Atmos · TrueHD"
+    elif "Atmos" in expl and "DD+" in expl:
+        snd, txt = "atmos_dd", "Dolby Atmos · DD+ (сжатый)"
+    elif forum in ATMOS or "Atmos" in expl:
+        if r["src"] == "Blu-ray" or r["kind"] == "concert" and r["src"] in ("Blu-ray", "UHD Blu-ray", "BDRemux"):
+            snd, txt, sure = "atmos_hd", "Dolby Atmos · с Blu-ray (TrueHD)", 0
+        elif r["kind"] == "music" and r["src"] == "стриминг":
+            snd, txt, sure = "atmos_dd", "Dolby Atmos · из стриминга (DD+, сжатый)", 0
+        else:
+            snd, txt, sure = "atmos_dd", "Dolby Atmos (вид дорожки — в описании)", 0
+    elif any(x in expl for x in ("TrueHD", "DTS-HD MA", "LPCM", "MLP")):
+        snd = "hdma"
+        txt = " / ".join(x for x in ("TrueHD", "DTS-HD MA", "LPCM", "MLP") if x in expl) + (" 5.1+" if mch else "")
+    elif any(x in expl for x in ("SACD", "DVD-Audio", "DSD")) and mch:
+        snd, txt = "hdma", " · ".join(x for x in ("SACD", "DVD-Audio", "DSD") if x in expl) + " · многоканальный"
+    elif r["kind"] == "concert":
+        sure = 0
+        if r["src"] in ("Blu-ray", "UHD Blu-ray", "BDRemux"):
+            snd = "hdma"
+            txt = "Без потерь 5.1 (с Blu-ray: обычно DTS-HD MA / LPCM" + ("; на 4K-дисках часто Atmos)" if r["res"] == "2160p" else ")")
+        elif r["src"] in ("BDRip", "DVD") or mch:
+            snd, txt = "mch", "Многоканальный сжатый (обычно DD / DTS 5.1)"
+        else:
+            snd, txt = "lossy", "Обычный звук (ТВ / веб: AAC или AC3)"
+    elif mch and (lossless or "SACD" in expl or "DSD" in expl or r["src"] == "Blu-ray"):
+        snd, txt = "hdma", "Многоканальный без потерь"
+    elif mch:
+        snd, txt, sure = "mch", "Многоканальный", 1
+    elif lossy and not lossless:
+        snd, txt = "lossy", "Сжатый (MP3 / AAC)"
+    elif hi:
+        m = re.search(r"(24|32)\s*/\s*(\d{2,3})|\[tr(24)\]\[(\d{2,3})\]", low)
+        bits, khz = ((m.group(1) or m.group(3)), (m.group(2) or m.group(4))) if m else ("24", "")
+        snd, txt = "hires", "Hi-Res стерео %s бит" % bits + ("/%s кГц" % khz if khz else "")
+    elif "SACD" in expl or "DSD" in expl:
+        snd, txt = "hires", "Hi-Res стерео (SACD / DSD)"
+    elif lossless:
+        snd, txt = "lossless", "Без потерь, стерео (CD-качество)"
+    else:
+        snd, txt, sure = "lossy", "Звук не указан", 0
+    return {"snd": snd, "rank": SND_RANK[snd], "sure": sure, "snd_text": txt}
+
+
+def store(items):
+    """Записать найденные раздачи (новые — добавить, старые — обновить сиды/скачивания)."""
+    now = NOW()
+    n = 0
+    with LOCK, db() as c:
+        for it in items:
+            if not it["url"] or not any(3000 <= x < 3100 and x != 3030 for x in it["cats"]):
+                continue
+            if any(x - 100000 in NOT_MUSIC for x in it["cats"]) or re.search(r"RUS\(|\bMVO\b|\bAVO\b|дубляж", it["title"]):
+                continue
+            m = re.search(r"t=(\d+)", it["url"])
+            tid = m.group(1) if m else it["url"]
+            p = parse(it)
+            old = c.execute("SELECT tid FROM rel WHERE tid=?", (tid,)).fetchone()
+            if old:
+                c.execute("UPDATE rel SET title=?, seeders=?, grabs=?, size=?, link=?, seen=?, pub=?, artist=?, akey=?, album=?, "
+                          "year=?, genre=?, src=?, res=?, hdr=?, snd=?, rank=?, sure=?, snd_text=? WHERE tid=?",
+                          (it["title"], it["seeders"], it["grabs"], it["size"], it["link"], now, it["pub"], p["artist"], p["akey"],
+                           p["album"], p["year"], p["genre"], p["src"], p["res"], p["hdr"], p["snd"], p["rank"], p["sure"],
+                           p["snd_text"], tid))
+                continue
+            c.execute("""INSERT INTO rel(tid,title,cat,kind,artist,akey,album,year,genre,src,res,hdr,snd,rank,sure,snd_text,
+                         size,seeders,grabs,pub,link,url,first_seen,seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      (tid, it["title"], p["cat"], p["kind"], p["artist"], p["akey"], p["album"], p["year"], p["genre"],
+                       p["src"], p["res"], p["hdr"], p["snd"], p["rank"], p["sure"], p["snd_text"], it["size"],
+                       it["seeders"], it["grabs"], it["pub"], it["link"], it["url"], now, now))
+            n += 1
+            if p["akey"]:
+                c.execute("INSERT OR IGNORE INTO artists(akey,name) VALUES(?,?)", (p["akey"], p["artist"].split(",")[0][:80]))
+    return n
+
+
+def reparse_all():
+    """После улучшения разбора — пересчитать сохранённые раздачи."""
+    with db() as c:
+        rows = c.execute("SELECT tid,title,cat,kind FROM rel").fetchall()
+    with LOCK, db() as c:
+        for r in rows:
+            cats = [3020 if r["kind"] == "concert" else 3000, 100000 + (r["cat"] or 0)]
+            p = parse({"title": r["title"], "cats": cats})
+            c.execute("UPDATE rel SET artist=?,akey=?,album=?,year=?,genre=?,src=?,res=?,hdr=?,snd=?,rank=?,sure=?,snd_text=? WHERE tid=?",
+                      (p["artist"], p["akey"], p["album"], p["year"], p["genre"], p["src"], p["res"], p["hdr"],
+                       p["snd"], p["rank"], p["sure"], p["snd_text"], r["tid"]))
+            if p["akey"]:
+                c.execute("INSERT OR IGNORE INTO artists(akey,name) VALUES(?,?)", (p["akey"], p["artist"].split(",")[0][:80]))
+
+
+# ---------------------------------------------------------------- сбор
+PARSER_VER = "4"
+FEEDS = [("", CONCERTS_UHD), ("", CONCERTS_HD), ("Blu-ray", CONCERTS_HD), ("", ATMOS)] + [("", [c]) for c in MCH + HIRES] + \
+        [(q, MUSIC_ANY) for q in ("Atmos", "TrueHD", "DTS-HD", "DTS:X", "SACD", "DVD-Audio", "Multichannel", "5.1", "Blu-ray Audio", "LPCM")]
+
+
+def backfill_queries():
+    out = []
+    for y in range(2026, 2009, -1):
+        out += [(str(y), ATMOS), ("%d Blu-ray" % y, CONCERTS_HD + CONCERTS_UHD), ("%d 2160p" % y, CONCERTS_UHD)]
+    return out
+
+
+def run_queries(qs, label):
+    added = 0
+    for i, (q, cats) in enumerate(qs):
+        STATUS["syncing"] = "%s %d/%d" % (label, i + 1, len(qs))
+        try:
+            added += store(jackett(q, cats))
+        except Exception as e:
+            STATUS["last_error"] = "Jackett: %s" % e
+            log("запрос «%s» не прошёл: %s" % (q, e))
+            time.sleep(10)
+        time.sleep(2)
+    return added
+
+
+def favorites():
+    with db() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM artists WHERE fav=1 ORDER BY name")]
+
+
+def search_artist(a):
+    qs = [(a["name"], MUSIC_ANY)]
+    if re.search(r"[a-z]", a["name"], re.I):
+        qs += [(a["name"] + " Atmos", MUSIC_ANY), (a["name"] + " Blu-ray", MUSIC_ANY), (a["name"] + " 2160p", MUSIC_ANY)]
+    n = run_queries(qs, a["name"])
+    with LOCK, db() as c:
+        c.execute("UPDATE artists SET searched=? WHERE akey=?", (NOW(), a["akey"]))
+    return n
+
+
+def seed_favorites():
+    """Любимые из настроек дополнения — в список (снять звезду можно на странице, из настроек не вернётся сама)."""
+    seeded = set(json.loads(state_get("seeded", "[]")))
+    with LOCK, db() as c:
+        for name in OPT["artists"]:
+            k = norm(name)
+            if not k or k in seeded:
+                continue
+            c.execute("INSERT OR IGNORE INTO artists(akey,name) VALUES(?,?)", (k, name))
+            c.execute("UPDATE artists SET fav=1, name=? WHERE akey=?", (name, k))
+            seeded.add(k)
+    state_set("seeded", json.dumps(sorted(seeded), ensure_ascii=False))
+
+
+def worker():
+    while True:
+        t0 = NOW()
+        try:
+            if state_get("parser") != PARSER_VER:
+                reparse_all()
+                state_set("parser", PARSER_VER)
+            n = run_queries(FEEDS, "свежие")
+            if not state_get("backfilled"):
+                n += run_queries(backfill_queries(), "история")
+                state_set("backfilled", "1")
+            for a in favorites():
+                if NOW() - (a["searched"] or 0) > OPT["artists_hours"] * 3600:
+                    n += search_artist(a)
+            STATUS["last_sync"] = NOW()
+            STATUS["last_error"] = None
+            photos()
+            log("сбор: новых раздач %d за %.0f с" % (n, NOW() - t0))
+        except Exception as e:
+            STATUS["last_error"] = str(e)
+            log("сбор упал:", traceback.format_exc())
+        STATUS["syncing"] = ""
+        time.sleep(max(60, OPT["poll_minutes"] * 60 - (NOW() - t0)))
+
+
+# ---------------------------------------------------------------- Deezer: фото артистов и обложки
+DZ_LOCK = threading.Lock()
+
+
+def deezer(path, q):
+    with DZ_LOCK:
+        time.sleep(0.15)
+        try:
+            return http_json("https://api.deezer.com/%s?%s" % (path, urllib.parse.urlencode({"q": q, "limit": 3})), timeout=15).get("data") or []
+        except Exception as e:
+            log("Deezer:", e)
+            return None             # сбой сети — не запоминаем «фото нет»
+
+
+def artist_photo(akey, name):
+    with db() as c:
+        a = c.execute("SELECT photo, checked FROM artists WHERE akey=?", (akey,)).fetchone()
+    if a and a["checked"]:
+        return a["photo"] or ""
+    photo, fans = "", None
+    found = deezer("search/artist", name)
+    if found is None:
+        return ""
+    for d in found:
+        if norm(d.get("name")) == akey or len(name) > 6 and akey in norm(d.get("name")):
+            if "/artist//" not in (d.get("picture_medium") or "/artist//"):
+                photo, fans = d.get("picture_medium") or "", d.get("nb_fan")
+            break
+    with LOCK, db() as c:
+        c.execute("INSERT OR IGNORE INTO artists(akey,name) VALUES(?,?)", (akey, name))
+        c.execute("UPDATE artists SET photo=?, fans=?, checked=? WHERE akey=?", (photo, fans, NOW(), akey))
+    return photo
+
+
+def photos():
+    """Фото для «моих» и самых частых артистов — чтобы вкладка «Артисты» открывалась с лицами."""
+    v = artists_view()
+    for a in v["fav"] + v["top"]:
+        if not a["photo"]:
+            STATUS["syncing"] = "фото артистов"
+            artist_photo(a["akey"], a["name"])
+
+
+def clean_album(s):
+    s = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", s or "")
+    s = s.split(" / ")[0]
+    return re.sub(r"\s+", " ", s).strip(" -")
+
+
+def cover_for(tid):
+    with db() as c:
+        r = c.execute("SELECT * FROM rel WHERE tid=?", (tid,)).fetchone()
+    if not r:
+        return ""
+    if r["cover"] is not None:
+        return r["cover"]
+    url = ""
+    if r["kind"] == "music" and r["artist"]:
+        alb = norm(clean_album(r["album"]))
+        found = deezer("search/album", "%s %s" % (r["artist"], clean_album(r["album"])))
+        if found is None:
+            return ""
+        for d in found:
+            if norm((d.get("artist") or {}).get("name")) == r["akey"] and (alb[:12] in norm(d.get("title")) or norm(d.get("title"))[:12] in alb):
+                url = d.get("cover_medium") or ""
+                break
+    if not url and r["akey"]:
+        url = artist_photo(r["akey"], r["artist"].split(",")[0])
+    with LOCK, db() as c:
+        c.execute("UPDATE rel SET cover=? WHERE tid=?", (url, tid))
+    return url
+
+
+# ---------------------------------------------------------------- Transmission
+SID = {"v": ""}
+
+
+def transmission(method, args):
+    auth = (OPT["transmission_user"], OPT["transmission_password"]) if OPT["transmission_password"] else None
+    for _ in range(2):
+        try:
+            return http_json(OPT["transmission_url"], {"method": method, "arguments": args},
+                             headers={"X-Transmission-Session-Id": SID["v"]}, timeout=30, auth=auth)
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                SID["v"] = e.headers.get("X-Transmission-Session-Id", "")
+                continue
+            if e.code == 401:
+                raise RuntimeError("Transmission не принял логин или пароль")
+            raise
+    raise RuntimeError("Transmission не выдал ключ сессии")
+
+
+def download(tid):
+    with db() as c:
+        r = c.execute("SELECT * FROM rel WHERE tid=?", (tid,)).fetchone()
+    if not r:
+        raise RuntimeError("раздача не найдена")
+    data = http_get(r["link"], timeout=120)
+    if not data.startswith(b"d"):
+        raise RuntimeError("трекер не отдал торрент-файл")
+    base = (transmission("session-get", {}).get("arguments") or {}).get("download-dir", "").rstrip("/")
+    ddir = base + ("/Концерты" if r["kind"] == "concert" else "/Музыка")
+    res = transmission("torrent-add", {"metainfo": base64.b64encode(data).decode(), "download-dir": ddir})
+    if res.get("result") != "success":
+        raise RuntimeError(res.get("result"))
+    a = res.get("arguments") or {}
+    t = a.get("torrent-added") or a.get("torrent-duplicate") or {}
+    with LOCK, db() as c:
+        c.execute("UPDATE rel SET downloaded=?, dl_hash=? WHERE tid=?", (NOW(), (t.get("hashString") or "").lower(), tid))
+    return {"ok": True, "duplicate": "torrent-duplicate" in a}
+
+
+def downloads_view():
+    with db() as c:
+        rows = [dict(r) for r in c.execute("SELECT * FROM rel WHERE downloaded IS NOT NULL ORDER BY downloaded DESC LIMIT 100")]
+    try:
+        ts = (transmission("torrent-get", {"fields": ["hashString", "percentDone", "status", "eta", "error", "errorString",
+                                                     "rateDownload", "peersSendingToUs", "doneDate"]}).get("arguments") or {}).get("torrents") or []
+    except Exception as e:
+        ts, err = [], str(e)
+    else:
+        err = ""
+    by = {t["hashString"].lower(): t for t in ts}
+    out = []
+    for r in rows:
+        t = by.get(r["dl_hash"] or "")
+        v = view(r)
+        if not t:
+            if NOW() - r["downloaded"] > 3 * 86400:
+                continue
+            v["dl"] = {"state": "нет в Transmission" if not err else "Transmission не отвечает", "problem": True}
+        else:
+            p = t["percentDone"]
+            if p >= 1:
+                if NOW() - (t.get("doneDate") or NOW()) > 3 * 86400:
+                    continue
+                v["dl"] = {"state": "Готово — лежит на роутере в папке «%s»" % ("Концерты" if r["kind"] == "concert" else "Музыка"), "done": True}
+            elif t["status"] == 0:
+                v["dl"] = {"state": "Остановлено · %d%%" % (p * 100), "problem": True}
+            elif t.get("error") in (3,):
+                v["dl"] = {"state": "Ошибка: %s" % t.get("errorString"), "problem": True}
+            else:
+                eta = t.get("eta") or -1
+                v["dl"] = {"state": "Качается · %d%%" % (p * 100) + (" · ещё %s" % fmt_eta(eta) if eta > 0 else "") +
+                           ("" if t.get("peersSendingToUs") else " · ждём раздающих")}
+        out.append(v)
+    return out
+
+
+def fmt_eta(s):
+    return "%d мин" % max(1, s // 60) if s < 3600 else "%d ч %d мин" % (s // 3600, s % 3600 // 60) if s < 86400 else "%d дн" % (s // 86400)
+
+
+# ---------------------------------------------------------------- выдача
+def fav_keys():
+    with db() as c:
+        return {r["akey"]: r["name"] for r in c.execute("SELECT akey,name FROM artists WHERE fav=1")}
+
+
+def blocked_keys():
+    with db() as c:
+        return {r["akey"] for r in c.execute("SELECT akey FROM artists WHERE blocked=1")}
+
+
+def is_fav(r, favs):
+    if not favs:
+        return False
+    a = " " + norm(r["artist"] or r["album"]) + " "
+    return any(" %s " % k in a for k in favs)
+
+
+def genre_hit(r):
+    g = norm(r["genre"] + " " + (r["title"] or ""))
+    return r["cat"] in JAZZ_SOUL or any(norm(x) and norm(x) in g for x in OPT["genres"])
+
+
+def score(r, favs):
+    s = SND_PTS[r["snd"]] + 6 * math.log2(1 + (r["seeders"] or 0)) + 3 * math.log2(1 + (r["grabs"] or 0))
+    if is_fav(r, favs):
+        s += 25
+    if genre_hit(r):
+        s += 8
+    return round(s, 1)
+
+
+def human_size(b):
+    return "%.1f ГБ" % (b / 2**30) if b >= 2**30 * 0.95 else "%d МБ" % max(1, b / 2**20)
+
+
+def view(r, favs=None):
+    vid = ""
+    if r["kind"] == "concert":
+        vid = " ".join(x for x in (r["res"], r["hdr"]) if x)
+        vid = " · ".join(x for x in (vid, r["src"]) if x)
+    return {"tid": r["tid"], "kind": r["kind"], "artist": r["artist"], "akey": r["akey"], "album": r["album"] or r["title"],
+            "year": r["year"], "genre": r["genre"], "snd": r["snd"], "rank": r["rank"], "sure": r["sure"],
+            "snd_text": r["snd_text"], "video": vid, "src": r["src"] if r["kind"] == "music" else "",
+            "size": human_size(r["size"] or 0), "seeders": r["seeders"], "grabs": r["grabs"], "pub": r["pub"],
+            "url": r["url"], "title": r["title"], "downloaded": bool(r["downloaded"]),
+            "fav": is_fav(r, favs) if favs is not None else False}
+
+
+def list_view(tab, kind, flt, period="all", limit=200):
+    favs = fav_keys()
+    blocked = blocked_keys()
+    snds = FILTERS.get(flt, FILTERS["good"])
+    q = "SELECT * FROM rel WHERE hidden=0 AND snd IN (%s)" % ",".join("?" * len(snds))
+    args = list(snds)
+    if kind in ("concert", "music"):
+        q += " AND kind=?"
+        args.append(kind)
+    if tab == "top" and period in ("week", "month"):
+        q += " AND pub>=?"
+        args.append(NOW() - (7 if period == "week" else 31) * 86400)
+    with db() as c:
+        rows = [r for r in c.execute(q, args).fetchall() if r["akey"] not in blocked]
+    if tab == "top":
+        rows.sort(key=lambda r: -score(r, favs))
+    elif tab == "fav":
+        rows = [r for r in rows if is_fav(r, favs)]
+        rows.sort(key=lambda r: -r["pub"])
+    else:
+        rows.sort(key=lambda r: -r["pub"])
+    out = []
+    for r in rows[:limit]:
+        v = view(r, favs)
+        if tab == "top":
+            v["score"] = score(r, favs)
+        out.append(v)
+    return out
+
+
+def artist_view(akey):
+    favs = fav_keys()
+    with db() as c:
+        a = c.execute("SELECT * FROM artists WHERE akey=?", (akey,)).fetchone()
+        rows = c.execute("SELECT * FROM rel WHERE hidden=0 AND rank>=2").fetchall()
+    name = a["name"] if a else akey
+    mine = [r for r in rows if r["akey"] == akey or " %s " % akey in " " + norm(r["artist"]) + " "]
+    mine.sort(key=lambda r: (-r["rank"], -(r["seeders"] or 0)))
+    photo = artist_photo(akey, name)
+    return {"akey": akey, "name": name, "fav": bool(a and a["fav"]), "blocked": bool(a and a["blocked"]), "photo": photo,
+            "fans": a["fans"] if a else None, "searched": a["searched"] if a else None,
+            "concerts": [view(r, favs) for r in mine if r["kind"] == "concert"],
+            "music": [view(r, favs) for r in mine if r["kind"] == "music"]}
+
+
+def artists_view():
+    favs = fav_keys()
+    with db() as c:
+        rows = c.execute("SELECT akey, artist, rank FROM rel WHERE hidden=0 AND rank>=4 AND akey!=''").fetchall()
+        arts = {r["akey"]: dict(r) for r in c.execute("SELECT * FROM artists")}
+        allr = c.execute("SELECT akey, artist, rank FROM rel WHERE hidden=0 AND rank>=2").fetchall()
+    cnt = {}
+    for r in rows:
+        cnt[r["akey"]] = cnt.get(r["akey"], 0) + 1
+    fav_out = []
+    for k, n in sorted(favs.items(), key=lambda x: x[1].lower()):
+        m = sum(1 for r in allr if r["akey"] == k or " %s " % k in " " + norm(r["artist"]) + " ")
+        a = arts.get(k) or {}
+        fav_out.append({"akey": k, "name": n, "photo": a.get("photo") or "", "n": m})
+    top = [{"akey": k, "name": (arts.get(k) or {}).get("name") or k, "photo": (arts.get(k) or {}).get("photo") or "", "n": n}
+           for k, n in sorted(cnt.items(), key=lambda x: -x[1]) if k not in favs and not (arts.get(k) or {}).get("blocked")][:40]
+    return {"fav": fav_out, "top": top}
+
+
+def search_view(q, live):
+    qn = norm(q)
+    if len(qn) < 2:
+        return []
+    if live:
+        try:
+            store(jackett(q, MUSIC_ANY))
+        except Exception as e:
+            log("поиск на трекере:", e)
+    favs = fav_keys()
+    words = qn.split()
+    with db() as c:
+        rows = c.execute("SELECT * FROM rel WHERE rank>=2").fetchall()
+    hit = [r for r in rows if all(w in norm(r["title"]) for w in words)]
+    hit.sort(key=lambda r: (-r["rank"], -(r["seeders"] or 0)))
+    return [dict(view(r, favs), hidden=bool(r["hidden"])) for r in hit[:150]]
+
+
+# ---------------------------------------------------------------- страница
+def make_icon(n=180):
+    """Иконка: тёмный фон, бирюзовая плашка с нотой."""
+    bg, acc = (18, 20, 26), (64, 196, 190)
+    rows = []
+    for y in range(n):
+        row = bytearray([0])
+        for x in range(n):
+            col = bg
+            cx, cy = x - n / 2, y - n / 2
+            if abs(cx) < n * 0.34 and abs(cy) < n * 0.34:
+                col = acc
+                # нота: головка-эллипс и штиль
+                hx, hy = cx + n * 0.07, cy - n * 0.13
+                if (hx / (n * 0.11)) ** 2 + (hy / (n * 0.08)) ** 2 < 1 or (n * 0.02 < cx < n * 0.06 and -n * 0.22 < cy < n * 0.12) \
+                        or (n * 0.02 < cx < n * 0.17 and -n * 0.22 < cy < -n * 0.15):
+                    col = bg
+            row += bytes(col) + b"\xff"
+        rows.append(bytes(row))
+    raw = zlib.compress(b"".join(rows), 9)
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 6, 0, 0, 0)) + \
+        chunk(b"IDAT", raw) + chunk(b"IEND", b"")
+
+
+ICON = make_icon()
+MANIFEST = json.dumps({"name": "Витрина Музыка", "short_name": "Музыка", "start_url": "/", "display": "standalone",
+                       "background_color": "#121419", "theme_color": "#121419",
+                       "icons": [{"src": "/icon.png", "sizes": "180x180", "type": "image/png"}]}, ensure_ascii=False).encode()
+NOCOVER = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#262a33"/></svg>'
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="application/json; charset=utf-8", cache=None, extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache or "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        qs = dict(urllib.parse.parse_qsl(u.query))
+        try:
+            if u.path in ("/", "/index.html"):
+                return self.send(200, PAGE, "text/html; charset=utf-8")
+            if u.path == "/manifest.webmanifest":
+                return self.send(200, MANIFEST, "application/manifest+json", "max-age=86400")
+            if u.path in ("/icon.png", "/apple-touch-icon.png"):
+                return self.send(200, ICON, "image/png", "max-age=86400")
+            if u.path == "/api/list":
+                tab = qs.get("tab", "concert")
+                if tab == "dl":
+                    return self.send(200, downloads_view())
+                return self.send(200, list_view(tab, qs.get("kind", ""), qs.get("f", "good"), qs.get("period", "all")))
+            if u.path == "/api/artists":
+                return self.send(200, artists_view())
+            if u.path == "/api/artist":
+                return self.send(200, artist_view(qs.get("key") or ""))
+            if u.path == "/api/search":
+                return self.send(200, search_view(qs.get("q") or "", qs.get("live") == "1"))
+            if u.path.startswith("/cover/"):
+                url = cover_for(u.path[7:])
+                if url:
+                    return self.send(302, b"", "text/plain", "max-age=86400", {"Location": url})
+                return self.send(200, NOCOVER, "image/svg+xml", "max-age=86400")
+            if u.path == "/api/status":
+                with db() as c:
+                    n = c.execute("SELECT COUNT(*) n FROM rel").fetchone()["n"]
+                    g = c.execute("SELECT COUNT(*) n FROM rel WHERE rank>=4").fetchone()["n"]
+                return self.send(200, dict(STATUS, releases=n, good=g))
+            if u.path == "/api/debug":
+                with db() as c:
+                    rows = c.execute("SELECT snd, kind, COUNT(*) n FROM rel GROUP BY snd, kind").fetchall()
+                return self.send(200, [dict(r) for r in rows])
+            return self.send(404, {"error": "not found"})
+        except Exception as e:
+            log("GET", u.path, traceback.format_exc())
+            return self.send(500, {"error": str(e)})
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if u.path == "/api/download":
+                return self.send(200, download(body.get("tid") or ""))
+            if u.path == "/api/hide":
+                with LOCK, db() as c:
+                    if body.get("akey"):
+                        c.execute("UPDATE artists SET blocked=1, fav=0 WHERE akey=?", (body["akey"],))
+                    if body.get("tid"):
+                        c.execute("UPDATE rel SET hidden=1 WHERE tid=?", (body["tid"],))
+                return self.send(200, {"ok": True})
+            if u.path == "/api/fav":
+                k = body.get("akey") or norm(body.get("name"))
+                name = (body.get("name") or "").strip()
+                if not k:
+                    return self.send(400, {"error": "пустое имя"})
+                with LOCK, db() as c:
+                    c.execute("INSERT OR IGNORE INTO artists(akey,name) VALUES(?,?)", (k, name or k))
+                    c.execute("UPDATE artists SET fav=?, blocked=0 WHERE akey=?", (1 if body.get("on", True) else 0, k))
+                if body.get("on", True):
+                    with db() as c:
+                        a = dict(c.execute("SELECT * FROM artists WHERE akey=?", (k,)).fetchone())
+                    if NOW() - (a["searched"] or 0) > 3600:
+                        threading.Thread(target=search_artist, args=(a,), daemon=True).start()
+                return self.send(200, {"ok": True, "akey": k})
+            if u.path == "/api/unblock":
+                with LOCK, db() as c:
+                    c.execute("UPDATE artists SET blocked=0 WHERE akey=?", (body.get("akey"),))
+                return self.send(200, {"ok": True})
+            return self.send(404, {"error": "not found"})
+        except Exception as e:
+            log("POST", u.path, traceback.format_exc())
+            return self.send(500, {"error": str(e)})
+
+
+PAGE = r"""<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Музыка">
+<meta name="theme-color" content="#121419">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<title>Витрина Музыка</title>
+<style>
+:root{--bg:#121419;--card:#1b1e25;--line:#2a2e37;--text:#eef0f3;--muted:#9aa1ad;--acc:#40c4be;--acc2:#132a29;--gold:#e8a33d;--gold2:#2b2214;--ok:#4caf7a}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif}
+header{position:sticky;top:0;z-index:5;background:rgba(18,20,25,.92);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+  padding:calc(env(safe-area-inset-top) + 10px) 12px 10px;border-bottom:1px solid var(--line)}
+.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;padding:0 4px}
+h1{font-size:22px;margin:0;letter-spacing:-.02em}
+#st{font-size:12px;color:var(--muted);text-align:right}
+.tr{display:flex;align-items:center;gap:10px}
+.ib{border:0;background:#22252d;color:var(--muted);width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;padding:0;flex:none}
+.ib svg,.sq svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:2.2;stroke-linecap:round}
+.seg{display:flex;background:#22252d;border-radius:10px;padding:2px;gap:2px}
+.seg button{flex:1;border:0;background:none;color:var(--muted);font:600 13px/1 inherit;padding:9px 0;border-radius:8px;white-space:nowrap}
+.seg button.on{background:#3a3f4a;color:var(--text)}
+.row{display:flex;gap:8px;margin-top:8px}.row .seg{flex:1}
+.chips{display:flex;gap:6px;overflow-x:auto;margin-top:8px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.chips::-webkit-scrollbar{display:none}
+.chips button{flex:none;border:1px solid var(--line);background:none;color:var(--muted);font:600 13px/1 inherit;padding:8px 11px;border-radius:16px}
+.chips button.on{background:var(--acc2);border-color:var(--acc);color:var(--acc)}
+main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
+.empty{color:var(--muted);text-align:center;padding:48px 16px}
+.cnt{font-size:12.5px;color:var(--muted);padding:0 4px 8px}
+.it{background:var(--card);border:1px solid var(--line);border-radius:14px;margin-bottom:10px;padding:10px;display:flex;gap:10px}
+.cv{width:76px;height:76px;border-radius:9px;object-fit:cover;background:#262a33;flex:none}
+.it.concert .cv{width:76px;height:76px}
+.mt{min-width:0;flex:1}
+.ar{font-weight:700;font-size:15.5px;line-height:1.25;color:var(--text);border:0;background:none;padding:0;text-align:left;font-family:inherit}
+.ar .st{color:var(--gold);font-size:13px;margin-left:4px}
+.al{font-size:14px;line-height:1.3;margin-top:1px;word-break:break-word}
+.sub{color:var(--muted);font-size:12.5px;margin-top:3px}
+.snd{margin-top:6px;font-size:13px;font-weight:700;color:var(--acc)}
+.snd.r5{color:#7fd6a6}.snd.r4{color:#c9b6ff}.snd.r3,.snd.r2{color:#c3c8d0}.snd.r1{color:var(--muted)}
+.snd .gs{font-weight:500;color:var(--muted);font-size:11.5px;margin-left:4px}
+.vd{font-size:12.5px;color:#c3c8d0;margin-top:2px}
+.acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:9px;align-items:center}
+.btn{border:0;border-radius:10px;padding:10px 14px;font:600 14px/1 inherit;color:#fff;background:#3a3f4a}
+.btn.dl{background:var(--acc);color:#06201f}
+.btn.done{background:#1f3a2b;color:var(--ok)}
+.lnk{font-size:12.5px;color:var(--muted);margin-left:auto;text-decoration:none;white-space:nowrap}
+.dlst{font-size:13.5px;font-weight:700;margin-top:6px}.dlst.ok{color:var(--ok)}.dlst.bad{color:#e06c6c}
+.sheet{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-end;z-index:40}
+.sheet.on{display:flex}
+.sheet .box{width:100%;background:#1f232b;border-radius:16px 16px 0 0;padding:12px 12px calc(env(safe-area-inset-bottom) + 12px)}
+.sheet button{display:block;width:100%;margin:6px 0;padding:15px;border:0;border-radius:12px;background:#2d323c;color:var(--text);font:600 16px/1 inherit}
+.sheet .cancel{background:none;color:var(--muted)}
+#toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 20px);transform:translateX(-50%);
+  background:#2d323c;color:var(--text);padding:10px 16px;border-radius:12px;font-size:14px;opacity:0;transition:opacity .2s;z-index:50;max-width:90%}
+#toast.on{opacity:1}
+.pv{position:fixed;inset:0;background:var(--bg);overflow-y:auto;-webkit-overflow-scrolling:touch;z-index:15}
+.pvh{position:sticky;top:0;z-index:2;background:rgba(18,20,25,.95);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+  padding:calc(env(safe-area-inset-top) + 8px) 12px 10px;border-bottom:1px solid var(--line)}
+.nav{display:flex;justify-content:space-between;align-items:center}
+.nav button{border:0;background:none;color:var(--acc);font:600 16px/1 inherit;padding:8px 4px;max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.nav .x{font-size:22px;color:var(--muted);padding:4px 8px}
+.who{display:flex;gap:14px;align-items:center;margin:6px 0 6px}
+.who img,.who .ini{width:84px;height:84px;border-radius:50%;object-fit:cover;background:#2a2e37;flex:none;display:flex;align-items:center;justify-content:center;font-weight:700;color:var(--muted);font-size:24px}
+.who .nm{font-size:21px;font-weight:700}.who .dp{color:var(--muted);font-size:13px;margin-top:2px}
+.favb{margin-top:8px;border:1px solid var(--gold);background:none;color:var(--gold);border-radius:16px;padding:7px 12px;font:600 13px/1 inherit}
+.favb.on{background:var(--gold2)}
+.plist{padding:10px 12px calc(env(safe-area-inset-bottom) + 40px)}
+h2{font-size:17px;margin:14px 4px 8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:12px 8px}
+.ac{border:0;background:none;color:var(--text);padding:0;text-align:center;font:inherit}
+.ac img,.ac .ini{width:76px;height:76px;border-radius:50%;object-fit:cover;background:#2a2e37;display:flex;align-items:center;justify-content:center;margin:0 auto 5px;font-weight:700;color:var(--muted);pointer-events:none}
+.ac .an{font-size:12.5px;line-height:1.2;pointer-events:none}
+.ac .ann{font-size:11px;color:var(--muted);pointer-events:none}
+.add{display:flex;gap:8px;margin:6px 0 4px}
+.add input,.sq input{flex:1;min-width:0;border:0;background:#22252d;color:var(--text);font:16px/1.2 inherit;padding:11px 12px;border-radius:12px;outline:none}
+.sq{display:flex;align-items:center;gap:8px;background:#22252d;border-radius:12px;padding:0 12px;margin-top:6px;color:var(--muted)}
+.sq input{padding:11px 0;background:none}
+.hint{font-size:12px;color:var(--muted);padding:0 4px;margin-top:6px}
+</style></head>
+<body>
+<header>
+  <div class="top"><h1>Музыка</h1><div class="tr"><div id="st"></div>
+    <button class="ib" id="sbtn" aria-label="Поиск"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg></button></div></div>
+  <div class="seg" id="tabs"><button data-v="concert" class="on">Концерты</button><button data-v="music">Альбомы</button><button data-v="top">Топ</button><button data-v="art">Артисты</button><button data-v="dl">Загрузки</button></div>
+  <div class="row" id="toprow" style="display:none"><div class="seg" id="period"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="all">Всё время</button></div></div>
+  <div class="row" id="kindrow" style="display:none"><div class="seg" id="kind"><button data-v="" class="on">Всё</button><button data-v="concert">Концерты</button><button data-v="music">Альбомы</button><button data-v="fav">★ Мои</button></div></div>
+  <div class="chips" id="flt"></div>
+</header>
+<main id="list"><div class="empty">Загрузка…</div></main>
+<div class="sheet" id="sheet"><div class="box">
+  <button id="hideRel">Скрыть эту раздачу</button>
+  <button id="hideArt">Не показывать этого артиста</button>
+  <button class="cancel" id="cancel">Отмена</button>
+</div></div>
+<div id="toast"></div>
+<script>
+const FL=[['atmos','Atmos'],['atmos_hd','Atmos без потерь'],['hd','Без потерь 5.1+'],['mch','Многоканальный'],['hires','Hi-Res стерео'],['good','Всё хорошее']];
+const DEF={concert:'hd',music:'atmos',top:'mch'};
+const S={tab:'concert',period:'week',kind:'',f:{concert:'hd',music:'atmos',top:'mch'}};let pend=null;
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function toast(t){const e=document.getElementById('toast');e.textContent=t;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2600)}
+function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d<60?d+' дн. назад':d<730?Math.round(d/30.4)+' мес. назад':Math.floor(d/365)+' г. назад'}
+function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
+seg('tabs','tab');seg('period','period');seg('kind','kind');
+function chips(){const el=document.getElementById('flt');const show=['concert','music','top'].includes(S.tab);el.style.display=show?'':'none';if(!show)return;
+  el.innerHTML=FL.map(([v,t])=>`<button data-f="${v}" class="${S.f[S.tab]===v?'on':''}">${t}</button>`).join('')}
+document.getElementById('flt').onclick=e=>{const b=e.target.closest('[data-f]');if(!b)return;S.f[S.tab]=b.dataset.f;load()};
+const ini=n=>esc((n||'?').split(/\s+/).map(w=>w[0]).slice(0,2).join('').toUpperCase());
+function item(r){
+  const sub=[r.year,r.genre,r.size,'сидов '+r.seeders,ago(r.pub)].filter(Boolean).join(' · ');
+  return `<div class="it ${r.kind}"><img class="cv" loading="lazy" src="/cover/${esc(r.tid)}" alt="">
+   <div class="mt">${r.artist?`<button class="ar" data-art="${esc(r.akey)}" data-aname="${esc(r.artist)}">${esc(r.artist)}${r.fav?'<span class="st">★</span>':''}</button>`:''}
+   <div class="al">${esc(r.album)}</div><div class="sub">${esc(sub)}</div>
+   <div class="snd r${r.rank>=6?'':r.rank}">${esc(r.snd_text)}${r.sure?'':'<span class="gs">по источнику</span>'}</div>
+   ${r.video?`<div class="vd">Видео: ${esc(r.video)}</div>`:r.src?`<div class="vd">Источник: ${esc(r.src)}</div>`:''}
+   ${r.dl?`<div class="dlst ${r.dl.done?'ok':r.dl.problem?'bad':''}">${esc(r.dl.state)}</div>`:''}
+   <div class="acts">${r.dl?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>
+     <button class="btn" data-hide="${esc(r.tid)}" data-akey="${esc(r.akey)}">Неинтересно</button>`}
+     <a class="lnk" target="_blank" rel="noopener" href="${esc(r.url)}">Описание ↗</a></div></div></div>`}
+function list(d,el,empty){el.innerHTML=d.length?`<div class="cnt">${d.length>=200?'Первые 200':d.length} · ${S.tab==='top'?'лучшие сверху: звук, сиды, скачивания, мои артисты':S.tab==='dl'?'загрузки':'новые сверху'}</div>`+d.map(item).join(''):`<div class="empty">${empty}</div>`}
+async function load(){
+  const L=document.getElementById('list');chips();
+  document.getElementById('toprow').style.display=S.tab==='top'?'':'none';
+  document.getElementById('kindrow').style.display=S.tab==='top'?'':'none';
+  L.innerHTML='<div class="empty">Загрузка…</div>';
+  try{
+    if(S.tab==='art'){const d=await (await fetch('/api/artists')).json();renderArtists(L,d);return status()}
+    const k=S.tab==='top'?(S.kind==='fav'?'':S.kind):S.tab;
+    const tab=S.tab==='top'&&S.kind==='fav'?'fav':S.tab;
+    const d=await (await fetch(`/api/list?tab=${tab}&kind=${k}&f=${S.f[S.tab]||'good'}&period=${S.period}`)).json();
+    list(d,L,S.tab==='dl'?'Сейчас ничего не качается.':'Пока ничего. Раздачи подтягиваются с трекера раз в полчаса — первый сбор идёт несколько минут.')
+  }catch(e){L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
+  status()}
+function aface(a){return a.photo?`<img loading="lazy" src="${esc(a.photo)}" alt="">`:`<div class="ini">${ini(a.name)}</div>`}
+function renderArtists(L,d){
+  L.innerHTML=`<h2>★ Мои артисты</h2><div class="add"><input id="addn" placeholder="Добавить артиста — имя как на трекере" autocomplete="off" autocorrect="off" spellcheck="false"><button class="btn dl" id="addb">+</button></div>
+    <div class="grid">${d.fav.map(a=>`<button class="ac" data-art="${esc(a.akey)}" data-aname="${esc(a.name)}">${aface(a)}<div class="an">${esc(a.name)}</div><div class="ann">${a.n?a.n+' разд.':'ищу…'}</div></button>`).join('')}</div>
+    <h2>Больше всего с отличным звуком</h2><div class="hint">Atmos и многоканальный без потерь — по всем раздачам, что видела витрина</div><br>
+    <div class="grid">${d.top.map(a=>`<button class="ac" data-art="${esc(a.akey)}" data-aname="${esc(a.name)}">${aface(a)}<div class="an">${esc(a.name)}</div><div class="ann">${a.n} разд.</div></button>`).join('')}</div>`;
+  const go=async()=>{const n=document.getElementById('addn').value.trim();if(!n)return;
+    await fetch('/api/fav',{method:'POST',body:JSON.stringify({name:n,on:true})});toast('Добавлено. Ищу раздачи — пара минут');load()};
+  document.getElementById('addb').onclick=go;document.getElementById('addn').onkeydown=e=>{if(e.key==='Enter')go()}}
+async function status(){try{const s=await (await fetch('/api/status')).json();
+  document.getElementById('st').innerHTML=(s.syncing?'собираю: '+esc(s.syncing):s.last_sync?('обновлено '+new Date(s.last_sync*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})):'')+
+  (s.last_error?'<br><span style="color:#e06c6c">'+esc(s.last_error)+'</span>':'')}catch(e){}}
+// ---- экраны поверх ленты: артист, поиск
+const PV=[];let feedY=0;history.replaceState({pv:0},'');
+function pvOpen(back){if(!PV.length){feedY=window.scrollY;document.body.style.overflow='hidden'}
+  const el=document.createElement('div');el.className='pv';el.style.zIndex=15+PV.length;document.body.appendChild(el);
+  const L={el,back};PV.push(L);history.pushState({pv:PV.length},'');return L}
+function closeTop(){const L=PV.pop();if(L)L.el.remove();if(!PV.length){document.body.style.overflow='';window.scrollTo(0,feedY)}}
+window.addEventListener('popstate',e=>{const n=(e.state&&e.state.pv)||0;while(PV.length>n)closeTop()});
+const navh=b=>`<div class="nav"><button data-back>‹ ${esc(b)}</button><button class="x" data-close aria-label="Закрыть">✕</button></div>`;
+async function openArtist(key,name){
+  const back=PV.length?PV[PV.length-1].name||'Назад':'Музыка';const L=pvOpen(back);L.name=name;
+  L.el.innerHTML=`<div class="pvh">${navh(back)}<div class="who"><div class="ini">${ini(name)}</div><div><div class="nm">${esc(name)}</div><div class="dp">загружаю…</div></div></div></div><div class="plist"></div>`;
+  try{const d=await (await fetch('/api/artist?key='+encodeURIComponent(key))).json();L.name=d.name;
+    const n=d.concerts.length+d.music.length;
+    L.el.querySelector('.who').innerHTML=`${aface(d)}<div><div class="nm">${esc(d.name)}</div><div class="dp">${d.fans?Math.round(d.fans/1000).toLocaleString('ru')+' тыс. слушателей Deezer · ':''}${n} раздач с хорошим звуком</div>
+      <button class="favb ${d.fav?'on':''}" data-fav="${esc(d.akey)}" data-aname="${esc(d.name)}">${d.fav?'★ В моих':'☆ Добавить в мои'}</button></div>`;
+    const pl=L.el.querySelector('.plist');
+    pl.innerHTML=(d.concerts.length?'<h2>Концерты</h2>'+d.concerts.map(item).join(''):'')+(d.music.length?'<h2>Альбомы</h2>'+d.music.map(item).join(''):'')+
+      (n?'':`<div class="empty">${d.fav&&!d.searched?'Ищу раздачи на трекере — загляните через пару минут':'Раздач с хорошим звуком не нашлось'}</div>`)}
+  catch(e){L.el.querySelector('.plist').innerHTML='<div class="empty">Не получилось загрузить</div>'}}
+function openSearch(){const L=pvOpen('Музыка');L.name='Поиск';
+  L.el.innerHTML=`<div class="pvh">${navh('Музыка')}<label class="sq"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg><input type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Артист, альбом, концерт"></label>
+    <div class="hint">Сразу ищу в сохранённом, по «Найти» — ещё и на трекере</div></div><div class="plist"><div class="empty">Например: Queen Budapest, Dire Straits Atmos, Пугачёва</div></div>`;
+  const inp=L.el.querySelector('input'),out=L.el.querySelector('.plist');let tm,seq=0;
+  const run=async live=>{const q=inp.value.trim(),my=++seq;if(q.length<2)return;
+    if(live)out.innerHTML='<div class="empty">Ищу на трекере…</div>';
+    try{const d=await (await fetch('/api/search?q='+encodeURIComponent(q)+(live?'&live=1':''))).json();if(my!==seq)return;
+      out.innerHTML=d.length?d.map(item).join(''):`<div class="empty">${live?'На трекере ничего с хорошим звуком':'В сохранённом нет — нажмите «Найти» на клавиатуре'}</div>`}
+    catch(e){if(my===seq)out.innerHTML='<div class="empty">Нет связи</div>'}};
+  inp.addEventListener('input',()=>{clearTimeout(tm);tm=setTimeout(()=>run(false),300)});
+  inp.addEventListener('keydown',e=>{if(e.key==='Enter'){clearTimeout(tm);run(true);inp.blur()}});
+  setTimeout(()=>inp.focus(),50)}
+document.getElementById('sbtn').onclick=openSearch;
+document.addEventListener('click',async e=>{const t=e.target;
+  if(t.dataset.back!==undefined){history.back();return}
+  if(t.dataset.close!==undefined){history.go(-PV.length);return}
+  const a=t.closest&&t.closest('[data-art]');if(a){openArtist(a.dataset.art,a.dataset.aname);return}
+  if(t.dataset.fav){const on=!t.classList.contains('on');
+    await fetch('/api/fav',{method:'POST',body:JSON.stringify({akey:t.dataset.fav,name:t.dataset.aname,on})});
+    t.classList.toggle('on',on);t.textContent=on?'★ В моих':'☆ Добавить в мои';toast(on?'Добавлен в мои — буду искать его раздачи':'Убран из моих');return}
+  if(t.dataset.dl){if(t.classList.contains('done'))return;t.disabled=true;t.textContent='Отправляю…';
+    try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({tid:t.dataset.dl})});const d=await r.json();
+      if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';
+      toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено. Ход — во вкладке «Загрузки»')}
+    catch(err){t.disabled=false;t.textContent='Скачать';toast('Не получилось: '+err.message)}return}
+  if(t.dataset.hide){pend={tid:t.dataset.hide,akey:t.dataset.akey,el:t.closest('.it')};
+    document.getElementById('hideArt').style.display=pend.akey?'':'none';document.getElementById('sheet').classList.add('on')}});
+async function hide(body){document.getElementById('sheet').classList.remove('on');
+  await fetch('/api/hide',{method:'POST',body:JSON.stringify(body)});
+  if(body.akey)document.querySelectorAll('.it').forEach(x=>{const b=x.querySelector('[data-akey]');if(b&&b.dataset.akey===body.akey)x.remove()});
+  else pend.el.remove();toast('Скрыто')}
+document.getElementById('hideRel').onclick=()=>hide({tid:pend.tid});
+document.getElementById('hideArt').onclick=()=>hide({tid:pend.tid,akey:pend.akey});
+document.getElementById('cancel').onclick=()=>document.getElementById('sheet').classList.remove('on');
+document.getElementById('sheet').onclick=e=>{if(e.target.id==='sheet')e.target.classList.remove('on')};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!PV.length&&S.tab!=='art')load()});
+load();setInterval(status,20000);setInterval(()=>{if(S.tab==='dl'&&!document.hidden&&!PV.length)load()},20000);
+</script></body></html>"""
+
+
+def main():
+    init_db()
+    seed_favorites()
+    log("Витрина Музыка: Jackett %s (%s), Transmission %s" % (
+        OPT["jackett_url"], "ключ есть" if OPT["jackett_api_key"] else "БЕЗ КЛЮЧА", OPT["transmission_url"]))
+    threading.Thread(target=worker, daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

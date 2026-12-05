@@ -1,0 +1,53 @@
+name: Витрина Музыка
+version: "0.1.0"
+slug: vitrina_music
+description: Концерты и альбомы с отличным звуком (Atmos, DTS-HD MA, TrueHD, многоканальный, Hi-Res) с Rutracker через Jackett, кнопка «Скачать» в Transmission.
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+init: false
+ports:
+  8098/tcp: 8098
+ports_description:
+  8098/tcp: Витрина Музыка (открывать на iPhone и добавить на экран «Домой»)
+webui: "http://[HOST]:[PORT:8098]/"
+options:
+  jackett_url: http://192.168.1.117:9118
+  jackett_api_key: ""
+  transmission_url: http://192.168.1.1:8090/transmission/rpc
+  transmission_user: vitrina
+  transmission_password: ""
+  poll_minutes: 30
+  artists_hours: 6
+  artists:
+    - Queen
+    - Jeff Beck
+    - Hans Zimmer
+    - Andrea Bocelli
+    - Pink Floyd
+    - Led Zeppelin
+    - Michael Jackson
+    - Dire Straits
+    - Mark Knopfler
+    - Алла Пугачёва
+    - Zivert
+    - Баста
+  genres:
+    - jazz
+    - soul
+    - джаз
+    - соул
+schema:
+  jackett_url: url
+  jackett_api_key: password
+  transmission_url: url
+  transmission_user: str
+  transmission_password: password
+  poll_minutes: int(10,360)
+  artists_hours: int(1,168)
+  artists:
+    - str
+  genres:
+    - str
