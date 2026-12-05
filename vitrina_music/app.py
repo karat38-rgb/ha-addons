@@ -68,7 +68,8 @@ def init_db():
           photo TEXT, fans INT, checked REAL, searched REAL);
         CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
         """)
-        for sql in ("ALTER TABLE rel ADD COLUMN info TEXT", "ALTER TABLE artists ADD COLUMN ru INT"):
+        for sql in ("ALTER TABLE rel ADD COLUMN info TEXT", "ALTER TABLE artists ADD COLUMN ru INT",
+                    "ALTER TABLE artists ADD COLUMN wiki TEXT", "ALTER TABLE artists ADD COLUMN wiki_ts REAL"):
             try:
                 c.execute(sql)
             except sqlite3.OperationalError:
@@ -870,6 +871,160 @@ def list_view(tab, kind, flt, period="all", cn="", limit=200):
     return out
 
 
+# ---------------------------------------------------------------- справка об артисте: Википедия (+ TheAudioDB)
+WK = {"next": 0.0, "pause_until": 0.0}
+WK_LOCK = threading.Lock()
+WK_UA = {"User-Agent": "VitrinaMusic/0.1 (home media app)", "Accept-Encoding": "gzip"}
+MUSIC_WORDS = re.compile(r"групп|музыкант|певе[цч]|певиц|композитор|исполнител|рок|рэп|хип-хоп|джаз|дуэт|коллектив|оркестр|гитарист|пианист|"
+                         r"вокалист|продюсер|тенор|ансамбл|диджей|\bband\b|singer|musician|composer|rapper|guitarist|orchestra|\bduo\b|\bdj\b|"
+                         r"producer|songwriter|ensemble|pianist|tenor|vocalist", re.I)
+SECTIONS = [("История", r"истори|биограф|карьер|творчеств|history|biograph|career"),
+            ("Стиль", r"стиль|жанр|style|genre|musicianship"),
+            ("Состав", r"состав|участник|members|personnel|line-?up"),
+            ("Дискография", r"дискограф|альбом|discograph|albums"),
+            ("Награды", r"наград|преми|признани|award|accolade|honou?r|legacy|наследие")]
+
+
+def wiki_api(lang, **q):
+    """Бережно: не чаще раза в 1,5 с; после отказа «слишком часто» — пауза 10 минут."""
+    with WK_LOCK:
+        if NOW() < WK["pause_until"]:
+            raise RuntimeError("Википедия просит подождать, попробуйте через несколько минут")
+        q.update(format="json", formatversion=2)
+        url = "https://%s.wikipedia.org/w/api.php?%s" % (lang, urllib.parse.urlencode(q))
+        for attempt in range(2):
+            time.sleep(max(0, WK["next"] - NOW()))
+            WK["next"] = NOW() + 2
+            try:
+                return json.loads(http_get(url, timeout=20, headers=WK_UA))
+            except urllib.error.HTTPError as e:
+                if e.code != 429:
+                    raise
+                wait = int(e.headers.get("Retry-After") or 20) if (e.headers.get("Retry-After") or "20").isdigit() else 20
+                if attempt == 0 and wait <= 25:
+                    time.sleep(wait)
+                    continue
+                WK["pause_until"] = NOW() + max(wait, 120)
+                raise RuntimeError("Википедия просит подождать, попробуйте через пару минут")
+
+
+def wiki_find(name, lang):
+    # один запрос: поиск сразу с краткими описаниями найденных статей
+    pages = (wiki_api(lang, action="query", generator="search", gsrsearch=name, gsrlimit=8, prop="description|pageprops",
+                      ppprop="disambiguation").get("query") or {}).get("pages") or []
+    pages.sort(key=lambda p: p.get("index", 99))
+    titles = [p["title"] for p in pages]
+    desc = {p["title"]: p.get("description", "") for p in pages if "disambiguation" not in (p.get("pageprops") or {})}
+    n = norm(name)
+    first = n.split()[0] if n else ""
+    # сперва точное совпадение названия, потом — любое музыкальное с тем же первым словом
+    for t in sorted(titles, key=lambda t: norm(re.sub(r"\s*\(.*\)", "", t)) != n):
+        if t in desc and MUSIC_WORDS.search(desc[t] + " " + t) and first and first in norm(t):
+            return t, desc[t]
+    return None
+
+
+def wiki_sections(text):
+    parts = re.split(r"\n(={2,})\s*(.+?)\s*\1\n", "\n" + text)
+    intro = parts[0].strip()
+    out = {}
+    cur = None
+    for i in range(1, len(parts) - 2, 3):
+        level, head, body = len(parts[i]), parts[i + 1], parts[i + 2].strip()
+        if level == 2:
+            cur = next((name for name, rx in SECTIONS if re.search(rx, head, re.I)), None)
+            if cur in out:
+                cur = None          # второй раздел того же типа не берём
+            elif cur:
+                out[cur] = []
+        if cur:
+            out[cur].append(("\n▸ " + head + "\n" if level > 2 else "") + body)
+    res = []
+    for name, _ in SECTIONS:
+        if out.get(name):
+            t = re.sub(r"\n{3,}", "\n\n", "\n".join(out[name])).strip()
+            if len(t) > 5000:
+                t = t[:5000].rsplit("\n", 1)[0] + "\n…"
+            if len(t) > 40:
+                res.append([name, t])
+    if len(intro) > 3000:
+        intro = intro[:3000].rsplit(". ", 1)[0] + "."
+    return intro, res
+
+
+def audiodb(name):
+    try:
+        a = (http_json("https://www.theaudiodb.com/api/v1/json/123/search.php?" + urllib.parse.urlencode({"s": name}), timeout=15)
+             .get("artists") or [None])[0]
+    except Exception:
+        return None
+    if not a or norm(a.get("strArtist")) != norm(name):
+        return None
+    facts = [x for x in (a.get("strGenre"), a.get("strStyle") if a.get("strStyle") != a.get("strGenre") else "",
+                         ("с %s года" % a["intFormedYear"]) if (a.get("intFormedYear") or "0") not in ("0", "") else "", a.get("strCountry")) if x]
+    return {"facts": " · ".join(facts), "genre": " · ".join(facts[:2] if a.get("strStyle") != a.get("strGenre") else facts[:1]), "bio": (a.get("strBiographyRU") or a.get("strBiographyEN") or "").strip()[:4000],
+            "photo": a.get("strArtistThumb") or ""}
+
+
+def artist_wiki(akey, name):
+    with db() as c:
+        a = c.execute("SELECT wiki, wiki_ts FROM artists WHERE akey=?", (akey,)).fetchone()
+    if a and a["wiki"] and NOW() - (a["wiki_ts"] or 0) < 60 * 86400:
+        return json.loads(a["wiki"])
+    out = {"name": name}
+    for lang in ("ru", "en"):
+        hit = wiki_find(name, lang)
+        if not hit:
+            continue
+        title, desc = hit
+        pg = wiki_api(lang, action="query", prop="extracts|pageimages", explaintext=1, exsectionformat="wiki",
+                      piprop="thumbnail", pithumbsize=600, titles=title, redirects=1)["query"]["pages"][0]
+        intro, secs = wiki_sections(pg.get("extract") or "")
+        out.update(lang=lang, title=pg.get("title") or title, desc=desc, intro=intro, sections=secs,
+                   photo=(pg.get("thumbnail") or {}).get("source", ""),
+                   url="https://%s.wikipedia.org/wiki/%s" % (lang, urllib.parse.quote((pg.get("title") or title).replace(" ", "_"))))
+        break
+    adb = audiodb(name)
+    if adb:
+        out["facts"] = adb["genre"] if out.get("intro") else adb["facts"]
+        if not out.get("intro") and adb["bio"]:
+            out["intro"] = adb["bio"]
+            out["src"] = "TheAudioDB"
+        out["photo"] = out.get("photo") or adb["photo"]
+    if not out.get("url"):
+        out["url"] = "https://ru.wikipedia.org/w/index.php?" + urllib.parse.urlencode({"search": name})
+    with LOCK, db() as c:
+        c.execute("INSERT OR IGNORE INTO artists(akey,name) VALUES(?,?)", (akey, name))
+        c.execute("UPDATE artists SET wiki=?, wiki_ts=? WHERE akey=?", (json.dumps(out, ensure_ascii=False), NOW(), akey))
+    return out
+
+
+def wiki_worker():
+    """Готовим справки заранее, по одной в 40 с: мои артисты, «Артисты», свежие концерты и альбомы."""
+    time.sleep(120)
+    while True:
+        try:
+            v = artists_view()
+            want = [(a["akey"], a["name"]) for a in v["fav"] + v["top"]]
+            for kind, f in (("concert", "hd"), ("music", "atmos"), ("music", "mch"), ("concert", "good")):
+                want += [(r["akey"], r["artist"].split(",")[0].strip()) for r in list_view(kind, kind, f, limit=150) if r["akey"]]
+            with db() as c:
+                done = {r["akey"] for r in c.execute("SELECT akey FROM artists WHERE wiki IS NOT NULL")}
+            seen = set()
+            todo = [(k, n) for k, n in want if k not in done and not (k in seen or seen.add(k))]
+            for k, n in todo[:60]:
+                try:
+                    artist_wiki(k, n)
+                except RuntimeError:
+                    time.sleep(300)
+                except Exception as e:
+                    log("справка %s: %s" % (n, e))
+                time.sleep(40)
+        except Exception:
+            log("справки:", traceback.format_exc())
+        time.sleep(600)
+
+
 def artist_view(akey):
     favs = fav_keys()
     with db() as c:
@@ -998,6 +1153,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, artists_view(qs.get("cn", "")))
             if u.path == "/api/details":
                 return self.send(200, details(qs.get("tid") or ""))
+            if u.path == "/api/wiki":
+                return self.send(200, artist_wiki(qs.get("key") or "", qs.get("name") or qs.get("key") or ""))
             if u.path == "/api/artist":
                 return self.send(200, artist_view(qs.get("key") or ""))
             if u.path == "/api/search":
@@ -1133,6 +1290,17 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .sheet .box{width:100%;background:#1f232b;border-radius:16px 16px 0 0;padding:12px 12px calc(env(safe-area-inset-bottom) + 12px)}
 .sheet button{display:block;width:100%;margin:6px 0;padding:15px;border:0;border-radius:12px;background:#2d323c;color:var(--text);font:600 16px/1 inherit}
 .sheet .cancel{background:none;color:var(--muted)}
+#wk .box{max-height:86vh;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 16px calc(env(safe-area-inset-bottom) + 16px)}
+#wk .grab{position:sticky;top:0;background:#1f232b;padding:10px 0 8px;display:flex;justify-content:space-between;align-items:center;z-index:1}
+#wk .grab b{font-size:18px}#wk .grab button{display:inline;width:auto;margin:0;padding:6px 10px;background:none;color:var(--muted);font-size:20px}
+#wk img.wp{width:100%;max-height:300px;object-fit:cover;border-radius:12px;margin:4px 0 10px;background:#262a33}
+#wk .ds{color:var(--acc);font-size:14px;font-weight:600}
+#wk .fc{color:var(--muted);font-size:13px;margin-top:3px}
+#wk .tx{white-space:pre-line;font-size:15px;line-height:1.5;margin-top:10px;color:#dfe2e7}
+#wk details{border-top:1px solid var(--line);padding:10px 0}#wk summary{font-weight:700;font-size:15px;color:var(--text)}
+#wk details .tx{font-size:14px;color:#c9cdd4}
+#wk a.ext{display:block;text-align:center;color:var(--acc);font-size:14px;margin:16px 0 6px;text-decoration:none}
+.wkb{display:inline-block;margin:8px 0 0 8px;border:1px solid var(--acc);background:none;color:var(--acc);border-radius:16px;padding:7px 12px;font:600 13px/1 inherit}
 #toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 20px);transform:translateX(-50%);
   background:#2d323c;color:var(--text);padding:10px 16px;border-radius:12px;font-size:14px;opacity:0;transition:opacity .2s;z-index:50;max-width:90%}
 #toast.on{opacity:1}
@@ -1176,6 +1344,7 @@ h2{font-size:17px;margin:14px 4px 8px}
   <button id="hideArt">Не показывать этого артиста</button>
   <button class="cancel" id="cancel">Отмена</button>
 </div></div>
+<div class="sheet" id="wk"><div class="box"></div></div>
 <div id="toast"></div>
 <script>
 const FL=[['atmos','Atmos'],['atmos_hd','Atmos без потерь'],['hd','Без потерь 5.1+'],['mch','Многоканальный'],['hires','Hi-Res стерео'],['good','Всё хорошее']];
@@ -1246,8 +1415,8 @@ async function openArtist(key,name,reuse){
   L.el.innerHTML=`<div class="pvh">${navh(back)}<div class="who"><div class="ini">${ini(name)}</div><div><div class="nm">${esc(name)}</div><div class="dp">загружаю…</div></div></div></div><div class="plist"></div>`;
   try{const d=await (await fetch('/api/artist?key='+encodeURIComponent(key))).json();L.name=d.name;
     const n=d.concerts.length+d.music.length;
-    L.el.querySelector('.who').innerHTML=`${aface(d)}<div><div class="nm">${esc(d.name)}</div><div class="dp">${d.fans?Math.round(d.fans/1000).toLocaleString('ru')+' тыс. слушателей Deezer · ':''}${n} раздач с хорошим звуком</div>
-      <button class="favb ${d.fav?'on':''}" data-fav="${esc(d.akey)}" data-aname="${esc(d.name)}">${d.fav?'★ В моих':'☆ Добавить в мои'}</button>
+    L.el.querySelector('.who').innerHTML=`<div data-wiki="${esc(d.akey)}" data-aname="${esc(d.name)}">${aface(d)}</div><div><div class="nm">${esc(d.name)}</div><div class="dp">${d.fans?Math.round(d.fans/1000).toLocaleString('ru')+' тыс. слушателей Deezer · ':''}${n} раздач с хорошим звуком</div>
+      <button class="favb ${d.fav?'on':''}" data-fav="${esc(d.akey)}" data-aname="${esc(d.name)}">${d.fav?'★ В моих':'☆ Добавить в мои'}</button><button class="wkb" data-wiki="${esc(d.akey)}" data-aname="${esc(d.name)}">О группе</button>
       <div class="sub" style="margin-top:8px">${d.origin==='ru'?'Отечественный':'Зарубежный'} артист${d.origin_manual?' (отмечено вами)':''} · <button class="lnk" style="padding:0;margin:0;font-size:12.5px" data-org="${esc(d.akey)}" data-aname="${esc(d.name)}" data-ru="${d.origin==='ru'?0:1}">${d.origin==='ru'?'это зарубежный':'это отечественный'}</button></div></div>`;
     const pl=L.el.querySelector('.plist');
     pl.innerHTML=(d.concerts.length?'<h2>Концерты</h2>'+d.concerts.map(item).join(''):'')+(d.music.length?'<h2>Альбомы</h2>'+d.music.map(item).join(''):'')+
@@ -1272,6 +1441,19 @@ async function openDet(tid){const L=pvOpen(PV.length?PV[PV.length-1].name||'На
       <div class="sub" style="margin-top:14px;word-break:break-word">${esc(r.title)}</div>
       <a class="ext" target="_blank" rel="noopener" href="${esc(r.url)}">Полное описание на Rutracker ↗</a>`}
   catch(e){box.innerHTML='<div class="empty">Не получилось: '+esc(e.message)+'</div>'}}
+async function openWiki(key,name){const sh=document.getElementById('wk'),box=sh.querySelector('.box');
+  const head=`<div class="grab"><b>${esc(name)}</b><button data-wkclose aria-label="Закрыть">✕</button></div>`;
+  box.innerHTML=head+'<div class="empty">Читаю Википедию… (если справки ещё нет — до полуминуты)</div>';box.scrollTop=0;sh.classList.add('on');
+  try{const d=await (await fetch('/api/wiki?key='+encodeURIComponent(key)+'&name='+encodeURIComponent(name))).json();if(d.error)throw new Error(d.error);
+    box.innerHTML=head+(d.photo?`<img class="wp" src="${esc(d.photo)}" alt="">`:'')+
+      (d.desc?`<div class="ds">${esc(d.desc)}</div>`:'')+(d.facts?`<div class="fc">${esc(d.facts)}</div>`:'')+
+      (d.intro?`<div class="tx">${esc(d.intro)}</div>`:'<div class="empty">Статьи о нём не нашёл</div>')+
+      (d.lang==='en'?'<div class="fc">Статья есть только на английском</div>':'')+
+      (d.sections||[]).map(s=>`<details><summary>${esc(s[0])}</summary><div class="tx">${esc(s[1])}</div></details>`).join('')+
+      `<a class="ext" target="_blank" rel="noopener" href="${esc(d.url)}">${d.title?'Вся статья в Википедии ↗':'Поискать в Википедии ↗'}</a>`+
+      (d.src?`<div class="fc" style="text-align:center">Описание: ${esc(d.src)}</div>`:'')}
+  catch(e){box.innerHTML=head+'<div class="empty">'+esc(e.message)+'</div>'}}
+document.getElementById('wk').addEventListener('click',e=>{if(e.target.id==='wk'||e.target.dataset.wkclose!==undefined)document.getElementById('wk').classList.remove('on')});
 function openSearch(){const L=pvOpen('Музыка');L.name='Поиск';
   L.el.innerHTML=`<div class="pvh">${navh('Музыка')}<label class="sq"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg><input type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Артист, альбом, концерт"></label>
     <div class="hint">Сразу ищу в сохранённом, по «Найти» — ещё и на трекере</div></div><div class="plist"><div class="empty">Например: Queen Budapest, Dire Straits Atmos, Пугачёва</div></div>`;
@@ -1290,6 +1472,7 @@ document.addEventListener('click',async e=>{const t=e.target;
   if(t.dataset.close!==undefined){history.go(-PV.length);return}
   const a=t.closest&&t.closest('[data-art]');if(a){openArtist(a.dataset.art,a.dataset.aname);return}
   if(t.dataset.det){openDet(t.dataset.det);return}
+  const w=t.closest&&t.closest('[data-wiki]');if(w){openWiki(w.dataset.wiki,w.dataset.aname);return}
   if(t.dataset.org){await fetch('/api/origin',{method:'POST',body:JSON.stringify({akey:t.dataset.org,name:t.dataset.aname,ru:t.dataset.ru==='1'})});
     toast('Запомнил');openArtist(t.dataset.org,t.dataset.aname,PV[PV.length-1]);return}
   if(t.dataset.fav){const on=!t.classList.contains('on');
@@ -1323,6 +1506,7 @@ def main():
     log("Витрина Музыка: Jackett %s (%s), Transmission %s" % (
         OPT["jackett_url"], "ключ есть" if OPT["jackett_api_key"] else "БЕЗ КЛЮЧА", OPT["transmission_url"]))
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=wiki_worker, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
 
