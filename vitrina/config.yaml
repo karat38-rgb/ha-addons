@@ -1,5 +1,5 @@
 name: Витрина
-version: "0.1.26"
+version: "0.1.27"
 slug: vitrina
 description: Новинки в коллекционном качестве из JacRed с постерами TMDB и кнопкой «Скачать» в Transmission на роутере.
 arch:

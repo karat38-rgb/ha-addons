@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Витрина новинок: коллекционные раздачи из локального JacRed с постерами TMDB
 # и отправкой в Transmission. Только стандартная библиотека Python.
-import base64, gzip, json, os, re, sqlite3, struct, sys, threading, time, traceback, zlib
+import base64, gzip, hashlib, io, json, os, random, re, socket, sqlite3, struct, sys, threading, time, traceback, zlib
 import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -83,6 +83,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS replace_jobs(hash TEXT PRIMARY KEY, film_key TEXT, old TEXT, state TEXT,
           msg TEXT, created REAL, updated REAL, woke REAL, tries INT DEFAULT 0, fails INT DEFAULT 0);
         CREATE TABLE IF NOT EXISTS named(hash TEXT PRIMARY KEY, ts REAL, result TEXT);
+        CREATE TABLE IF NOT EXISTS zidoo_moves(id INTEGER PRIMARY KEY, ts REAL, src_loc TEXT, src_path TEXT,
+          dst_loc TEXT, dst_path TEXT, done_ts REAL, state TEXT, tries INT DEFAULT 0);
         CREATE TABLE IF NOT EXISTS offload_log(id INTEGER PRIMARY KEY, ts REAL, name TEXT, gb REAL, dest TEXT,
           up_per_day REAL, leechers INT, result TEXT);
         CREATE TABLE IF NOT EXISTS tv_seasons(tmdb_id INT, season INT, episodes INT, name TEXT, overview TEXT,
@@ -1268,6 +1270,7 @@ def replace_job(j, t, rel):
                     copy_file(unc("router:download", f["name"]), dst, f["length"], h, done, total)
                 done += f["length"]
                 new_rels.append(dst_rel)
+                zidoo_note("router:download", f["name"], dest_loc, dst_rel, t.get("doneDate"))
         finally:
             tr_resume()
         new_loc = dest_loc
@@ -1432,6 +1435,7 @@ def name_one(t, rel, f):
         ext = os.path.splitext(mv["name"])[1]
         if mv["name"] != title + ext:
             transmission("torrent-rename-path", {"ids": [t["id"]], "path": mv["name"], "name": title + ext})
+            zidoo_note("router:download", mv["name"], "router:download", title + ext, t.get("doneDate"))
             for nm in old_side:
                 try:
                     smb(LOCS["router:download"][0]).rename(unc("router:download", nm), unc("router:download", title + nm[len(old_base):]))
@@ -1441,6 +1445,8 @@ def name_one(t, rel, f):
     else:
         if top != title:
             transmission("torrent-rename-path", {"ids": [t["id"]], "path": top, "name": title})
+            for f_ in files:
+                zidoo_note("router:download", f_["name"], "router:download", title + f_["name"][len(top):], t.get("doneDate"))
         video = title + inner
     if "/BDMV/" in video:
         return "папка диска Blu-ray переименована"       # описание к диску Zidoo берёт по имени папки
@@ -1461,6 +1467,244 @@ def name_one(t, rel, f):
     return video
 
 
+# ---------- Zidoo: перенесённый или переименованный файл сохраняет «дату добавления» ----------
+# Zidoo ставит «дату добавления» в момент, когда сам находит файл, — переезд на компьютер или новое имя
+# делают старый фильм «новым». Правим базу «Кинотеатра» через его же «Резервная копия» → «Восстановление»:
+# новой записи — дата старой (или время докачки). Только когда Zidoo в заставке (никто им не пользуется).
+ZIDOO_ENT = "media_player.android_tv_192_168_1_34"
+ZIDOO_API = "http://192.168.1.34:9529/ZidooPoster/"
+ZD = {"last": 0}
+ZD_TAP = {"settings": (1770, 75), "library": (225, 628), "backup": (1417, 329), "ok": (960, 675),
+          "dir": (1043, 329), "dir_memory": (420, 275), "dir_ok": (1562, 530),
+          "pick": (1043, 477), "memory": (585, 275), "last": (740, 837), "restore": (1417, 477)}
+
+
+def ha_api(method, path, data=None, timeout=60):
+    tok = os.environ.get("SUPERVISOR_TOKEN")
+    if not tok:
+        raise RuntimeError("нет доступа к Home Assistant")
+    base = os.environ.get("HA_API", "http://supervisor/core/api")
+    req = urllib.request.Request(base + path, data=json.dumps(data).encode() if data is not None else None,
+                                 headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+                                 method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw) if raw else None
+
+
+def zadb(cmd, wait=40):
+    """Команда в оболочке Zidoo через ADB Home Assistant; возвращает вывод."""
+    mark = "VZ%d" % random.randint(10**8, 10**9)
+    ha_api("POST", "/services/androidtv/adb_command", {"entity_id": ZIDOO_ENT, "command": "echo %s; %s" % (mark, cmd)},
+           timeout=180)
+    for _ in range(wait):
+        st = ha_api("GET", "/states/" + ZIDOO_ENT)
+        out = (st.get("attributes") or {}).get("adb_response") or ""
+        if out.startswith(mark):
+            return "\n".join(l for l in out.split("\n")[1:] if not l.startswith(("FORTIFY", "Aborted"))).strip()
+        time.sleep(1)
+    raise RuntimeError("Zidoo не ответил на команду")
+
+
+def zidoo_idle():
+    """Zidoo в заставке и не воспроизводит — им никто не пользуется."""
+    try:
+        socket.create_connection(("192.168.1.34", 5555), 2).close()
+    except OSError:
+        return False
+    out = zadb("dumpsys power | grep -m1 mWakefulness=; dumpsys media_session | grep -c 'state=PlaybackState {state=3'")
+    return "Dreaming" in out and out.strip().endswith("0")
+
+
+def zidoo_focus():
+    return zadb("dumpsys window | grep -m1 mCurrentFocus")
+
+
+def ztap(name, pause=3):
+    x, y = ZD_TAP[name]
+    zadb("input tap %d %d; echo ok" % (x, y))
+    time.sleep(pause)
+
+
+def zidoo_open_library():
+    zadb("input keyevent 224; echo ok")
+    time.sleep(1)
+    zadb("am start -n com.zidoo.poster/.main.WelcomeActivity >/dev/null; echo ok")
+    time.sleep(6)
+    if "HomeActivity" not in zidoo_focus():
+        raise RuntimeError("не открылся «Кинотеатр»")
+    ztap("settings", 4)
+    if "SettingActivity" not in zidoo_focus():
+        raise RuntimeError("не открылись настройки «Кинотеатра»")
+    ztap("library", 2)
+
+
+def zidoo_fetch(path):
+    size = int(zadb("stat -c %%s %s" % path) or 0)
+    parts, chunk = [], 262144
+    for i in range((size + chunk - 1) // chunk):
+        b64 = zadb("dd if=%s bs=%d skip=%d count=1 2>/dev/null | base64 -w0" % (path, chunk, i), wait=60)
+        parts.append(base64.b64decode("".join(b64.split())))
+    data = b"".join(parts)
+    if len(data) != size or hashlib.md5(data).hexdigest() != zadb("md5sum %s" % path).split()[0]:
+        raise RuntimeError("копия базы Zidoo скачалась с ошибкой")
+    return data
+
+
+def zidoo_push(path, data):
+    b64 = base64.b64encode(data).decode()
+    zadb("rm -rf %s %s.parts; mkdir -p %s.parts; echo ok" % (path, path, path))
+    n = 0
+    for i in range(0, len(b64), 90000):
+        part = "%s.parts/%04d" % (path, n)
+        for _ in range(3):                      # кусок пишется целиком в свой файл — повтор безопасен
+            try:
+                if zadb("echo %s | base64 -d > %s; echo ok" % (b64[i:i + 90000], part), wait=60) == "ok":
+                    break
+            except RuntimeError:
+                pass
+        else:
+            raise RuntimeError("копия базы не загрузилась в Zidoo")
+        n += 1
+    got = zadb("cat {0}.parts/* > {0} && rm -rf {0}.parts && md5sum {0}".format(path))
+    if not got or got.split()[0] != hashlib.md5(data).hexdigest():
+        raise RuntimeError("копия базы в Zidoo повреждена")
+
+
+def zidoo_loc_dev(db_, loc):
+    srv, share, base = LOCS[loc]
+    for _id, url in db_.execute("SELECT _id, URL FROM DEVICE_INFO"):
+        u = urllib.parse.unquote(url or "")
+        if u.startswith("smb://%s/%s?" % (srv, share)) or u.startswith("smb://%s/%s/?" % (srv, share)):
+            return _id, "/" + (base + "/" if base else "")
+    return None, None
+
+
+def zidoo_fix_db(raw_db, moves, extra_sql=""):
+    """Правка theater.db: новой записи — дата старой (или время докачки). Возвращает (новая база, сделанные id)."""
+    import sqlite3, tempfile
+    fd, p = tempfile.mkstemp(suffix=".db")
+    os.write(fd, raw_db)
+    os.close(fd)
+    done = []
+    try:
+        z = sqlite3.connect(p)
+        for m in moves:
+            sd, sp = zidoo_loc_dev(z, m["src_loc"])
+            dd, dp = zidoo_loc_dev(z, m["dst_loc"])
+            if dd is None:
+                continue
+            new = z.execute("SELECT _id, ADDED_TIME, LAST_WATCH_TIME FROM VIDEO_INFO WHERE DEVICE_ID=? AND URI=? "
+                            "ORDER BY _id DESC LIMIT 1", (dd, dp + m["dst_path"])).fetchone()
+            if not new:
+                continue                    # Zidoo ещё не нашёл файл на новом месте — в следующий раз
+            old = z.execute("SELECT _id, ADDED_TIME, LAST_WATCH_TIME, PLAY_POINT FROM VIDEO_INFO WHERE DEVICE_ID=? "
+                            "AND URI=? AND _id<>? ORDER BY _id DESC LIMIT 1",
+                            (sd, (sp or "") + m["src_path"], new[0])).fetchone() if sd else None
+            when = old[1] if old else int((m["done_ts"] or 0) * 1000)
+            if when and (when < new[1] or m.get("force")):
+                z.execute("UPDATE VIDEO_INFO SET ADDED_TIME=? WHERE _id=?", (when, new[0]))
+            if old and old[2] > 0 and new[2] <= 0:       # где остановились при просмотре — тоже переносим
+                z.execute("UPDATE VIDEO_INFO SET LAST_WATCH_TIME=?, PLAY_POINT=? WHERE _id=?", (old[2], old[3], new[0]))
+            done.append(m["id"])
+        if extra_sql:
+            z.executescript(extra_sql)
+        z.commit()
+        z.close()
+        return open(p, "rb").read(), done
+    finally:
+        os.remove(p)
+
+
+def zidoo_sync(moves, extra_sql=""):
+    """Резервная копия → правка → восстановление. Возвращает id обработанных переносов."""
+    import zipfile
+    zidoo_open_library()
+    before = set(zadb("ls /sdcard/ | grep '^BACKUP-.*\\.ztb$'").split())
+    ztap("dir", 3)              # папку копии Zidoo не запоминает: каждый раз «Память»
+    ztap("dir_memory", 3)
+    ztap("dir_ok", 2)
+    ztap("backup", 12)
+    after = set(zadb("ls /sdcard/ | grep '^BACKUP-.*\\.ztb$'").split())
+    new = sorted(after - before)
+    if not new:
+        raise RuntimeError("Zidoo не сделал резервную копию")
+    ztap("ok", 2)
+    src_name = new[-1]
+    data = zidoo_fetch("/sdcard/" + src_name)
+    zin = zipfile.ZipFile(io.BytesIO(data))
+    stem = src_name[:-4]
+    dbn = [n for n in zin.namelist() if n.endswith("databases//theater.db") or n.endswith("databases/theater.db")][0]
+    fixed, done = zidoo_fix_db(zin.read(dbn), moves, extra_sql)
+    if not done:
+        zadb("rm -f /sdcard/BACKUP-*.ztb; input keyevent 3; echo ok")
+        return []
+    # та же упаковка, другое имя (на секунду позже — Zidoo проверяет имя папки внутри)
+    t = datetime.strptime(stem[7:], "%Y%m%d-%H%M%S") + timedelta(seconds=1)
+    stem2 = "BACKUP-" + t.strftime("%Y%m%d-%H%M%S")
+    out = io.BytesIO()
+    zo = zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED)
+    for i in zin.infolist():
+        body = fixed if i.filename == dbn else (b"" if i.filename.endswith("/") else zin.read(i.filename))
+        if i.filename.endswith("README.TXT"):
+            body = body.replace(stem[7:].encode(), stem2[7:].encode())
+        zi = zipfile.ZipInfo(i.filename.replace(stem, stem2), i.date_time)
+        zi.compress_type, zi.external_attr = zipfile.ZIP_DEFLATED, i.external_attr
+        zo.writestr(zi, body)
+    zo.comment = zin.comment
+    zo.close()
+    # в памяти Zidoo оставляем только нашу копию — в списке выбора она последняя
+    zadb("mkdir -p /sdcard/backups/vitrina; mv /sdcard/BACKUP-*.ztb /sdcard/backups/vitrina/ 2>/dev/null; "
+         "ls -t /sdcard/backups/vitrina/*.ztb | tail -n +4 | xargs rm -f; echo ok")
+    zidoo_push("/sdcard/%s.ztb" % stem2, out.getvalue())
+    if "SettingActivity" not in zidoo_focus():
+        raise RuntimeError("Zidoo ушёл с экрана настроек")
+    ztap("pick", 3)
+    ztap("memory", 3)
+    zadb("for i in 1 2 3 4 5 6; do input swipe 960 800 960 250 300; done; echo ok")
+    time.sleep(2)
+    ztap("last", 3)
+    ztap("restore", 30)
+    zadb("rm -f /sdcard/%s.ztb; input keyevent 3; echo ok" % stem2)
+    return done
+
+
+def zidoo_note(src_loc, src_path, dst_loc, dst_path, done_ts):
+    if not src_path.lower().endswith(VIDEO_EXT) or (src_loc, src_path) == (dst_loc, dst_path):
+        return
+    with LOCK, db() as c:
+        c.execute("INSERT INTO zidoo_moves(ts, src_loc, src_path, dst_loc, dst_path, done_ts, state, tries) "
+                  "VALUES(?,?,?,?,?,?,'new',0)", (time.time(), src_loc, src_path, dst_loc, dst_path, done_ts or 0))
+
+
+def zidoo_tick():
+    """Раз в 20 минут: есть переносы — и Zidoo в заставке — правим даты одним заходом."""
+    if time.time() - ZD["last"] < 1200:
+        return
+    with db() as c:
+        moves = [dict(r) for r in c.execute("SELECT * FROM zidoo_moves WHERE state='new' AND ts < ?",
+                                            (time.time() - 300,)).fetchall()]
+    if not moves or not os.environ.get("SUPERVISOR_TOKEN") or not zidoo_idle():
+        return
+    ZD["last"] = time.time()
+    try:
+        done = zidoo_sync(moves)
+    except Exception:
+        try:
+            zadb("input keyevent 4; input keyevent 4; input keyevent 3; echo ok")
+        except Exception:
+            pass
+        raise
+    finally:
+        with LOCK, db() as c:
+            c.executemany("UPDATE zidoo_moves SET tries=tries+1 WHERE id=?", [(m["id"],) for m in moves])
+    with LOCK, db() as c:
+        c.executemany("UPDATE zidoo_moves SET state='done' WHERE id=?", [(i,) for i in done])
+        # Zidoo так и не нашёл файл за 10 заходов — не мучаем
+        c.execute("UPDATE zidoo_moves SET state='gave_up' WHERE state='new' AND tries>=10")
+    log("Zidoo: дата добавления сохранена у %d перенесённых файлов" % len(done))
+
+
 def naming_tick():
     if not OPT["tmdb_api_key"]:
         return
@@ -1471,7 +1715,8 @@ def naming_tick():
                               AND r.hash NOT IN (SELECT hash FROM named)""").fetchall()
     if not rows:
         return
-    res = transmission("torrent-get", {"fields": ["id", "hashString", "name", "downloadDir", "files", "percentDone"]})
+    res = transmission("torrent-get", {"fields": ["id", "hashString", "name", "downloadDir", "files", "percentDone",
+                                                  "doneDate"]})
     ts = {t["hashString"].lower(): t for t in (res.get("arguments") or {}).get("torrents") or []}
     for r in rows:
         t = ts.get(r["hash"])
@@ -1494,7 +1739,8 @@ def replace_tick():
         jobs = c.execute("SELECT * FROM replace_jobs WHERE state NOT IN ('done','error')").fetchall()
     if not jobs:
         return
-    res = transmission("torrent-get", {"fields": ["id", "hashString", "percentDone", "downloadDir", "files", "status"]})
+    res = transmission("torrent-get", {"fields": ["id", "hashString", "percentDone", "downloadDir", "files", "status",
+                                                  "doneDate"]})
     ts = {t["hashString"].lower(): t for t in (res.get("arguments") or {}).get("torrents") or []}
     for j in jobs:
         h, now = j["hash"], time.time()
@@ -1620,6 +1866,8 @@ def offload_one(t, upd_, lc):
         with sc.open_file(unc(dest, sp), "wb") as w:
             w.write(data)
     transmission("torrent-remove", {"ids": [t["id"]], "delete-local-data": True})
+    for f in files:
+        zidoo_note("router:download", f["name"], dest, f["name"], t.get("doneDate"))
     router_leftovers(files)
     lib = json.loads(state_get("library", "[]"))
     for x in lib:
@@ -1690,6 +1938,10 @@ def replace_worker():
                 offload_tick()
         except Exception as e:
             log("уборка роутера:", e)
+        try:
+            zidoo_tick()
+        except Exception as e:
+            log("Zidoo:", e)
         time.sleep(60)
 
 
@@ -2383,6 +2635,9 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, film_card(qs.get("key") or "", qs.get("full") == "1") or {"error": "нет раздач"})
             if u.path == "/api/replace_check":
                 out = {"night": is_night(), "pc_online": pc_online(), "ha_token": bool(os.environ.get("SUPERVISOR_TOKEN"))}
+                with db() as c:
+                    out["zidoo_moves"] = [dict(r) for r in c.execute(
+                        "SELECT * FROM zidoo_moves ORDER BY id DESC LIMIT 20").fetchall()]
                 for loc in LOCS:
                     if loc.startswith("pc:") and not out["pc_online"]:
                         continue
