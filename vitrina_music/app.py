@@ -1685,7 +1685,7 @@ async function load(keep){
     const k=S.tab==='top'?(S.kind==='fav'?'':S.kind):S.tab;
     const tab=S.tab==='top'&&S.kind==='fav'?'fav':S.tab;
     const d=await (await fetch(`/api/list?tab=${tab}&kind=${k}&f=${S.f[S.tab]||'good'}&period=${S.period}&cn=${S.cn}`)).json();
-    list(d,L,S.tab==='dl'?'Сейчас ничего не качается.':'Пока ничего. Раздачи подтягиваются с трекера раз в полчаса — первый сбор идёт несколько минут.')
+    list(d,L,S.tab==='dl'?'Сейчас ничего не качается.':S.cn?`Среди ${S.cn==='ru'?'отечественных':'зарубежных'} здесь ничего нет — нажмите «Все» вверху.`:'Пока ничего. Раздачи подтягиваются с трекера раз в полчаса — первый сбор идёт несколько минут.')
     if(keep)window.scrollTo(0,y)
   }catch(e){if(!keep)L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
   status()}
