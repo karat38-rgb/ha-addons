@@ -82,6 +82,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS hidden_seasons(film_key TEXT, season INT, ts REAL, PRIMARY KEY(film_key, season));
         CREATE TABLE IF NOT EXISTS replace_jobs(hash TEXT PRIMARY KEY, film_key TEXT, old TEXT, state TEXT,
           msg TEXT, created REAL, updated REAL, woke REAL, tries INT DEFAULT 0, fails INT DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS named(hash TEXT PRIMARY KEY, ts REAL, result TEXT);
         CREATE TABLE IF NOT EXISTS offload_log(id INTEGER PRIMARY KEY, ts REAL, name TEXT, gb REAL, dest TEXT,
           up_per_day REAL, leechers INT, result TEXT);
         CREATE TABLE IF NOT EXISTS tv_seasons(tmdb_id INT, season INT, episodes INT, name TEXT, overview TEXT,
@@ -1271,6 +1272,14 @@ def replace_job(j, t, rel):
             tr_resume()
         new_loc = dest_loc
         new_video = (dest_dir + "/" if dest_dir else "") + (vids[0]["name"].rsplit("/", 1)[-1] if single else vids[0]["name"]) if vids else new_rels[0]
+        # постер и описание новой версии (их кладёт Витрина при докачке) — туда же
+        router_side = torrent_sidecars(files)
+        nd = new_video.rsplit("/", 1)[0] if "/" in new_video else ""
+        for sp in router_side:
+            with sc.open_file(unc("router:download", sp), "rb") as fr:
+                data = fr.read()
+            with sc_pc.open_file(unc(dest_loc, (nd + "/" if nd else "") + sp.rsplit("/", 1)[-1]), "wb") as w:
+                w.write(data)
     else:
         new_loc = "router:download"
         new_video = vids[0]["name"] if vids else files[0]["name"]
@@ -1278,13 +1287,17 @@ def replace_job(j, t, rel):
     # 2. постер и описание старой копии — под имя новой (Zidoo находит их по имени файла)
     new_dir = new_video.rsplit("/", 1)[0] if "/" in new_video else ""
     new_base = os.path.splitext(new_video.rsplit("/", 1)[-1])[0]
-    if single and (old_base != new_base or (main["loc"], old_dir) != (new_loc, new_dir)):
+    if (main["loc"], old_dir, old_base) != (new_loc, new_dir, new_base):
         have_new = set(sidecars(new_loc, new_dir, new_base))
         for nm in sidecars(main["loc"], old_dir, old_base):
-            newnm = new_base + nm[len(old_base):]
-            if newnm not in have_new:
-                move_small(main["loc"], (old_dir + "/" if old_dir else "") + nm,
-                           new_loc, (new_dir + "/" if new_dir else "") + newnm)
+            src = (old_dir + "/" if old_dir else "") + nm
+            if have_new:            # у новой свои свежие — старые не нужны
+                try:
+                    smb(LOCS[main["loc"]][0]).remove(unc(main["loc"], src))
+                except OSError:
+                    pass
+            elif single:
+                move_small(main["loc"], src, new_loc, (new_dir + "/" if new_dir else "") + new_base + nm[len(old_base):])
 
     # 3. удаляем старые копии (новая уже на месте и сверена)
     res = transmission("torrent-get", {"fields": ["id", "hashString", "name", "downloadDir"]})
@@ -1315,9 +1328,10 @@ def replace_job(j, t, rel):
             except OSError:
                 pass
 
-    # 4. раздача перенесена на компьютер — с роутера убираем
+    # 4. раздача перенесена на компьютер — с роутера убираем (и её постер с описанием)
     if new_loc.startswith("pc:"):
         transmission("torrent-remove", {"ids": [t["id"]], "delete-local-data": True})
+        router_leftovers(files)
 
     # 5. медиатека: старые копии долой, новая — на их место
     lib = json.loads(state_get("library", "[]"))
@@ -1332,6 +1346,147 @@ def replace_job(j, t, rel):
                 "gb": round((rel["size"] or 0) / 2**30, 1), "path": new_video, "loc": new_loc})
     state_set("library", json.dumps(lib, ensure_ascii=False))
     return "Заменено ✓ · " + ("на компьютере" if new_loc.startswith("pc:") else "на роутере") + ", старая копия удалена"
+
+
+# ---------------------------------------------------------------- имена и описания для Zidoo
+# Докачанный через Витрину фильм: файл (или папка раздачи) — «Русское название (год) качество»,
+# рядом описание в формате Zidoo/Kodi (<имя>.nfo с номером TMDB), постер (<имя>-poster.jpg) и фон (<имя>-fanart.jpg).
+# Переименование — через Transmission (torrent-rename-path), раздача продолжает работать.
+def safe_name(s):
+    s = s.replace(":", " -").replace("/", "-").replace(chr(92), "-")
+    s = re.sub(r'[*?"<>|«»]', "", s)
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    return s[:120].rstrip(" .")
+
+
+def main_video(files):
+    vids = [f for f in files if f["name"].lower().endswith(VIDEO_EXT)]
+    return max(vids, key=lambda f: f["length"]) if vids else None
+
+
+def torrent_sidecars(files):
+    """Постер/описание главного видео раздачи на роутере: [(путь от папки загрузок)]."""
+    mv = main_video(files)
+    if not mv:
+        return []
+    d = mv["name"].rsplit("/", 1)[0] if "/" in mv["name"] else ""
+    base = os.path.splitext(mv["name"].rsplit("/", 1)[-1])[0]
+    return [(d + "/" if d else "") + nm for nm in sidecars("router:download", d, base)]
+
+
+def nfo_xml(d, f):
+    from xml.sax.saxutils import escape as x
+    cr = d.get("credits") or {}
+    ext = d.get("external_ids") or {}
+    imdb = d.get("imdb_id") or ext.get("imdb_id") or ""
+    L = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', "<movie>",
+         "<title>%s</title>" % x(d.get("title") or f["name"] or ""),
+         "<originaltitle>%s</originaltitle>" % x(d.get("original_title") or f["orig"] or ""),
+         "<year>%s</year>" % ((d.get("release_date") or "")[:4] or f["year"] or ""),
+         "<premiered>%s</premiered>" % x(d.get("release_date") or ""),
+         "<ratings><rating name=\"tmdb\" max=\"10\" default=\"true\"><value>%s</value><votes>%s</votes></rating></ratings>" % (
+             d.get("vote_average") or "", d.get("vote_count") or ""),
+         "<plot>%s</plot>" % x(d.get("overview") or f["overview"] or ""),
+         "<tagline>%s</tagline>" % x(d.get("tagline") or ""),
+         "<runtime>%s</runtime>" % (d.get("runtime") or "")]
+    if d.get("poster_path"):
+        L.append('<thumb aspect="poster">%s/original%s</thumb>' % (TMDB_IMG, d["poster_path"]))
+    if d.get("backdrop_path"):
+        L.append("<fanart><thumb>%s/original%s</thumb></fanart>" % (TMDB_IMG, d["backdrop_path"]))
+    L.append('<uniqueid type="tmdb" default="true">%s</uniqueid>' % d["id"])
+    if imdb:
+        L += ['<uniqueid type="imdb" default="false">%s</uniqueid>' % imdb, "<id>%s</id>" % imdb]
+    L.append("<tmdbid>%s</tmdbid>" % d["id"])
+    L += ["<genre>%s</genre>" % x(g["name"]) for g in d.get("genres") or []]
+    L += ["<country>%s</country>" % x(c["name"]) for c in d.get("production_countries") or []]
+    L += ["<director>%s</director>" % x(p["name"]) for p in (cr.get("crew") or []) if p.get("job") == "Director"]
+    for p in sorted(cr.get("cast") or [], key=lambda p: p.get("order", 99))[:15]:
+        L.append("<actor><name>%s</name><role>%s</role>%s</actor>" % (
+            x(p.get("name") or ""), x(p.get("character") or ""),
+            "<thumb>%s/original%s</thumb>" % (TMDB_IMG, p["profile_path"]) if p.get("profile_path") else ""))
+    L.append("</movie>")
+    return "\n".join(L)
+
+
+def tmdb_image(path, size="original"):
+    req = urllib.request.Request("%s/%s%s" % (TMDB_IMG, size, path), headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read()
+
+
+def name_one(t, rel, f):
+    """Переименовать докачанный фильм и положить рядом описание, постер и фон."""
+    files = t["files"]
+    mv = main_video(files)
+    if not mv:
+        return "нет видео"
+    q = release_label(rel).split(",")[0]
+    title = safe_name("%s (%s) %s" % (f["name"] or f["orig"], f["year"] or "", q)) if f["year"] else safe_name("%s %s" % (f["name"], q))
+    top = files[0]["name"].split("/")[0]
+    inner = mv["name"][len(top):]          # путь фильма внутри папки — до переименования
+    # описание/постер, которые Zidoo уже мог положить рядом под старым именем, — переименуем вместе с фильмом
+    old_dir = mv["name"].rsplit("/", 1)[0] if "/" in mv["name"] else ""
+    old_base = os.path.splitext(mv["name"].rsplit("/", 1)[-1])[0]
+    old_side = sidecars("router:download", old_dir, old_base) if "/" not in mv["name"] else []
+    if "/" not in mv["name"] and len(files) == 1:
+        ext = os.path.splitext(mv["name"])[1]
+        if mv["name"] != title + ext:
+            transmission("torrent-rename-path", {"ids": [t["id"]], "path": mv["name"], "name": title + ext})
+            for nm in old_side:
+                try:
+                    smb(LOCS["router:download"][0]).rename(unc("router:download", nm), unc("router:download", title + nm[len(old_base):]))
+                except OSError:
+                    pass
+        video = title + ext
+    else:
+        if top != title:
+            transmission("torrent-rename-path", {"ids": [t["id"]], "path": top, "name": title})
+        video = title + inner
+    if "/BDMV/" in video:
+        return "папка диска Blu-ray переименована"       # описание к диску Zidoo берёт по имени папки
+    d = tmdb("/movie/%s" % f["tmdb_id"], append_to_response="credits,external_ids")
+    vdir = video.rsplit("/", 1)[0] if "/" in video else ""
+    base = (vdir + "/" if vdir else "") + os.path.splitext(video.rsplit("/", 1)[-1])[0]
+    sc = smb(LOCS["router:download"][0])
+    have = set(sidecars("router:download", vdir, base.rsplit("/", 1)[-1]))
+    nm_ = base.rsplit("/", 1)[-1]
+    if nm_ + ".nfo" not in have:            # описание от Zidoo богаче — его не трогаем
+        with sc.open_file(unc("router:download", base + ".nfo"), "w", encoding="utf-8") as w:
+            w.write(nfo_xml(d, f))
+    for key, suf in (("poster_path", "-poster.jpg"), ("backdrop_path", "-fanart.jpg")):
+        if d.get(key) and nm_ + suf not in have:
+            data = tmdb_image(d[key])
+            with sc.open_file(unc("router:download", base + suf), "wb") as w:
+                w.write(data)
+    return video
+
+
+def naming_tick():
+    if not OPT["tmdb_api_key"]:
+        return
+    with db() as c:
+        rows = c.execute("""SELECT r.*, f.name fname FROM releases r JOIN films f ON f.key=r.film_key
+                            WHERE r.downloaded=1 AND f.kind='movie' AND f.tmdb_id AND f.tmdb_kind='movie'
+                              AND (r.seasons IS NULL OR r.seasons IN ('', '[]'))
+                              AND r.hash NOT IN (SELECT hash FROM named)""").fetchall()
+    if not rows:
+        return
+    res = transmission("torrent-get", {"fields": ["id", "hashString", "name", "downloadDir", "files", "percentDone"]})
+    ts = {t["hashString"].lower(): t for t in (res.get("arguments") or {}).get("torrents") or []}
+    for r in rows:
+        t = ts.get(r["hash"])
+        if not t or (t.get("percentDone") or 0) < 1 or not t["downloadDir"].rstrip("/").endswith("/Transmision/download"):
+            continue
+        with db() as c:
+            f = c.execute("SELECT * FROM films WHERE key=?", (r["film_key"],)).fetchone()
+        try:
+            out = name_one(t, r, f)
+            log("имя для Zidoo:", t["name"], "->", out)
+        except Exception as e:
+            log("имя для Zidoo:", t["name"], "ошибка:", e)
+            continue          # попробуем в следующую минуту
+        with LOCK, db() as c:
+            c.execute("INSERT OR REPLACE INTO named(hash, ts, result) VALUES(?,?,?)", (r["hash"], time.time(), out))
 
 
 def replace_tick():
@@ -1397,6 +1552,22 @@ def replace_tick():
             REPLACE.pop(h, None)
 
 
+def router_leftovers(files):
+    """После удаления раздачи с данными: её постер/описание и опустевшую папку — тоже."""
+    sc = smb(LOCS["router:download"][0])
+    for sp in torrent_sidecars(files):
+        try:
+            sc.remove(unc("router:download", sp))
+        except OSError:
+            pass
+    top = files[0]["name"].split("/")[0] if "/" in files[0]["name"] else ""
+    if top:
+        try:
+            smb_rmtree(sc, unc("router:download", top))
+        except OSError:
+            pass
+
+
 def offload_candidates(ts, now):
     """Докачанное на роутере, старше 3 дней, не в работе у замены — от наименее востребованного."""
     with db() as c:
@@ -1442,21 +1613,14 @@ def offload_one(t, upd_, lc):
         tr_resume()
         REPLACE.pop(h, None)
         STATUS["mv_hash"] = ""
-    # постер и описание одиночного файла лежат рядом в корне загрузок
-    side = []
-    if "/" not in files[0]["name"] and len(files) == 1:
-        side = sidecars("router:download", "", os.path.splitext(files[0]["name"])[0])
-        for nm in side:
-            with smb(LOCS["router:download"][0]).open_file(unc("router:download", nm), "rb") as fr:
-                data = fr.read()
-            with sc.open_file(unc(dest, nm), "wb") as w:
-                w.write(data)
+    # постер и описание главного видео — рядом с ним на компьютере
+    for sp in torrent_sidecars(files):
+        with smb(LOCS["router:download"][0]).open_file(unc("router:download", sp), "rb") as fr:
+            data = fr.read()
+        with sc.open_file(unc(dest, sp), "wb") as w:
+            w.write(data)
     transmission("torrent-remove", {"ids": [t["id"]], "delete-local-data": True})
-    for nm in side:
-        try:
-            smb(LOCS["router:download"][0]).remove(unc("router:download", nm))
-        except OSError:
-            pass
+    router_leftovers(files)
     lib = json.loads(state_get("library", "[]"))
     for x in lib:
         if x.get("loc") == "router:download" and (x.get("path") == t["name"] or (x.get("path") or "").startswith(t["name"] + "/")):
@@ -1511,6 +1675,11 @@ def replace_worker():
     except Exception as e:
         log("замена: возврат раздач:", e)
     while True:
+        try:
+            if OPT["transmission_password"]:
+                naming_tick()
+        except Exception as e:
+            log("имя для Zidoo:", e)
         try:
             if OPT["transmission_password"]:
                 replace_tick()
