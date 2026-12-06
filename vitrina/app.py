@@ -1015,9 +1015,9 @@ def library():
     for x in lib:
         if x.get("tmdb"):
             by_tmdb.setdefault(int(x["tmdb"]), []).append(x)
-        for n in (x.get("orig"), x.get("title")):
-            if n and x.get("year"):
-                by_name.setdefault((norm_title(n), int(x["year"])), []).append(x)
+        for k in {norm_title(n) for n in (x.get("orig"), x.get("title")) if n}:
+            if x.get("year"):
+                by_name.setdefault((k, int(x["year"])), []).append(x)
     return by_tmdb, by_name
 
 
