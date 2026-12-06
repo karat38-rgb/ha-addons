@@ -1223,6 +1223,7 @@ def is_night(now=None):
 
 
 PC_SPEED_DEFAULT = 110e6        # байт/с роутер -> компьютер (замер 05–06.12); уточняется по каждой копии
+PC_RATE_LIMIT = 50e6            # потолок переноса (решение Димы 06.12): за компьютером могут работать — сеть не забиваем
 PC_MARGIN = 600                 # запас 10 минут
 
 
@@ -1236,7 +1237,7 @@ def pc_time_left(now=None):
 
 def pc_need(nbytes):
     """Сколько секунд займёт работа с компьютером: перенос nbytes по реальной скорости + 10 минут запаса."""
-    sp = float(state_get("pc_speed", "0") or 0) or PC_SPEED_DEFAULT
+    sp = min(float(state_get("pc_speed", "0") or 0) or PC_SPEED_DEFAULT, PC_RATE_LIMIT)
     return nbytes / sp + PC_MARGIN
 
 
@@ -1464,6 +1465,9 @@ def copy_file(src, dst, size, h, done_before, total):
                     k = w.write(mv)
                     mv = mv[k:]
                 n += len(b)
+                ahead = n / PC_RATE_LIMIT - (time.time() - t0)     # не быстрее 50 МБ/с
+                if ahead > 0:
+                    time.sleep(ahead)
                 REPLACE[h] = {"pct": int((done_before + n) * 100 / max(total, 1))}
     finally:
         stop.set()
