@@ -2161,6 +2161,64 @@ def lib_posters_tick():
         state_set("lib_posters", json.dumps(cache))
 
 
+COL_BEST = {"ts": 0, "sig": "", "data": {}}
+
+
+def col_best(lib):
+    """Для каждого своего фильма — лучшая раздача за всё время (как в поиске: все записи этой картины)
+    и сравнение с вашей копией. Кэш 5 минут или до смены медиатеки."""
+    sig = hashlib.md5(json.dumps([col_key(x) for x in lib]).encode()).hexdigest()
+    if COL_BEST["sig"] == sig and time.time() - COL_BEST["ts"] < 300:
+        return COL_BEST["data"]
+    if time.time() - SEARCH_IDX["ts"] > 300:
+        SEARCH_IDX.update(rows=_search_index(), ts=time.time())
+    L = library()
+    by_key = {col_key(x): x for x in lib}
+    grp = {}      # ключ коллекции -> (главная запись, все записи картины)
+    for g in SEARCH_IDX["rows"]:
+        if g["kind"] != "movie":
+            continue
+        for h in owned(dict(g["f"], year=g["year"]), L):
+            k = col_key(h)
+            if k in by_key:
+                old = grp.get(k)
+                if old is None:
+                    grp[k] = (g["f"]["key"], list(g["keys"]))
+                else:
+                    old[1].extend(g["keys"])
+    keys = list({k for _, ks in grp.values() for k in ks})
+    rels = {}
+    with db() as c:
+        for i in range(0, len(keys), 500):
+            part = keys[i:i + 500]
+            for r in c.execute("SELECT * FROM releases WHERE hidden=0 AND film_key IN (%s)" % ",".join("?" * len(part)), part):
+                rels.setdefault(r["film_key"], []).append(r)
+    now, out = time.time(), {}
+    for k, (main, ks) in grp.items():
+        rs = [r for fk in ks for r in rels.get(fk, [])]
+        if not rs:
+            continue
+        b = max(rs, key=rel_key)
+        x = by_key[k]
+        hv, ha = x.get("v") or 0, x.get("a") or 0
+        bv, ba = release_rank(b)
+        better = [w for w, ok in (("видео", bv > hv), ("звуку", ba > ha)) if ok]
+        worse = [w for w, ok in (("видео", bv < hv), ("звуку", ba < ha)) if ok]
+        if better and not worse:
+            vs, cls = "лучше вашей по " + " и ".join(better), "up"
+        elif better:
+            vs, cls = "лучше по " + " и ".join(better) + ", хуже по " + " и ".join(worse), "mix"
+        else:
+            vs, cls = "у вас лучшая", "ok"
+        fresh = max(r["created"] or 0 for r in rs)
+        days = int((now - fresh) // 86400) if fresh else 999
+        n = len(rs)
+        out[k] = {"bkey": main, "best": release_label(b).replace(", RUS ", " · "), "vs": vs, "vcls": cls,
+                  "nrel": n, "fresh": days}
+    COL_BEST.update(ts=time.time(), sig=sig, data=out)
+    return out
+
+
 def collection_view():
     lib = json.loads(state_get("library", "[]"))
     tm = {x.get("tmdb") for x in lib if x.get("tmdb")}
@@ -2176,6 +2234,9 @@ def collection_view():
               "where": WHERE.get(x.get("loc"), x.get("loc") or "?"), "poster": posters.get(x.get("tmdb"), "")}
              for x in lib if x.get("loc") and x.get("path")]
     items.sort(key=lambda x: (x["title"] or "").lower().replace("ё", "е"))
+    best = col_best(lib)
+    for x in items:
+        x.update(best.get(x["id"]) or {})
     now = time.time()
     with db() as c:
         tr = c.execute("SELECT * FROM trash WHERE state IN ('pending','trash','restore','error') ORDER BY ts DESC").fetchall()
@@ -2185,12 +2246,16 @@ def collection_view():
         st = {"pending": "удаляю…" if not (t["loc"].startswith("pc:") and is_night()) else
               "удалю утром (ночью компьютер не трогаю)",
               "restore": "возвращаю…", "error": "не получилось: %s" % (t["msg"] or "")}.get(t["state"])
-        if t["state"] == "trash":
+        if t["state"] == "trash" and t["moved"] < 1000:
+            st = "удаляю навсегда…" if not (t["loc"].startswith("pc:") and is_night()) else \
+                "удалю навсегда утром (ночью компьютер не трогаю)"
+        elif t["state"] == "trash":
             left = max(0, int((t["moved"] + TRASH_DAYS * 86400 - now) // 86400) + 1)
             st = "в корзине · удалится навсегда через %d дн." % left
         trash.append({"id": t["id"], "title": x.get("title") or x.get("path"), "year": x.get("year") or 0,
                       "gb": x.get("gb") or 0, "where": WHERE.get(t["loc"], t["loc"]), "state": st,
-                      "can_restore": t["state"] in ("pending", "trash", "error")})
+                      "can_restore": t["state"] in ("pending", "error") or (t["state"] == "trash" and t["moved"] >= 1000),
+                      "can_purge": t["state"] == "trash" and t["moved"] >= 1000})
     return {"items": items, "trash": trash, "total_gb": round(sum(x["gb"] for x in items), 1)}
 
 
@@ -2232,6 +2297,16 @@ def col_restore(tid):
     if restored:
         trash_back_to_library(t)
     log("коллекция: №%d — вернуть" % tid)
+
+
+def col_purge(tid):
+    """«Удалить прямо сейчас»: срок корзины считаем истёкшим (moved=1) — trash_tick удалит навсегда на ближайшем шаге."""
+    with LOCK, db() as c:
+        t = c.execute("SELECT * FROM trash WHERE id=?", (tid,)).fetchone()
+        if not t or t["state"] != "trash":
+            raise LookupError("в корзине такого нет")
+        c.execute("UPDATE trash SET moved=1 WHERE id=?", (tid,))
+    log("коллекция: №%d «%s» — удалить навсегда сейчас" % (tid, json.loads(t["item"]).get("title")))
 
 
 def trash_back_to_library(t):
@@ -2360,7 +2435,7 @@ def trash_tick():
             if is_night():
                 continue
             if not pc_online():
-                if t["state"] != "trash" and now - float(state_get("trash_woke", "0")) > 600:
+                if (t["state"] != "trash" or t["moved"] < 1000) and now - float(state_get("trash_woke", "0")) > 600:
                     state_set("trash_woke", now)
                     try:
                         wake_pc()
@@ -3327,6 +3402,12 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, {"ok": True, "id": col_delete(body.get("id") or "")})
                 except LookupError as e:
                     return self.send(404, {"error": str(e)})
+            if u.path == "/api/col_purge":
+                try:
+                    col_purge(int(body.get("id") or 0))
+                    return self.send(200, {"ok": True})
+                except LookupError as e:
+                    return self.send(404, {"error": str(e)})
             if u.path == "/api/col_restore":
                 try:
                     col_restore(int(body.get("id") or 0))
@@ -3463,6 +3544,11 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .crow .ct{flex:1;min-width:0;font-size:14px}
 .crow .ct .sub{font-size:12px}
 .crow.trash{opacity:.85}
+.crow:has(+.cbest){margin-bottom:0;border-radius:12px 12px 0 0}
+.cbest{background:var(--card,#1b1d23);border-top:1px solid #2a2d35;border-radius:0 0 12px 12px;padding:7px 10px 8px;margin:0 0 8px;font-size:12.5px;line-height:1.35;color:#9aa0aa;cursor:pointer}
+.cbest b{font-weight:600;color:#c8ccd4}.cbest.up b{color:#6fd08c}.cbest.mix b{color:#e8a33d}.cbest .bn{white-space:nowrap}
+.cbest+.pcard{margin:-4px 0 10px}
+.cbtns{display:flex;flex-direction:column;gap:6px;flex:none}
 .btn.del{color:#e66;flex:none}
 .aud .raw{color:var(--muted);font-size:11px}
 .vid{font-size:12px;color:var(--muted)}
@@ -3669,9 +3755,9 @@ function filmsHTML(d){const tr=S.tab==='dl'?'<a class="trl" href="/transmission/
 const gbs=g=>g>=1000?(g/1024).toFixed(1).replace('.',',')+' ТБ':Math.round(g)+' ГБ';
 function colHTML(d){
   const tr=d.trash.length?'<div class="colh">Корзина</div><div class="sub" style="padding:0 4px 8px">Удалённое лежит здесь 7 дней на том же диске, потом удаляется навсегда. Пока не удалилось — можно вернуть.</div>'+
-    d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div>${t.can_restore?`<button class="btn" data-crest="${t.id}">Вернуть</button>`:''}</div>`).join(''):'';
+    d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">Вернуть</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить сейчас</button>`:''}</div></div>`).join(''):'';
   return tr+`<div class="colh">Мои фильмы · ${d.items.length} · ${gbs(d.total_gb)}</div>`+
-    (d.items.length?d.items.map(x=>`<div class="crow">${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}</div></div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
+    (d.items.length?d.items.map(x=>`<div class="crow">${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}</div></div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>${x.bkey?`<div class="cbest ${x.vcls}" data-skey="${esc(x.bkey)}" data-full="1"><span class="bl">Лучшая раздача:</span> ${esc(x.best)} — <b>${esc(x.vs)}</b><span class="bn"> · ${x.nrel} ${x.nrel%10==1&&x.nrel%100!=11?'раздача':x.nrel%10>=2&&x.nrel%10<=4&&(x.nrel%100<12||x.nrel%100>14)?'раздачи':'раздач'}${x.fresh<=30?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''} ›</span></div><div class="pcard" hidden></div>`:''}`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
 async function load(){
   const L=document.getElementById('list');
   if(curTK)savePos();
@@ -3721,6 +3807,11 @@ document.addEventListener('click',async e=>{
     try{const r=await fetch('/api/col_delete',{method:'POST',body:JSON.stringify({id:t.dataset.cdel})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);toast('Убрано в корзину');load()}
     catch(err){t.disabled=false;t.textContent='Удалить';toast('Не получилось: '+err.message)}return}
+  if(t.dataset.cpurge){if(!confirm('Удалить «'+t.dataset.ct+'» навсегда?\n\n'+t.dataset.cg+' ГБ · '+t.dataset.cw+'\n\nФайлы сотрутся с диска сразу. Вернуть будет нельзя.'))return;
+    t.disabled=true;t.textContent='Удаляю…';
+    try{const r=await fetch('/api/col_purge',{method:'POST',body:JSON.stringify({id:t.dataset.cpurge})});const d=await r.json();
+      if(!r.ok)throw new Error(d.error||r.status);toast('Удаляю навсегда');load()}
+    catch(err){t.disabled=false;t.textContent='Удалить сейчас';toast('Не получилось: '+err.message)}return}
   if(t.dataset.crest){t.disabled=true;t.textContent='Возвращаю…';
     try{const r=await fetch('/api/col_restore',{method:'POST',body:JSON.stringify({id:t.dataset.crest})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);toast('Фильм вернётся на место');load()}
@@ -3746,7 +3837,7 @@ document.getElementById('hideRel').onclick=()=>{const card=pend.el,relEl=pend.re
 document.getElementById('cancel').onclick=()=>document.getElementById('sheet').classList.remove('on');
 document.getElementById('sheet').onclick=e=>{if(e.target.id==='sheet')e.target.classList.remove('on')};
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!PV.length&&S.tab!=='snd')load()});
-load();setInterval(status,30000);setInterval(()=>{if(S.tab==='dl'&&!document.hidden)load()},20000);
+load();setInterval(status,30000);setInterval(()=>{if(S.tab==='dl'&&!COL()&&!document.hidden)load()},20000);
 </script></body></html>"""
 
 
