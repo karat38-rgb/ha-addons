@@ -2042,7 +2042,7 @@ def dl_state(t):
 def downloads_view():
     with db() as c:
         rows = c.execute("""SELECT r.*, f.name fname, f.orig forig, f.year fyear, f.poster fposter, f.rating frating,
-                              f.kind fkind, f.tmdb_id ftmdb, f.trailer ftrailer FROM releases r JOIN films f ON f.key=r.film_key
+                              f.kind fkind, f.tmdb_id ftmdb, f.trailer ftrailer, f.hidden fhidden FROM releases r JOIN films f ON f.key=r.film_key
                             WHERE r.downloaded=1""").fetchall()
         tvs = {(x["tmdb_id"], x["season"]): x for x in c.execute("SELECT * FROM tv_seasons")}
     ts = torrents_status()
@@ -2050,6 +2050,8 @@ def downloads_view():
     out = []
     for r in rows:
         t = ts.get(r["hash"]) if ts is not None else None
+        if t is None and ts is not None and r["fhidden"]:
+            continue            # фильм скрыт и удалён из Transmission по вашей просьбе — не ошибка
         added = r["downloaded_at"] or (t or {}).get("addedDate") or 0
         if ts is None:
             state, problem, done = "Transmission не отвечает", False, False
@@ -2729,9 +2731,37 @@ class H(BaseHTTPRequestHandler):
         if dt > 1.5 and not self.path.startswith("/poster/"):
             log("медленно: %s — %.1f с, %d КБ" % (self.path.split("?")[0], dt, len(body) // 1024))
 
+    def tr_proxy(self, method, body=None):
+        """Веб-страница Transmission через Витрину: логин подставляет Витрина (пароль вводить не нужно).
+        Доступна там же, где Витрина: дома и через WireGuard; наружу ничего не открывается."""
+        base = OPT["transmission_url"].split("/transmission/")[0]
+        hdr = {h: self.headers.get(h) for h in ("X-Transmission-Session-Id", "Content-Type", "Accept") if self.headers.get(h)}
+        if OPT["transmission_password"]:
+            hdr["Authorization"] = "Basic " + base64.b64encode(
+                ("%s:%s" % (OPT["transmission_user"], OPT["transmission_password"])).encode()).decode()
+        req = urllib.request.Request(base + self.path, data=body, headers=hdr, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                code, data, rh = r.status, r.read(), r.headers
+        except urllib.error.HTTPError as e:
+            code, data, rh = e.code, e.read(), e.headers
+        except Exception as e:
+            code, data, rh = 502, ("Transmission не отвечает: %s" % e).encode(), {}
+        self.send_response(code)
+        for h in ("Content-Type", "X-Transmission-Session-Id", "Last-Modified"):
+            if rh.get(h):
+                self.send_header(h, rh.get(h))
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         self._t0 = time.time()
+        if u.path in ("/transmission", "/transmission/", "/tr"):
+            return self._redir("/transmission/web/")
+        if u.path.startswith("/transmission/"):
+            return self.tr_proxy("GET")
         qs = dict(urllib.parse.parse_qsl(u.query))
         try:
             if u.path in ("/", "/index.html"):
@@ -2824,8 +2854,17 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             return self.send(500, {"error": str(e)})
 
+    def _redir(self, to):
+        self.send_response(302)
+        self.send_header("Location", to)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
+        if u.path.startswith("/transmission/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            return self.tr_proxy("POST", self.rfile.read(n))
         FV_CACHE.clear()          # что-то скрыли/скачали — ленты собрать заново
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -2937,6 +2976,7 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .empty{color:var(--muted);text-align:center;padding:48px 16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;margin-bottom:14px;overflow:hidden}
 .head{display:flex;gap:12px;padding:12px}
+.trl{display:inline-block;margin:2px 4px 4px;padding:7px 12px;border-radius:10px;background:#22252d;color:inherit;text-decoration:none;font-weight:600;font-size:14px}
 .pst{width:96px;height:144px;border-radius:10px;object-fit:cover;background:#262a33;flex:none}
 .meta{min-width:0;flex:1}
 .pw{position:relative;flex:none;display:block}
@@ -3152,7 +3192,8 @@ function sndHTML(d){return d.length?`<div class="sub" style="padding:0 4px 6px">
         <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
         <div class="rl">${esc(r.rel)}</div>${r.have&&r.have.length?`<div class="hv">У вас есть: ${esc(r.have.join('; '))}</div>`:''}</div><div class="pcard" hidden></div>`).join('')
         :'<div class="empty">Ничего не нашлось</div>'}
-function filmsHTML(d){return d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>')}
+function filmsHTML(d){const tr=S.tab==='dl'?'<a class="trl" href="/transmission/web/" target="_blank" rel="noopener">Открыть Transmission ›</a><div class="sub" style="padding:0 4px 10px">Работает дома и с включённым WireGuard, пароль не нужен</div>':'';
+  return tr+(d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>'))}
 async function load(){
   const L=document.getElementById('list');
   if(curTK)savePos();
