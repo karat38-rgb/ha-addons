@@ -2104,6 +2104,8 @@ def replace_worker():
             log("коллекция:", e)
         try:
             lib_posters_tick()
+            if time.time() - COL_BEST["ts"] > 240:      # «Коллекция» открывается сразу, без 15 с расчёта
+                col_best(json.loads(state_get("library", "[]")), True)
         except Exception as e:
             log("постеры коллекции:", e)
         try:
@@ -2148,31 +2150,52 @@ def lib_posters_tick():
     tm = {x.get("tmdb") for x in lib if x.get("tmdb")}
     with db() as c:
         have = {r[0] for r in c.execute("SELECT tmdb_id FROM films WHERE tmdb_kind='movie' AND poster<>''")}
-    todo = [t for t in tm if t not in have and str(t) not in cache][:40]
+    names = json.loads(state_get("lib_names", "{}"))
+    todo = [t for t in tm if (t not in have and str(t) not in cache) or str(t) not in names][:40]
     for t in todo:
         try:
             d = tmdb("/movie/%s" % t)
+            e = tmdb("/movie/%s" % t, language="en-US")
         except Exception as e:
             log("постер TMDB", t, e)
             continue
         cache[str(t)] = d.get("poster_path") or ""
+        names[str(t)] = {"t": d.get("title") or "", "o": d.get("original_title") or "", "e": e.get("title") or "",
+                         "y": int((d.get("release_date") or "0")[:4] or 0)}
         time.sleep(0.2)
     if todo:
         state_set("lib_posters", json.dumps(cache))
+        state_set("lib_names", json.dumps(names, ensure_ascii=False))
+        COL_BEST["ts"] = 0
 
 
 COL_BEST = {"ts": 0, "sig": "", "data": {}}
 
 
-def col_best(lib):
+def col_best(lib, wait=False):
     """Для каждого своего фильма — лучшая раздача за всё время (как в поиске: все записи этой картины)
     и сравнение с вашей копией. Кэш 5 минут или до смены медиатеки."""
     sig = hashlib.md5(json.dumps([col_key(x) for x in lib]).encode()).hexdigest()
     if COL_BEST["sig"] == sig and time.time() - COL_BEST["ts"] < 300:
         return COL_BEST["data"]
-    if time.time() - SEARCH_IDX["ts"] > 300:
+    if COL_BEST["sig"] == sig and not wait:
+        # устарело — отдаём прежнее, пересчёт в фоне (первый расчёт ~15 с: индекс всех картин)
+        if not COL_BEST.get("busy"):
+            COL_BEST["busy"] = True
+            threading.Thread(target=lambda: (col_best(lib, True), COL_BEST.update(busy=False)), daemon=True).start()
+        return COL_BEST["data"]
+    if not SEARCH_IDX["rows"] or (wait and time.time() - SEARCH_IDX["ts"] > 300):
         SEARCH_IDX.update(rows=_search_index(), ts=time.time())
     L = library()
+    # названия из TMDB (в описи бывают кривые: «Убить Билла 2 Kill Bill - Vol 2»)
+    names = json.loads(state_get("lib_names", "{}"))
+    for x in lib:
+        nm = names.get(str(x.get("tmdb")))
+        if nm and nm["y"]:
+            for n in {nm["t"], nm["o"], nm["e"]} - {""}:
+                lst = L[1].setdefault((norm_title(n), nm["y"]), [])
+                if x not in lst:
+                    lst.append(x)
     by_key = {col_key(x): x for x in lib}
     grp = {}      # ключ коллекции -> (главная запись, все записи картины)
     for g in SEARCH_IDX["rows"]:
@@ -2198,9 +2221,12 @@ def col_best(lib):
         rs = [r for fk in ks for r in rels.get(fk, [])]
         if not rs:
             continue
-        b = max(rs, key=rel_key)
         x = by_key[k]
         hv, ha = x.get("v") or 0, x.get("a") or 0
+        # сначала — раздача лучше вашей и ни в чём не хуже; нет такой — лучше хоть в чём-то; иначе — лучшая вообще
+        up = [r for r in rs if release_rank(r)[0] >= hv and release_rank(r)[1] >= ha and release_rank(r) != (hv, ha)]
+        mix = [r for r in rs if release_rank(r)[0] > hv or release_rank(r)[1] > ha]
+        b = max(up or mix or rs, key=rel_key)
         bv, ba = release_rank(b)
         better = [w for w, ok in (("видео", bv > hv), ("звуку", ba > ha)) if ok]
         worse = [w for w, ok in (("видео", bv < hv), ("звуку", ba < ha)) if ok]
@@ -3757,7 +3783,7 @@ function colHTML(d){
   const tr=d.trash.length?'<div class="colh">Корзина</div><div class="sub" style="padding:0 4px 8px">Удалённое лежит здесь 7 дней на том же диске, потом удаляется навсегда. Пока не удалилось — можно вернуть.</div>'+
     d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">Вернуть</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить сейчас</button>`:''}</div></div>`).join(''):'';
   return tr+`<div class="colh">Мои фильмы · ${d.items.length} · ${gbs(d.total_gb)}</div>`+
-    (d.items.length?d.items.map(x=>`<div class="crow">${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}</div></div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>${x.bkey?`<div class="cbest ${x.vcls}" data-skey="${esc(x.bkey)}" data-full="1"><span class="bl">Лучшая раздача:</span> ${esc(x.best)} — <b>${esc(x.vs)}</b><span class="bn"> · ${x.nrel} ${x.nrel%10==1&&x.nrel%100!=11?'раздача':x.nrel%10>=2&&x.nrel%10<=4&&(x.nrel%100<12||x.nrel%100>14)?'раздачи':'раздач'}${x.fresh<=30?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''} ›</span></div><div class="pcard" hidden></div>`:''}`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
+    (d.items.length?d.items.map(x=>`<div class="crow">${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}</div></div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>${x.bkey?`<div class="cbest ${x.vcls}" data-skey="${esc(x.bkey)}" data-full="1">${x.vcls==='ok'?'<b>Раздач лучше вашей нет</b>':`<span class="bl">Лучшая раздача:</span> ${esc(x.best)} — <b>${esc(x.vs)}</b>`}<span class="bn"> · ${x.nrel} ${x.nrel%10==1&&x.nrel%100!=11?'раздача':x.nrel%10>=2&&x.nrel%10<=4&&(x.nrel%100<12||x.nrel%100>14)?'раздачи':'раздач'}${x.fresh<=30?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''} ›</span></div><div class="pcard" hidden></div>`:''}`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
 async function load(){
   const L=document.getElementById('list');
   if(curTK)savePos();
