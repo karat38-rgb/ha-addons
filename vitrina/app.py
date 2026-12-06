@@ -2420,6 +2420,10 @@ def replace_worker():
         except Exception as e:
             log("коллекция:", e)
         try:
+            lib_dates_tick()
+        except Exception as e:
+            log("даты коллекции:", e)
+        try:
             lib_posters_tick()
             if time.time() - COL_BEST["ts"] > 240:      # «Коллекция» открывается сразу, без 15 с расчёта
                 col_best(json.loads(state_get("library", "[]")), True)
@@ -2486,6 +2490,71 @@ def lib_posters_tick():
         COL_BEST["ts"] = 0
 
 
+# ---- когда скачан ваш файл (просьба Димы 06.12): «скачан 12.11.2026 14:30».
+# Источники по надёжности: Transmission (doneDate) → журнал переносов Витрины (исходная дата докачки до переноса
+# на компьютер) → дата изменения файла на диске (копия по сети её не сохраняет — поэтому она последняя).
+LIB_DATES = {"ts": 0}
+
+
+def dl_of(x, dates=None):
+    """(время, откуда) — когда скачан файл этой копии, или (0, "")."""
+    d = (dates if dates is not None else json.loads(state_get("lib_dates", "{}"))).get(col_key(x))
+    return (d[0], d[1]) if d else (0, "")
+
+
+def dl_txt(ts):
+    return datetime.fromtimestamp(ts, MSK).strftime("%d.%m.%Y %H:%M") if ts else ""
+
+
+def have_label(x, dates=None):
+    ts, _ = dl_of(x, dates)
+    return (x.get("label") or "") + (" · скачан " + dl_txt(ts) if ts else "")
+
+
+def lib_dates_tick(force=False):
+    """Раз в 30 минут: даты скачивания для копий, у которых их ещё нет. Компьютер не будим — только если он включён."""
+    if not force and time.time() - LIB_DATES["ts"] < 1800:
+        return
+    LIB_DATES["ts"] = time.time()
+    lib = json.loads(state_get("library", "[]"))
+    dates = json.loads(state_get("lib_dates", "{}"))
+    todo = [x for x in lib if x.get("loc") and x.get("path") and col_key(x) not in dates]
+    if not todo:
+        return
+    n0 = len(dates)
+    # 1. журнал переносов: исходная дата докачки (замена, уборка роутера, переименование)
+    with db() as c:
+        mv = {(r["dst_loc"], r["dst_path"]): r["done_ts"] for r in c.execute(
+            "SELECT dst_loc, dst_path, done_ts FROM zidoo_moves WHERE done_ts > 0 ORDER BY id")}
+    # 2. Transmission: раздачи, которые сейчас лежат на роутере
+    tor = {}
+    try:
+        res = transmission("torrent-get", {"fields": ["name", "downloadDir", "doneDate", "addedDate"]})
+        for t in (res.get("arguments") or {}).get("torrents") or []:
+            if t["downloadDir"].rstrip("/").endswith("/Transmision/download"):
+                tor[t["name"]] = t.get("doneDate") or t.get("addedDate") or 0
+    except Exception as e:
+        log("даты коллекции: Transmission:", e)
+    pc_ok = not is_night() and pc_online()
+    for x in todo:
+        k, loc, path = col_key(x), x["loc"], x["path"].replace("\\", "/")
+        if loc == "router:download" and tor.get(path.split("/")[0]):
+            dates[k] = [tor[path.split("/")[0]], "Transmission"]
+        elif mv.get((loc, x["path"])):
+            dates[k] = [mv[(loc, x["path"])], "Transmission, до переноса на компьютер" if loc.startswith("pc:")
+                        else "Transmission"]
+        elif loc.startswith("pc:") and pc_ok or loc == "router:download":
+            try:
+                st = smb(LOCS[loc][0]).stat(unc(loc, path))
+                dates[k] = [st.st_mtime, "дата файла на диске"]
+            except Exception:
+                pass
+    if len(dates) != n0:
+        state_set("lib_dates", json.dumps(dates, ensure_ascii=False))
+        COL_BEST["ts"] = 0
+        log("даты коллекции: +%d (всего %d из %d)" % (len(dates) - n0, len(dates), len(lib)))
+
+
 COL_BEST = {"ts": 0, "sig": "", "data": {}}
 
 
@@ -2534,6 +2603,7 @@ def col_best(lib, wait=False):
             for r in c.execute("SELECT * FROM releases WHERE hidden=0 AND film_key IN (%s)" % ",".join("?" * len(part)), part):
                 rels.setdefault(r["film_key"], []).append(r)
     now, out = time.time(), {}
+    dates = json.loads(state_get("lib_dates", "{}"))
     for k, (main, ks) in grp.items():
         rs = [r for fk in set(ks) for r in rels.get(fk, [])]
         if not rs:
@@ -2563,6 +2633,9 @@ def col_best(lib, wait=False):
         days = int((now - fresh) // 86400) if fresh else 999
         n = len(rs)
         out[k] = {"bkey": main, "vs": vs, "vcls": cls, "nrel": n, "fresh": days, "keys": sorted(set(ks))}
+        dts, _ = dl_of(x, dates)
+        if cls != "ok" and dts and (b["created"] or 0) > dts:
+            out[k]["after"] = 1         # лучшая раздача вышла уже после того, как вы скачали свою
     COL_BEST.update(ts=time.time(), sig=sig, data=out)
     return out
 
@@ -2605,7 +2678,12 @@ def col_card(cid):
                          else "Дорожки — из самого файла") + \
             ((". Раздача: «%s»" if x.get("tsrc") == "раздача" else ". По размеру совпадает с раздачей «%s»") % trel if trel else "") + \
             (". В файле язык и перевод не подписаны" if aud and not any(a["lang"] or a["title"] for a in aud) else "")
-    d["have"] = ["%s · %s ГБ · %s" % (x.get("label") or "", x.get("gb"), WHERE.get(x.get("loc"), x.get("loc") or ""))]
+    dts, dsrc = dl_of(x)
+    d["have"] = ["%s · %s ГБ · %s" % (x.get("label") or "", x.get("gb"), WHERE.get(x.get("loc"), x.get("loc") or "")) +
+                 (" · скачан " + dl_txt(dts) if dts else "")]
+    if dts:
+        d["have_dl"] = "Дата скачивания — " + dsrc + (
+            ". Лучшая раздача вышла уже после вашей загрузки" if (e.get("after")) else "")
     sz = (x.get("gb") or 0) * 2**30
     hs = [v["hash"] for v in d["releases"]]
     with db() as c:
@@ -2619,6 +2697,7 @@ def col_card(cid):
 
 def collection_view():
     lib = json.loads(state_get("library", "[]"))
+    dates = json.loads(state_get("lib_dates", "{}"))
     tm = {x.get("tmdb") for x in lib if x.get("tmdb")}
     posters = {int(k): "/poster/w342" + v for k, v in json.loads(state_get("lib_posters", "{}")).items() if v}
     if tm:
@@ -2630,6 +2709,7 @@ def collection_view():
     items = [{"id": col_key(x), "title": x.get("title") or x.get("path"), "orig": x.get("orig") or "",
               "year": x.get("year") or 0, "gb": x.get("gb") or 0, "label": x.get("label") or "",
               "where": WHERE.get(x.get("loc"), x.get("loc") or "?"), "poster": posters.get(x.get("tmdb"), ""),
+              "dl": dl_txt(dl_of(x, dates)[0])[:10],
               **({"pair": x["pair"], "pair_role": x.get("pair_role"), "pair_why": x.get("pair_why") or "",
                   "pair_days": int((time.time() - (x.get("pair_ts") or time.time())) // 86400)} if x.get("pair") else {})}
              for x in lib if x.get("loc") and x.get("path")]
@@ -3095,6 +3175,7 @@ def fv_warm():
 
 def films_view(tab, kind):
     # «Топ» — за всё время: лучшие картины, которых у вас нет в таком качестве
+    dates = json.loads(state_get("lib_dates", "{}"))
     since = 0 if tab == "top" else time.time() - {"week": 7, "month": 30}.get(tab, 7) * 86400
     with db() as c:
         keys = [r["film_key"] for r in c.execute(
@@ -3242,7 +3323,7 @@ def films_view(tab, kind):
             "trailer": (tv["trailer"] if tv and tv["trailer"] else None) or f["trailer"] or "",
             "people": json.loads(f["people"] or "[]"),
             "score": total, "why": json.loads(f["why"] or "[]") + json.loads(best["why"] or "[]"),
-            "have": [x.get("label") for x in have][:3],
+            "have": [have_label(x, dates) for x in have][:3],
             "newest": max(r["created"] for r in fresh),
             "releases": views,
         })
@@ -3430,7 +3511,7 @@ def person_card(keys, kind, year, x, have, full=False):
         "rating": x.get("vote_average") or f["rating"], "votes": x.get("vote_count") or f["votes"],
         "directors": json.loads(f["directors"] or "[]"), "genres": f["genres"], "overview": x.get("overview") or f["overview"],
         "collection": f["collection"], "season": "", "new_season": False, "why": [],
-        "have": [h.get("label") for h in have][:3], "trailer": f["trailer"] or "",
+        "have": [have_label(h) for h in have][:3], "trailer": f["trailer"] or "",
         "people": json.loads(f["people"] or "[]"), "releases": views,
         "kind": kind,
         "rel_short": lab.replace(", RUS ", " · ") + (" | или " + release_label(snd).replace(", RUS ", " · ") if snd else ""),
@@ -4221,7 +4302,7 @@ function card(f){
    <div class="sub">${esc(sub)}</div>
    ${f.dl?`<div class="dlst ${f.dl.done?'ok':f.dl.problem?'bad':''}">${esc(f.dl.state)}</div>${f.dl.cancel?`<button class="btn cancel" data-cancel="${f.dl.hash}">Отменить загрузку</button>`:''}${f.dl.problem&&f.releases.length>1?'<div class="sub">Ниже — другие раздачи, можно взять вместо этой</div>':''}`:''}
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
-   ${f.have&&f.have.length?`<div class="have">${f.col?'У вас':'У вас есть'}: ${esc(f.have.join('; '))}</div>`:''}
+   ${f.have&&f.have.length?`<div class="have">${f.col?'У вас':'У вас есть'}: ${esc(f.have.join('; '))}${f.have_dl?`<div class="sub" style="font-size:11px">${esc(f.have_dl)}</div>`:''}</div>`:''}
    ${f.have_audio?`<div class="hvaud"><div class="hvt">Ваши дорожки</div>${audio(f.have_audio)}${f.have_src?`<div class="hvs">${esc(f.have_src)}</div>`:''}</div>`:''}
    ${f.overview?`<div class="ovw" onclick="this.classList.toggle('full')">${esc(f.overview)}</div>`:''}</div></div>
    ${people(f.people)}
@@ -4256,7 +4337,7 @@ function colHTML(d){
   const tr=d.trash.length?'<div class="colh">Корзина</div><div class="sub" style="padding:0 4px 8px">Удалённое лежит здесь на том же диске 7 дней (старые копии после замены — 30), потом удаляется навсегда. Пока не удалилось — можно вернуть.</div>'+
     d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">${t.replaced?'Вернуть старую':'Вернуть'}</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить сейчас</button>`:''}</div></div>`).join(''):'';
   return tr+`<div class="colh">Мои фильмы · ${d.items.length} · ${gbs(d.total_gb)}</div>`+
-    (d.items.length?d.items.map(x=>`${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом, старая не тронута: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}</div>${x.pair?`<div class="pw">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
+    (d.items.length?d.items.map(x=>`${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом, старая не тронута: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · скачан '+x.dl:''}</div>${x.pair?`<div class="pw">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''}${x.after?' · вышла после вашей загрузки':''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
 async function load(){
   const L=document.getElementById('list');
   if(curTK)savePos();
