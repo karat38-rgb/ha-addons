@@ -257,7 +257,7 @@ def track_voice(title):
 STUDIO_JUNK = re.compile(
     r"\b(dub|dubbing(?! /)|mvo|dvo|avo|russian|rus|ru|original|custom|rusatmos(?:\.ru)?|atmos|atmosphera|truehd|true-hd|"
     r"dolby|dts(?:-hd)?|ma|hd|x|e-ac-3|eac3|ac3|dd\+?|lpcm|pcm|flac|audio|uncompressed|from|uhd|4k|by|il|"
-    r"улучшено|дубляж|русский|многоголосый|профессиональный|кбит/с|kbps|п\.?м|д|dvd|r5)\b|"
+    r"bluray|blu-ray|bdremux|remux|web-dl|web|eur|usa|uk|itunes|улучшено|дубляж|русский|многоголосый|профессиональный|кбит/с|kbps|п\.?м|д|dvd|r5)\b|"
     r"\d+(\.\d+)*|@|[\[\]\(\)\|,:+]|-(?=\s)|(?<=\s)-", re.I)
 
 
@@ -837,7 +837,8 @@ def release_view(r):
         top = [a for a in aud if is_ru(a) and voice_ok(a) and (a["dtsx"] or (a["raw"] == "truehd" and (a["atmos"] or a["ch"] >= 8)))]
         sure = any(a["lang"] in ("rus", "ru") for a in top)     # язык указан в файле, а не угадан по названию
         badges.append(["accent", ("RU " if sure or not top else "RU? ") +
-                       ("Atmos" if any(a["atmos"] for a in top) else "DTS:X" if any(a["dtsx"] for a in top) else "TrueHD 7.1")])
+                       ("Atmos" if any(a["atmos"] for a in top) else "DTS:X" if any(a["dtsx"] for a in top) else "TrueHD 7.1")
+                       + next((" · " + ("Custom Atmos" if b == "Custom" else b) for b in map(lambda a: track_build(a["title"]), top) if b), "")])
     if r["quality"] >= 2160:
         badges.append(["", "2160p" + (" DV" if fl["dv"] else (" HDR" if fl["hdr"] else ""))])
     else:
