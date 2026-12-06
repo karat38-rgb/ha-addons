@@ -2230,19 +2230,47 @@ def col_best(lib, wait=False):
         bv, ba = release_rank(b)
         better = [w for w, ok in (("видео", bv > hv), ("звуку", ba > ha)) if ok]
         worse = [w for w, ok in (("видео", bv < hv), ("звуку", ba < ha)) if ok]
+        short = release_label(b).replace(", RUS ", " · ")
         if better and not worse:
-            vs, cls = "лучше вашей по " + " и ".join(better), "up"
+            vs, cls = "Есть лучше: " + short, "up"
         elif better:
-            vs, cls = "лучше по " + " и ".join(better) + ", хуже по " + " и ".join(worse), "mix"
+            vs, cls = "Есть лучше по " + " и ".join(better) + ", но хуже по " + " и ".join(worse), "mix"
         else:
-            vs, cls = "у вас лучшая", "ok"
+            vs, cls = "У вас лучшая", "ok"
         fresh = max(r["created"] or 0 for r in rs)
         days = int((now - fresh) // 86400) if fresh else 999
         n = len(rs)
-        out[k] = {"bkey": main, "best": release_label(b).replace(", RUS ", " · "), "vs": vs, "vcls": cls,
-                  "nrel": n, "fresh": days}
+        out[k] = {"bkey": main, "vs": vs, "vcls": cls, "nrel": n, "fresh": days, "keys": sorted(set(ks))}
     COL_BEST.update(ts=time.time(), sig=sig, data=out)
     return out
+
+
+def col_card(cid):
+    """Карточка своего фильма: все раздачи этой картины и сравнение каждой с вашей копией."""
+    lib = json.loads(state_get("library", "[]"))
+    x = next((y for y in lib if col_key(y) == cid), None)
+    if not x:
+        return {"error": "фильм не найден в коллекции"}
+    e = col_best(lib).get(cid)
+    if not e:
+        return {"error": "Раздач этого фильма на трекерах нет"}
+    pp = json.loads(state_get("lib_posters", "{}")).get(str(x.get("tmdb"))) or ""
+    nm = json.loads(state_get("lib_names", "{}")).get(str(x.get("tmdb"))) or {}
+    d = person_card(set(e["keys"]), "movie", x.get("year") or nm.get("y") or 0,
+                    {"title": x.get("title"), "poster_path": pp} if pp else {"title": x.get("title")}, [x], True)
+    if not d:
+        return {"error": "Раздач этого фильма на трекерах нет"}
+    d["col"] = cid
+    d["have"] = ["%s · %s ГБ · %s" % (x.get("label") or "", x.get("gb"), WHERE.get(x.get("loc"), x.get("loc") or ""))]
+    sz = (x.get("gb") or 0) * 2**30
+    hs = [v["hash"] for v in d["releases"]]
+    with db() as c:
+        sizes = {r["hash"]: r["size"] or 0 for r in c.execute(
+            "SELECT hash, size FROM releases WHERE hash IN (%s)" % ",".join("?" * len(hs)), hs)} if hs else {}
+    for v in d["releases"]:
+        if sz and abs(sizes.get(v["hash"], 0) - sz) <= max(0.15 * 2**30, sz * 0.003):
+            v["vs"] = "Это ваша копия"
+    return d
 
 
 def collection_view():
@@ -2262,7 +2290,7 @@ def collection_view():
     items.sort(key=lambda x: (x["title"] or "").lower().replace("ё", "е"))
     best = col_best(lib)
     for x in items:
-        x.update(best.get(x["id"]) or {})
+        x.update({k: v for k, v in (best.get(x["id"]) or {}).items() if k != "keys"})
     now = time.time()
     with db() as c:
         tr = c.execute("SELECT * FROM trash WHERE state IN ('pending','trash','restore','error') ORDER BY ts DESC").fetchall()
@@ -3311,6 +3339,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, film_card(qs.get("key") or "", qs.get("full") == "1") or {"error": "нет раздач"})
             if u.path == "/api/library":
                 return self.send(200, {"items": json.loads(state_get("library", "[]"))})
+            if u.path == "/api/col_card":
+                return self.send(200, col_card(qs.get("id") or ""))
             if u.path == "/api/collection":
                 return self.send(200, collection_view())
             if u.path == "/api/replace_check":
@@ -3407,6 +3437,8 @@ class H(BaseHTTPRequestHandler):
                         rr = c.execute("SELECT * FROM releases WHERE hash=?", (body["hash"],)).fetchone()
                         f = c.execute("SELECT * FROM films WHERE key=?", (rr["film_key"],)).fetchone()
                     olds = owned(f, library()) if f else []
+                    if body.get("col"):     # из «Коллекции»: заменяем именно эту копию
+                        olds = [y for y in json.loads(state_get("library", "[]")) if col_key(y) == body["col"]] or olds
                     if not olds:
                         return self.send(400, {"error": "не нашёл вашу копию этого фильма"})
                     if any(o.get("loc") not in LOCS or not o.get("path") for o in olds):
@@ -3570,10 +3602,9 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .crow .ct{flex:1;min-width:0;font-size:14px}
 .crow .ct .sub{font-size:12px}
 .crow.trash{opacity:.85}
-.crow:has(+.cbest){margin-bottom:0;border-radius:12px 12px 0 0}
-.cbest{background:var(--card,#1b1d23);border-top:1px solid #2a2d35;border-radius:0 0 12px 12px;padding:7px 10px 8px;margin:0 0 8px;font-size:12.5px;line-height:1.35;color:#9aa0aa;cursor:pointer}
-.cbest b{font-weight:600;color:#c8ccd4}.cbest.up b{color:#6fd08c}.cbest.mix b{color:#e8a33d}.cbest .bn{white-space:nowrap}
-.cbest+.pcard{margin:-4px 0 10px}
+.crow[data-cid]{cursor:pointer}
+.cbadge{display:inline-block;margin-top:4px;font-size:12px;line-height:1.3;padding:2px 7px;border-radius:6px;background:#2a2d35;color:#9aa0aa}
+.cbadge.up{background:rgba(111,208,140,.15);color:#6fd08c}.cbadge.mix{background:rgba(232,163,61,.14);color:#e8a33d}
 .cbtns{display:flex;flex-direction:column;gap:6px;flex:none}
 .btn.del{color:#e66;flex:none}
 .aud .raw{color:var(--muted);font-size:11px}
@@ -3677,7 +3708,7 @@ function rel(f,r){
    ${audio(r.audio)}
    ${vid?`<div class="vid">${esc(vid)}</div>`:''}
    <div class="t">${esc(r.trackers.join(', '))} · ${ago(r.created)} · сидов ${r.sid}</div>
-   <div class="acts"><button class="btn dl ${r.downloaded?'done':''}" data-dl="${r.hash}" ${r.vs&&f.have&&f.have.length?`data-repl="${esc(f.have.join('; '))}"`:''}>${r.downloaded?'В загрузках ✓':r.vs&&f.have&&f.have.length?'Заменить':'Скачать'}</button>
+   <div class="acts">${r.vs==='Это ваша копия'?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${r.hash}" ${f.col?`data-col="${esc(f.col)}"`:''} ${r.vs&&f.have&&f.have.length?`data-repl="${esc(f.have.join('; '))}"`:''}>${r.downloaded?'В загрузках ✓':r.vs&&f.have&&f.have.length?'Заменить':'Скачать'}</button>`}
    <button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button></div></div>`}
 function trailer(f){return f.trailer?'https://www.youtube.com/watch?v='+encodeURIComponent(f.trailer):
   'https://www.youtube.com/results?search_query='+encodeURIComponent([f.name,f.season||'',f.year||'','трейлер'].filter(Boolean).join(' '))}
@@ -3701,6 +3732,16 @@ async function openPerson(id,name){
     L.rows=d.rows;L.name=d.name||name;
     el.querySelector('.who').innerHTML=`${ph(d)}<div><div class="nm">${esc(d.name)}</div><div class="dp">${esc(d.dept)}${d.dept?' · ':''}${d.rows.length} работ, с раздачами ${d.rows.filter(r=>r.card).length}</div></div>`;
     renderRows(L)}
+  catch(e){el.querySelector('.plist').innerHTML='<div class="empty">Не получилось загрузить: '+esc(e.message)+'</div>'}}
+async function openFilm(id,title,back){
+  if(!PV.length){feedY=window.scrollY;document.body.style.overflow='hidden'}
+  const el=document.createElement('div');el.className='pv';el.style.zIndex=15+PV.length;
+  el.innerHTML=`<div class="pvh"><div class="nav"><button data-back>‹ ${esc(PV.length?pvTop().name:back)}</button><button class="x" data-close aria-label="Закрыть">✕</button></div></div>
+    <div class="plist"><div class="empty">Загрузка…</div></div>`;
+  document.body.appendChild(el);
+  const L={name:title,el,rows:[]};PV.push(L);history.pushState({pv:PV.length},'');
+  try{const d=await (await fetch('/api/col_card?id='+encodeURIComponent(id))).json();
+    el.querySelector('.plist').innerHTML=d.error?'<div class="empty">'+esc(d.error)+'</div>':card(d)}
   catch(e){el.querySelector('.plist').innerHTML='<div class="empty">Не получилось загрузить: '+esc(e.message)+'</div>'}}
 const LUPA='<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg>';
 function openSearch(){
@@ -3749,7 +3790,7 @@ function card(f){
    <div class="sub">${esc(sub)}</div>
    ${f.dl?`<div class="dlst ${f.dl.done?'ok':f.dl.problem?'bad':''}">${esc(f.dl.state)}</div>${f.dl.cancel?`<button class="btn cancel" data-cancel="${f.dl.hash}">Отменить загрузку</button>`:''}${f.dl.problem&&f.releases.length>1?'<div class="sub">Ниже — другие раздачи, можно взять вместо этой</div>':''}`:''}
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
-   ${f.have&&f.have.length?`<div class="have">У вас есть: ${esc(f.have.join('; '))}</div>`:''}
+   ${f.have&&f.have.length?`<div class="have">${f.col?'У вас':'У вас есть'}: ${esc(f.have.join('; '))}</div>`:''}
    ${f.overview?`<div class="ovw" onclick="this.classList.toggle('full')">${esc(f.overview)}</div>`:''}</div></div>
    ${people(f.people)}
    ${rel(f,best)}
@@ -3783,7 +3824,7 @@ function colHTML(d){
   const tr=d.trash.length?'<div class="colh">Корзина</div><div class="sub" style="padding:0 4px 8px">Удалённое лежит здесь 7 дней на том же диске, потом удаляется навсегда. Пока не удалилось — можно вернуть.</div>'+
     d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">Вернуть</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить сейчас</button>`:''}</div></div>`).join(''):'';
   return tr+`<div class="colh">Мои фильмы · ${d.items.length} · ${gbs(d.total_gb)}</div>`+
-    (d.items.length?d.items.map(x=>`<div class="crow">${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}</div></div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>${x.bkey?`<div class="cbest ${x.vcls}" data-skey="${esc(x.bkey)}" data-full="1">${x.vcls==='ok'?'<b>Раздач лучше вашей нет</b>':`<span class="bl">Лучшая раздача:</span> ${esc(x.best)} — <b>${esc(x.vs)}</b>`}<span class="bn"> · ${x.nrel} ${x.nrel%10==1&&x.nrel%100!=11?'раздача':x.nrel%10>=2&&x.nrel%10<=4&&(x.nrel%100<12||x.nrel%100>14)?'раздачи':'раздач'}${x.fresh<=30?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''} ›</span></div><div class="pcard" hidden></div>`:''}`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
+    (d.items.length?d.items.map(x=>`<div class="crow"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}</div>${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
 async function load(){
   const L=document.getElementById('list');
   if(curTK)savePos();
@@ -3812,6 +3853,8 @@ document.addEventListener('click',async e=>{
   if(t.dataset.back!==undefined){history.back();return}
   if(t.dataset.close!==undefined){history.go(-PV.length);return}
   if(t.dataset.pf){const L=pvTop();L.only=t.dataset.pf==='rel';t.parentNode.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b===t));renderRows(L);return}
+  const cr=t.closest&&t.closest('[data-cid]');
+  if(cr&&!t.closest('button')){openFilm(cr.dataset.cid,cr.dataset.ctitle,'Коллекция');return}
   const sr=t.closest&&t.closest('[data-skey]');
   if(sr){const box=sr.nextElementSibling;if(!box.innerHTML){box.hidden=false;box.innerHTML='<div class="empty">Загрузка…</div>';
       const d=await (await fetch('/api/card?key='+encodeURIComponent(sr.dataset.skey)+(sr.dataset.full?'&full=1':''))).json();
@@ -3824,7 +3867,7 @@ document.addEventListener('click',async e=>{
   if(t.dataset.dl){if(t.classList.contains('done'))return;const repl=t.dataset.repl;
     if(repl&&!confirm('Заменить вашу копию на эту версию?\n\nСейчас у вас: '+repl+'\n\nНовая версия скачается и встанет на место старой, после этого старая копия удалится. Ночью (23:00–7:30) компьютер не включаю — перенос будет утром.'))return;
     t.disabled=true;t.textContent='Отправляю…';
-    try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({hash:t.dataset.dl,replace:!!repl})});const d=await r.json();
+    try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({hash:t.dataset.dl,replace:!!repl,col:t.dataset.col||''})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено. Ход загрузки — во вкладке «Загрузки»');
       const c=t.closest('.card');if(!t.closest('.pv'))setTimeout(()=>{if(S.tab==='dl')load();else if(c)c.remove()},1500)}
     catch(err){t.disabled=false;t.textContent=repl?'Заменить':'Скачать';toast('Не получилось: '+err.message)}return}
