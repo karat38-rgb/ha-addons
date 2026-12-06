@@ -2221,7 +2221,8 @@ def downloads_view():
             "poster": ("/poster/w342" + r["fposter"]) if r["fposter"] else "", "rating": r["frating"],
             "directors": [], "why": [], "have": [], "overview": "",
             "season": season_label(ss) if serial else "", "new_season": False,
-            "dl": {"state": state, "problem": problem, "done": done}, "added": added, "trailer": r["ftrailer"] or "",
+            "dl": {"state": state, "problem": problem, "done": done, "hash": r["hash"],
+                   "cancel": not done and not (rs_ is not None and rs_[0].startswith("Скачано"))}, "added": added, "trailer": r["ftrailer"] or "",
             "releases": releases,
         })
     out.sort(key=lambda x: -x["added"])
@@ -2914,6 +2915,29 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, sound_view(qs.get("level") or "4", qs.get("sort", "rating"), qs.get("kind", "movie")))
             if u.path == "/api/card":
                 return self.send(200, film_card(qs.get("key") or "", qs.get("full") == "1") or {"error": "нет раздач"})
+            if u.path == "/api/cancel":
+                # отменить загрузку: раздачу из Transmission вместе со скачанным, задачу замены — долой.
+                # Ваша старая копия (медиатека) не трогается: она в другом месте и в Transmission её нет.
+                h = (body.get("hash") or "").lower()
+                with db() as c:
+                    rr = c.execute("SELECT hash FROM releases WHERE hash=?", (h,)).fetchone()
+                    jj = c.execute("SELECT state FROM replace_jobs WHERE hash=?", (h,)).fetchone()
+                if not rr:
+                    return self.send(404, {"error": "раздача не найдена"})
+                if jj and jj["state"] in ("copy", "done"):
+                    return self.send(409, {"error": "замена уже идёт или сделана — отменять поздно"})
+                ts = torrents_status() or {}
+                t = ts.get(h)
+                if t and (t.get("percentDone") or 0) >= 1:
+                    return self.send(409, {"error": "уже скачано — отмена удалила бы готовый фильм"})
+                if t:
+                    transmission("torrent-remove", {"ids": [h], "delete-local-data": True})
+                with LOCK, db() as c:
+                    c.execute("UPDATE releases SET downloaded=0, downloaded_at=NULL WHERE hash=?", (h,))
+                    c.execute("DELETE FROM replace_jobs WHERE hash=?", (h,))
+                EPISODES.pop(h, None)
+                log("загрузка отменена:", h[:10], "(была в Transmission)" if t else "(в Transmission не было)")
+                return self.send(200, {"ok": True})
             if u.path == "/api/library":
                 return self.send(200, {"items": json.loads(state_get("library", "[]"))})
             if u.path == "/api/replace_check":
@@ -3026,6 +3050,29 @@ class H(BaseHTTPRequestHandler):
                 with LOCK, db() as c:
                     c.execute("UPDATE releases SET downloaded=1, downloaded_at=? WHERE hash=?", (time.time(), body["hash"]))
                 return self.send(200, {"ok": True, "duplicate": "torrent-duplicate" in args})
+            if u.path == "/api/cancel":
+                # отменить загрузку: раздачу из Transmission вместе со скачанным, задачу замены — долой.
+                # Ваша старая копия (медиатека) не трогается: она в другом месте и в Transmission её нет.
+                h = (body.get("hash") or "").lower()
+                with db() as c:
+                    rr = c.execute("SELECT hash FROM releases WHERE hash=?", (h,)).fetchone()
+                    jj = c.execute("SELECT state FROM replace_jobs WHERE hash=?", (h,)).fetchone()
+                if not rr:
+                    return self.send(404, {"error": "раздача не найдена"})
+                if jj and jj["state"] in ("copy", "done"):
+                    return self.send(409, {"error": "замена уже идёт или сделана — отменять поздно"})
+                ts = torrents_status() or {}
+                t = ts.get(h)
+                if t and (t.get("percentDone") or 0) >= 1:
+                    return self.send(409, {"error": "уже скачано — отмена удалила бы готовый фильм"})
+                if t:
+                    transmission("torrent-remove", {"ids": [h], "delete-local-data": True})
+                with LOCK, db() as c:
+                    c.execute("UPDATE releases SET downloaded=0, downloaded_at=NULL WHERE hash=?", (h,))
+                    c.execute("DELETE FROM replace_jobs WHERE hash=?", (h,))
+                EPISODES.pop(h, None)
+                log("загрузка отменена:", h[:10], "(была в Transmission)" if t else "(в Transmission не было)")
+                return self.send(200, {"ok": True})
             if u.path == "/api/library":
                 items = [x for x in body.get("items", []) if isinstance(x, dict) and "v" in x and "a" in x]
                 state_set("library", json.dumps(items, ensure_ascii=False))
@@ -3126,6 +3173,7 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .aud .ru{color:var(--text)}
 .aud .other{color:var(--muted)}
 .aud b{font-weight:600}
+.btn.cancel{margin:6px 0 2px;color:#e66}
 .aud .raw{color:var(--muted);font-size:11px}
 .vid{font-size:12px;color:var(--muted)}
 .acts{display:flex;gap:8px;margin-top:10px}
@@ -3296,7 +3344,7 @@ function card(f){
    <div class="meta"><div class="name">${esc(f.name)}</div>
    ${f.season?`<div class="season">${esc(f.season)}${f.new_season?' <span class="b accent">Новый сезон</span>':''}</div>`:''}
    <div class="sub">${esc(sub)}</div>
-   ${f.dl?`<div class="dlst ${f.dl.done?'ok':f.dl.problem?'bad':''}">${esc(f.dl.state)}</div>${f.dl.problem&&f.releases.length>1?'<div class="sub">Ниже — другие раздачи, можно взять вместо этой</div>':''}`:''}
+   ${f.dl?`<div class="dlst ${f.dl.done?'ok':f.dl.problem?'bad':''}">${esc(f.dl.state)}</div>${f.dl.cancel?`<button class="btn cancel" data-cancel="${f.dl.hash}">Отменить загрузку</button>`:''}${f.dl.problem&&f.releases.length>1?'<div class="sub">Ниже — другие раздачи, можно взять вместо этой</div>':''}`:''}
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
    ${f.have&&f.have.length?`<div class="have">У вас есть: ${esc(f.have.join('; '))}</div>`:''}
    ${f.overview?`<div class="ovw" onclick="this.classList.toggle('full')">${esc(f.overview)}</div>`:''}</div></div>
@@ -3369,6 +3417,11 @@ document.addEventListener('click',async e=>{
       if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено. Ход загрузки — во вкладке «Загрузки»');
       const c=t.closest('.card');if(!t.closest('.pv'))setTimeout(()=>{if(S.tab==='dl')load();else if(c)c.remove()},1500)}
     catch(err){t.disabled=false;t.textContent=repl?'Заменить':'Скачать';toast('Не получилось: '+err.message)}return}
+  if(t.dataset.cancel){if(!confirm('Отменить и удалить скачанное?\n\nЗагрузка остановится, скачанная часть удалится. Ваши фильмы в медиатеке не тронутся.'))return;
+    t.disabled=true;t.textContent='Отменяю…';
+    try{const r=await fetch('/api/cancel',{method:'POST',body:JSON.stringify({hash:t.dataset.cancel})});const d=await r.json();
+      if(!r.ok)throw new Error(d.error||r.status);toast('Загрузка отменена');const c=t.closest('.card');if(c)c.remove()}
+    catch(err){t.disabled=false;t.textContent='Отменить загрузку';toast('Не получилось: '+err.message)}return}
   if(t.dataset.hide){pend={hash:t.dataset.hide,film:t.dataset.film,el:t.closest('.card'),rel:t.closest('.rel')};
     document.getElementById('hideFilm').textContent=pend.film.includes('#')?'Скрыть этот сезон':'Скрыть фильм совсем';
     document.getElementById('sheet').classList.add('on')}});
