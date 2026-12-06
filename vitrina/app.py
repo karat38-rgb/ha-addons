@@ -1374,6 +1374,7 @@ def replace_job(j, t, rel):
                 c.execute("UPDATE replace_jobs SET dest=? WHERE hash=?", (dest_loc + "|" + dest_dir, h))
         new_rels = []
         tr_pause_all()
+        STATUS["moving"] = "замена: переношу «%s» на компьютер" % t["name"][:40]
         try:
             done = 0
             for f in todo:
@@ -1392,6 +1393,7 @@ def replace_job(j, t, rel):
                 new_rels.append(dst_rel)
                 zidoo_note("router:download", f["name"], dest_loc, dst_rel, t.get("doneDate"))
         finally:
+            STATUS["moving"] = ""
             tr_resume()
         new_loc = dest_loc
         new_video = (dest_dir + "/" if dest_dir else "") + (vids[0]["name"].rsplit("/", 1)[-1] if single else vids[0]["name"]) if vids else new_rels[0]
