@@ -228,12 +228,86 @@ def is_ru(t):
         and not NOT_RU_WORDS.search(title)
 
 
+# ---- тип перевода дорожки (решение Димы 06.12: одно-/двухголосые не учитываем нигде)
+AVO_RE = re.compile(r"\bavo\b|\bvo\b|авторск|одноголос|\bА\.?\s?П\b|\bЛ\.?\s?О\b", re.I)
+DVO_RE = re.compile(r"\bdvo\b|двухгол|\bП\.?\s?Д\b", re.I)
+DUB_RE = re.compile(r"dub|дубл|\bD\b|\bДБ\b", re.I)
+MVO_RE = re.compile(r"\bmvo\b|многогол|\bП\.?\s?М\b|\bM\b", re.I)
+AUTHOR_RE = re.compile(r"goblin|гоблин|пучков|гаврилов|сербин|живов|володарск|михал[её]в|яроцк|рукин|визгунов|"
+                       r"горчаков|карцев|дохалов", re.I)
+VOICE_NAME = {"dub": "дубляж", "mvo": "проф. многоголосый", "dvo": "двухголосый", "avo": "одноголосый"}
+
+
+def track_voice(title):
+    """dub / mvo / dvo / avo / "" — какой перевод в дорожке, по её подписи."""
+    t = title or ""
+    if AVO_RE.search(t):
+        return "avo"
+    if DVO_RE.search(t):
+        return "dvo"
+    if DUB_RE.search(t):
+        return "dub"
+    if MVO_RE.search(t):
+        return "mvo"
+    if AUTHOR_RE.search(t):
+        return "avo"
+    return ""
+
+
+STUDIO_JUNK = re.compile(
+    r"\b(dub|dubbing(?! /)|mvo|dvo|avo|russian|rus|ru|original|custom|rusatmos(?:\.ru)?|atmos|atmosphera|truehd|true-hd|"
+    r"dolby|dts(?:-hd)?|ma|hd|x|e-ac-3|eac3|ac3|dd\+?|lpcm|pcm|flac|audio|uncompressed|from|uhd|4k|by|il|"
+    r"улучшено|дубляж|русский|многоголосый|профессиональный|кбит/с|kbps|п\.?м|д|dvd|r5)\b|"
+    r"\d+(\.\d+)*|@|[\[\]\(\)\|,:+]|-(?=\s)|(?<=\s)-", re.I)
+
+
+def track_studio(title, voice):
+    """Студия перевода из подписи («MVO, HDRezka Studio» → «HDRezka Studio»), если она там есть."""
+    t = title or ""
+    if voice in ("avo", "dvo") or re.search(r"\.(?:mkv|remux|bluray)|-FGT|\.\d{4}\.", t, re.I):
+        return ""
+    t = re.sub(r"custom\s+by\s+\S+|\bby\s+\S+|\bil2003\b|\bULF\b|\bRussDub\b|\bRHS\b|\bkbps\b", " ", t, flags=re.I)
+    s = STUDIO_JUNK.sub(" ", t)
+    s = re.sub(r"\s*(/\s*)+", " / ", s)
+    s = re.sub(r"\s+", " ", s).strip(" -./")
+    return s if len(s) >= 2 and re.search(r"[A-Za-zА-Яа-яЁё]{2}", s) else ""
+
+
+def track_build(title):
+    """Самодельная сборка: «RusAtmos» или «Custom» (решение Димы: так и подписывать)."""
+    t = title or ""
+    if re.search(r"rus\s?atmos", t, re.I):
+        return "RusAtmos"
+    if re.search(r"custom", t, re.I):
+        return "Custom"
+    return ""
+
+
+def voice_ok(a):
+    """Дорожку учитываем, если это не одно-/двухголосый (авторский) перевод."""
+    return track_voice(a.get("title")) not in ("avo", "dvo")
+
+
+def track_nice(a, fallback=""):
+    """Понятная подпись русской дорожки: «дубляж Невафильм · RusAtmos», «одноголосый — не учитывается»."""
+    v = track_voice(a.get("title")) or fallback
+    if not v:
+        return ""
+    if v in ("avo", "dvo"):
+        return VOICE_NAME[v] + " — не учитывается"
+    b = track_build(a.get("title"))
+    st = track_studio(a.get("title"), v)
+    atm = a.get("atmos") or a.get("dtsx") or (a.get("raw") == "truehd" and (a.get("ch") or 0) >= 8)
+    bs = "RusAtmos" if b == "RusAtmos" else ("Custom Atmos" if atm else "Custom-сборка") if b else ""
+    return " · ".join(x for x in (VOICE_NAME[v] + (" " + st if st else ""), bs) if x)
+
+
 def classify(t, ff):
     """Признаки раздачи по названию, голосам и дорожкам."""
     title = t.get("title") or ""
     voices = t.get("voices") or []
     aud = audio_tracks(ff)
-    ru = [a for a in aud if is_ru(a)]
+    ru = [a for a in aud if is_ru(a) and voice_ok(a)]      # одно-/двухголосые не учитываем вовсе
     ru_lossless = [a for a in ru if a["raw"] in ("truehd", "dts", "flac") or a["raw"].startswith("pcm")]
     f = {
         "remux": bool(re.search(r"remux", title, re.I)),
@@ -244,10 +318,10 @@ def classify(t, ff):
         "ru_atmos": any(a["raw"] == "truehd" and (a["ch"] >= 8 or a["atmos"]) for a in ru) or any(a["dtsx"] for a in ru),
         "ru_lossless": bool(ru_lossless),
         "ru_51": any(a["ch"] >= 6 for a in ru),
-        "dub": ("Дубляж" in voices) or any(re.search(r"dub|дубл|\bд\b", a["title"], re.I) for a in ru)
+        "dub": ("Дубляж" in voices) or any(track_voice(a["title"]) == "dub" for a in ru)
                or bool(re.search(r"\bДБ\b|\bDub\b|\| D\b|\bD,", title)),
-        "mvo": any(re.search(r"mvo|dvo|многогол|двухгол", a["title"], re.I) for a in ru)
-               or bool(re.search(r"\bПМ\b|\bПД\b|\bMVO\b|\bDVO\b|\| P\b|, P\b", title)),
+        "mvo": any(track_voice(a["title"]) == "mvo" for a in ru)
+               or bool(re.search(r"\bПМ\b|\bMVO\b|\| P\b|, P\b", title)),
         "en_atmos": any(a["raw"] == "truehd" and a["ch"] >= 8 and not is_ru(a) for a in aud),
         "aud": aud,
     }
@@ -754,10 +828,13 @@ def release_view(r):
          "quality": r["quality"], "videotype": r["videotype"], "size": r["size"]}
     fl = classify(t, ff)
     aud = fl["aud"]
-    aud.sort(key=lambda a: (not is_ru(a), -(a["ch"] or 0)))
+    aud.sort(key=lambda a: (not (is_ru(a) and voice_ok(a)), not is_ru(a), -(a["ch"] or 0)))
+    # перевод из названия раздачи — для неподписанных русских дорожек, если он там один
+    rv_kinds = [k for k, rx in (("dub", r"\bДБ\b|\bDub\b"), ("mvo", r"\bПМ\b|\bMVO\b")) if re.search(rx, r["title"] or "")]
+    rel_voice = rv_kinds[0] if len(rv_kinds) == 1 else ""
     badges = []
     if fl["ru_atmos"]:
-        top = [a for a in aud if is_ru(a) and (a["dtsx"] or (a["raw"] == "truehd" and (a["atmos"] or a["ch"] >= 8)))]
+        top = [a for a in aud if is_ru(a) and voice_ok(a) and (a["dtsx"] or (a["raw"] == "truehd" and (a["atmos"] or a["ch"] >= 8)))]
         sure = any(a["lang"] in ("rus", "ru") for a in top)     # язык указан в файле, а не угадан по названию
         badges.append(["accent", ("RU " if sure or not top else "RU? ") +
                        ("Atmos" if any(a["atmos"] for a in top) else "DTS:X" if any(a["dtsx"] for a in top) else "TrueHD 7.1")])
@@ -769,7 +846,7 @@ def release_view(r):
         badges.append(["", "Remux"])
     elif fl["webdl"]:
         badges.append(["", "WEB-DL"])
-    if not fl["ru_atmos"] and any(is_ru(a) and a["atmos"] and a["raw"] == "eac3" for a in aud):
+    if not fl["ru_atmos"] and any(is_ru(a) and voice_ok(a) and a["atmos"] and a["raw"] == "eac3" for a in aud):
         badges.append(["", "RU DD+ Atmos"])          # Atmos есть, но звук сжатый
     if fl["en_atmos"]:
         badges.append(["", "EN " + ("Atmos" if any(a["atmos"] for a in aud if not is_ru(a)) else "TrueHD 7.1")])
@@ -779,8 +856,9 @@ def release_view(r):
         "trackers": json.loads(r["trackers"] or "[]"), "url": r["url"], "sid": r["sid"],
         "created": r["created"], "score": r["score"], "why": json.loads(r["why"] or "[]"),
         "downloaded": r["downloaded"], "badges": badges, "video": vi,
-        "audio": [{"ru": is_ru(a), "codec": a["codec"], "ch": a["chl"], "kbps": a["kbps"],
-                   "title": a["title"], "lang": a["lang"]} for a in aud],
+        "audio": [{"ru": is_ru(a) and voice_ok(a), "codec": a["codec"], "ch": a["chl"], "kbps": a["kbps"],
+                   "title": a["title"], "lang": a["lang"],
+                   "nice": track_nice(a, rel_voice if is_ru(a) else "") if is_ru(a) else ""} for a in aud],
     }
 
 
@@ -808,22 +886,21 @@ def audio_rank(a):
 def main_ru_track(aud, rel_title=""):
     """Русская дорожка, по которой судим о звуке: дубляж, если есть; иначе многоголосый; иначе любая русская.
     Авторские и двухголосые переводы не перебивают дубляж, даже если они без потерь."""
-    ru = [a for a in aud if is_ru(a)]
-    dub = [a for a in ru if re.search(r"dub|дубл|\bD\b", a["title"], re.I)]
-    mvo = [a for a in ru if re.search(r"mvo|многогол|\bП?М\b", a["title"], re.I)]
+    # одно-/двухголосые (авторские) не учитываем вовсе — решение Димы 06.12
+    ru = [a for a in aud if is_ru(a) and voice_ok(a)]
+    dub = [a for a in ru if track_voice(a["title"]) == "dub"]
+    mvo = [a for a in ru if track_voice(a["title"]) == "mvo"]
     pool, kind = (dub, "дубляж") if dub else (mvo, "многоголосый") if mvo else (ru, "")
     if not pool:
         return None, ""
     tr = max(pool, key=lambda a: (audio_rank(a), a["atmos"], a["ch"], a["kbps"] or 0))
     if not kind:
-        t = tr["title"]
-        kind = "двухголосый" if re.search(r"dvo|двухгол|\bПД\b", t, re.I) else \
-            "одноголосый" if re.search(r"avo|\bvo\b|авторск|одноголос|\bАП\b|\bЛО\b|goblin|гоблин|пучков", t, re.I) else ""
-    if not kind and not any(a["title"] for a in ru):
-        # у русских дорожек нет подписей — тип перевода берём из названия раздачи
+        # у дорожки не подписан перевод — берём из названия раздачи
         kind = "дубляж" if re.search(r"\bДБ\b|дубляж|\bDub\b", rel_title, re.I) else \
             "многоголосый" if re.search(r"\bПМ\b|\bMVO\b", rel_title) else \
-            "одноголосый" if re.search(r"\bАП\b|\bAVO\b", rel_title) else ""
+            "одноголосый" if re.search(r"\bАП\b|\bAVO\b|\bПД\b|\bDVO\b", rel_title) else ""
+        if kind == "одноголосый":
+            return None, kind
     return tr, kind
 
 
@@ -947,7 +1024,14 @@ def release_label(r):
     fl = classify(t, json.loads(r["ffprobe"] or "[]"))
     v, a = release_rank(r)
     tr, kind = main_ru_track(fl["aud"], r["title"] or "")
-    snd = ("%s %s" % (kind, track_name(tr))).strip() if tr else \
+    if tr:
+        v = {"дубляж": "dub", "многоголосый": "mvo"}.get(kind, "")
+        st = track_studio(tr["title"], v) if v else ""
+        b = track_build(tr["title"])
+        kind = ("проф. многоголосый" if kind == "многоголосый" else kind) + (" " + st if st else "")
+        b = " (%s)" % ("RusAtmos" if b == "RusAtmos" else "Custom Atmos") if b and audio_rank(tr) == 4 else \
+            " (%s)" % b if b else ""
+    snd = ("%s %s%s" % (kind, track_name(tr), b)).strip() if tr else \
         {4: "Atmos/DTS:X", 3: "без потерь", 2: "5.1", 1: "стерео", 0: "?"}[a]
     return "%s%s%s, RUS %s" % ({3: "4K", 2: "1080p", 1: "720p"}.get(res_level(r["quality"] or 0), "SD"),
                                " DV" if fl["dv"] else " HDR" if fl["hdr"] else "", " Remux" if fl["remux"] else "", snd)
@@ -2516,7 +2600,7 @@ def sound_view(level, sort, kind):
         if any_atmos:
             # любой Atmos у дубляжа/многоголосого: TrueHD Atmos, DTS:X или сжатый DD+ Atmos
             good = [a for a in aud if is_ru(a) and (a["atmos"] or audio_rank(a) == 4)
-                    and re.search(r"dub|дубл|\bD\b|mvo|многогол|\bП?М\b", a["title"], re.I)]
+                    and track_voice(a["title"]) in ("dub", "mvo")]
             if not good and not (tr and tkind in ("дубляж", "многоголосый") and audio_rank(tr) == 4):
                 continue
         elif not tr or tkind not in ("дубляж", "многоголосый") or audio_rank(tr) < level:
@@ -2995,6 +3079,8 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .aud .l{flex:none;width:26px;color:var(--muted);font-size:11px;font-weight:700;padding-top:2px}
 .aud .ru{color:var(--text)}
 .aud .other{color:var(--muted)}
+.aud b{font-weight:600}
+.aud .raw{color:var(--muted);font-size:11px}
 .vid{font-size:12px;color:var(--muted)}
 .acts{display:flex;gap:8px;margin-top:10px}
 .btn{flex:1;border:0;border-radius:11px;padding:12px 0;font:600 15px/1 inherit;color:#fff;background:#3a3f4a}
@@ -3083,7 +3169,7 @@ function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.on
 seg('tabs','tab');seg('kinds','kind');seg('lvl','lvl');seg('srt','srt');
 function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d<60?d+' дн. назад':d<730?Math.round(d/30.4)+' мес. назад':Math.floor(d/365)+' г. назад'}
 function audio(a){if(!a.length)return '<div class="aud"><div class="other">дорожки ещё не известны</div></div>';
-  return '<div class="aud">'+a.slice(0,7).map(x=>`<div class="${x.ru?'ru':'other'}"><span class="l">${esc((x.lang||'?').slice(0,3).toUpperCase())}</span><span>${esc(x.codec)} ${esc(x.ch)}${x.kbps?' · '+x.kbps+' кбит/с':''}${x.title?' — '+esc(x.title):''}</span></div>`).join('')+(a.length>7?`<div class="other"><span class="l"></span><span>ещё ${a.length-7}…</span></div>`:'')+'</div>'}
+  return '<div class="aud">'+a.slice(0,7).map(x=>`<div class="${x.ru?'ru':'other'}"><span class="l">${esc((x.lang||'?').slice(0,3).toUpperCase())}</span><span>${esc(x.codec)} ${esc(x.ch)}${x.kbps?' · '+x.kbps+' кбит/с':''}${x.nice?' — <b>'+esc(x.nice)+'</b>':''}${x.title&&x.title!==x.nice?(x.nice?' <span class="raw">('+esc(x.title)+')</span>':' — '+esc(x.title)):''}</span></div>`).join('')+(a.length>7?`<div class="other"><span class="l"></span><span>ещё ${a.length-7}…</span></div>`:'')+'</div>'}
 function rel(f,r){
   const v=r.video||{};const vid=[v.codec,v.avg_mbps?('~'+v.avg_mbps+' Мбит/с'):'',v.minutes?(v.minutes+' мин'):''].filter(Boolean).join(' · ');
   return `<div class="rel">
