@@ -83,6 +83,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS replace_jobs(hash TEXT PRIMARY KEY, film_key TEXT, old TEXT, state TEXT,
           msg TEXT, created REAL, updated REAL, woke REAL, tries INT DEFAULT 0, fails INT DEFAULT 0);
         CREATE TABLE IF NOT EXISTS named(hash TEXT PRIMARY KEY, ts REAL, result TEXT);
+        CREATE TABLE IF NOT EXISTS trash(id INTEGER PRIMARY KEY, ts REAL, state TEXT, loc TEXT, path TEXT, item TEXT,
+          unhide TEXT, moves TEXT, msg TEXT, moved REAL);
         CREATE TABLE IF NOT EXISTS zidoo_moves(id INTEGER PRIMARY KEY, ts REAL, src_loc TEXT, src_path TEXT,
           dst_loc TEXT, dst_path TEXT, done_ts REAL, state TEXT, tries INT DEFAULT 0);
         CREATE TABLE IF NOT EXISTS offload_log(id INTEGER PRIMARY KEY, ts REAL, name TEXT, gb REAL, dest TEXT,
@@ -2095,6 +2097,10 @@ def replace_worker():
         except Exception as e:
             log("замена:", e)
         try:
+            trash_tick()
+        except Exception as e:
+            log("коллекция:", e)
+        try:
             if OPT["transmission_password"]:
                 offload_tick()
         except Exception as e:
@@ -2104,6 +2110,264 @@ def replace_worker():
         except Exception as e:
             log("Zidoo:", e)
         time.sleep(60)
+
+
+# ---------------------------------------------------------------- «Коллекция»: удаление своих фильмов
+# Удалённый фильм сначала уходит в «Корзину» на том же диске (папка «.Корзина Витрины» в корне общей папки,
+# видеофайлы с припиской .deleted — Zidoo их не видит). Через 7 дней удаляется навсегда; до этого — «Вернуть».
+# Компьютер ночью (23:00–7:30) не трогаем и не будим; днём, если спит, — будим, как при замене.
+TRASH_DIR = ".Корзина Витрины"
+TRASH_DAYS = 7
+WHERE = {"pc:Films1": "Компьютер · Films1", "pc:1 5Gb": "Компьютер · 1 5Gb",
+         "pc:Films SSD": "Компьютер · Films SSD", "router:download": "SSD роутера"}
+TRASH_VIDEO = VIDEO_EXT + (".iso",)
+
+
+def trash_unc(loc, name=""):
+    srv, share, _ = LOCS[loc]
+    return "\\\\%s\\%s\\%s" % (srv, share, TRASH_DIR) + ("\\" + name if name else "")
+
+
+def col_key(x):
+    return "%s|%s" % (x.get("loc") or "", x.get("path") or "")
+
+
+def collection_view():
+    lib = json.loads(state_get("library", "[]"))
+    tm = {x.get("tmdb") for x in lib if x.get("tmdb")}
+    posters = {}
+    if tm:
+        with db() as c:
+            for f in c.execute("SELECT tmdb_id, poster, key FROM films WHERE tmdb_kind='movie' AND tmdb_id IN (%s)"
+                               % ",".join("?" * len(tm)), tuple(tm)):
+                if f["poster"] and f["tmdb_id"] not in posters:
+                    posters[f["tmdb_id"]] = "/poster/w342" + f["poster"]
+    items = [{"id": col_key(x), "title": x.get("title") or x.get("path"), "orig": x.get("orig") or "",
+              "year": x.get("year") or 0, "gb": x.get("gb") or 0, "label": x.get("label") or "",
+              "where": WHERE.get(x.get("loc"), x.get("loc") or "?"), "poster": posters.get(x.get("tmdb"), "")}
+             for x in lib if x.get("loc") and x.get("path")]
+    items.sort(key=lambda x: (x["title"] or "").lower().replace("ё", "е"))
+    now = time.time()
+    with db() as c:
+        tr = c.execute("SELECT * FROM trash WHERE state IN ('pending','trash','restore','error') ORDER BY ts DESC").fetchall()
+    trash = []
+    for t in tr:
+        x = json.loads(t["item"])
+        st = {"pending": "удаляю…" if not (t["loc"].startswith("pc:") and is_night()) else
+              "удалю утром (ночью компьютер не трогаю)",
+              "restore": "возвращаю…", "error": "не получилось: %s" % (t["msg"] or "")}.get(t["state"])
+        if t["state"] == "trash":
+            left = max(0, int((t["moved"] + TRASH_DAYS * 86400 - now) // 86400) + 1)
+            st = "в корзине · удалится навсегда через %d дн." % left
+        trash.append({"id": t["id"], "title": x.get("title") or x.get("path"), "year": x.get("year") or 0,
+                      "gb": x.get("gb") or 0, "where": WHERE.get(t["loc"], t["loc"]), "state": st,
+                      "can_restore": t["state"] in ("pending", "trash", "error")})
+    return {"items": items, "trash": trash, "total_gb": round(sum(x["gb"] for x in items), 1)}
+
+
+def col_delete(key):
+    """Убрать фильм из коллекции: из медиатеки сразу, файлы — в корзину (делает trash_tick)."""
+    lib = json.loads(state_get("library", "[]"))
+    x = next((x for x in lib if col_key(x) == key), None)
+    if not x:
+        raise LookupError("фильм не найден в коллекции")
+    if x.get("loc") not in LOCS:
+        raise LookupError("не знаю, где лежит этот фильм — нужна новая опись медиатеки")
+    hid = []
+    with LOCK, db() as c:
+        if x.get("tmdb"):
+            hid = [r["key"] for r in c.execute("SELECT key FROM films WHERE kind='movie' AND tmdb_kind='movie' "
+                                               "AND tmdb_id=? AND hidden=0", (x["tmdb"],))]
+            c.execute("UPDATE films SET hidden=1 WHERE kind='movie' AND tmdb_kind='movie' AND tmdb_id=?", (x["tmdb"],))
+        c.execute("INSERT INTO trash(ts,state,loc,path,item,unhide,moves,msg,moved) VALUES(?,?,?,?,?,?,?,?,?)",
+                  (time.time(), "pending", x["loc"], x["path"], json.dumps(x, ensure_ascii=False),
+                   json.dumps(hid), "[]", "", 0))
+        tid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    lib = [y for y in lib if col_key(y) != key]
+    state_set("library", json.dumps(lib, ensure_ascii=False))
+    log("коллекция: «%s» (%s ГБ, %s) — в корзину, №%d" % (x.get("title"), x.get("gb"), x.get("loc"), tid))
+    return tid
+
+
+def col_restore(tid):
+    with LOCK, db() as c:
+        t = c.execute("SELECT * FROM trash WHERE id=?", (tid,)).fetchone()
+        if not t or t["state"] not in ("pending", "trash", "error"):
+            raise LookupError("в корзине такого нет")
+        if t["state"] == "pending" or (t["state"] == "error" and t["moves"] == "[]"):
+            c.execute("UPDATE trash SET state='restored', msg='отменено до переноса' WHERE id=?", (tid,))
+            restored = True
+        else:
+            c.execute("UPDATE trash SET state='restore' WHERE id=?", (tid,))
+            restored = False
+    if restored:
+        trash_back_to_library(t)
+    log("коллекция: №%d — вернуть" % tid)
+
+
+def trash_back_to_library(t):
+    lib = json.loads(state_get("library", "[]"))
+    x = json.loads(t["item"])
+    if not any(col_key(y) == col_key(x) for y in lib):
+        lib.append(x)
+        state_set("library", json.dumps(lib, ensure_ascii=False))
+    keys = json.loads(t["unhide"] or "[]")
+    if keys:
+        with LOCK, db() as c:
+            c.executemany("UPDATE films SET hidden=0 WHERE key=?", [(k,) for k in keys])
+
+
+def trash_units(loc, path, lib):
+    """Что переносить в корзину: папку фильма целиком (если в ней нет других фильмов коллекции),
+    иначе — сам фильм (файл или папку Blu-ray) и его постер/описание рядом."""
+    others = [y["path"].replace("\\", "/") for y in lib if y.get("loc") == loc and y.get("path") and y["path"] != path]
+    urel, is_dir = unit_of(path)
+    if loc == "router:download":
+        cand = path.split("/")[0] if "/" in path else ""
+    else:
+        cand = urel.rsplit("/", 1)[0] if "/" in urel else ""
+    if cand and not any((o + "/").startswith(cand + "/") for o in others):
+        # в папке нет ли чужих больших видео (не из описи: демо-ролики и т. п.) — тогда папку целиком не трогаем
+        sc = smb(LOCS[loc][0])
+        own = unc(loc, urel)
+        try:
+            alien = [1 for r_, _, fs in sc.walk(unc(loc, cand)) for f in fs
+                     if f.lower().endswith(TRASH_VIDEO) and not (r_ + "\\" + f + "\\").startswith(own + "\\")
+                     and sc.stat(r_ + "\\" + f).st_size >= 500 * 2**20]
+        except OSError:
+            alien = [1]
+        if not alien:
+            return [cand]
+    d = urel.rsplit("/", 1)[0] if "/" in urel else ""
+    base = urel.rsplit("/", 1)[-1]
+    base = os.path.splitext(base)[0] if not is_dir else base
+    return [urel] + [(d + "/" if d else "") + nm for nm in sidecars(loc, d, base)]
+
+
+def trash_move(t):
+    loc, path = t["loc"], t["path"]
+    lib = json.loads(state_get("library", "[]"))
+    sc = smb(LOCS[loc][0])
+    units = trash_units(loc, path, lib)
+    if loc == "router:download":
+        # раздача этого фильма — из Transmission (без данных: файлы уходят в корзину)
+        res = transmission("torrent-get", {"fields": ["id", "name", "downloadDir"]})
+        tops = {u.split("/")[0] for u in units}
+        for tt in (res.get("arguments") or {}).get("torrents") or []:
+            if tt["downloadDir"].rstrip("/").endswith("/Transmision/download") and tt["name"] in tops:
+                transmission("torrent-remove", {"ids": [tt["id"]], "delete-local-data": False})
+                log("коллекция: раздача «%s» убрана из Transmission" % tt["name"])
+        time.sleep(2)
+    box = "%d %s" % (t["id"], safe_name(json.loads(t["item"]).get("title") or "фильм"))[:80]
+    sc.makedirs(trash_unc(loc, box), exist_ok=True)
+    moves = []
+    for u in units:
+        src = unc(loc, u)
+        try:
+            sc.stat(src)
+        except OSError:
+            continue
+        dst = trash_unc(loc, box) + "\\" + u.rsplit("/", 1)[-1]
+        sc.rename(src, dst)
+        moves.append([u, dst])
+        with LOCK, db() as c:          # записываем сразу: при сбое посередине будет понятно, что вернуть
+            c.execute("UPDATE trash SET moves=? WHERE id=?", (json.dumps(moves, ensure_ascii=False), t["id"]))
+    if not moves:
+        raise RuntimeError("файлы фильма не найдены на диске")
+    # видео в корзине — с припиской .deleted, чтобы Zidoo их не показывал
+    for root, _, files in list(sc.walk(trash_unc(loc, box))):
+        for f in files:
+            if f.lower().endswith(TRASH_VIDEO):
+                sc.rename(root + "\\" + f, root + "\\" + f + ".deleted")
+    return box
+
+
+def trash_restore_files(t):
+    loc = t["loc"]
+    sc = smb(LOCS[loc][0])
+    moves = json.loads(t["moves"] or "[]")
+    for m in moves:
+        dst = m[1]
+        try:
+            st = sc.stat(dst)
+        except OSError:
+            continue
+        import stat as _st
+        if _st.S_ISDIR(st.st_mode):
+            for root, _, files in list(sc.walk(dst)):
+                for f in files:
+                    if f.endswith(".deleted"):
+                        sc.rename(root + "\\" + f, root + "\\" + f[:-8])
+        elif dst.endswith(".deleted"):
+            pass
+    for m in moves:
+        dst = m[1]
+        cur = dst + ".deleted" if dst.lower().endswith(TRASH_VIDEO) else dst
+        try:
+            sc.stat(cur)
+        except OSError:
+            cur = dst
+        back = unc(loc, m[0])
+        if "/" in m[0]:
+            sc.makedirs(back.rsplit("\\", 1)[0], exist_ok=True)
+        sc.rename(cur, back)
+    box = moves[0][1].rsplit("\\", 1)[0] if moves else ""
+    try:
+        if box and not sc.listdir(box):
+            sc.rmdir(box)
+    except OSError:
+        pass
+
+
+def trash_tick():
+    now = time.time()
+    with db() as c:
+        rows = c.execute("SELECT * FROM trash WHERE state IN ('pending','restore','trash')").fetchall()
+    for t in rows:
+        if t["state"] == "trash" and now - t["moved"] < TRASH_DAYS * 86400:
+            continue
+        loc = t["loc"]
+        if loc.startswith("pc:"):
+            if is_night():
+                continue
+            if not pc_online():
+                if t["state"] != "trash" and now - float(state_get("trash_woke", "0")) > 600:
+                    state_set("trash_woke", now)
+                    try:
+                        wake_pc()
+                    except Exception as e:
+                        log("коллекция: не включить компьютер:", e)
+                continue
+        try:
+            if t["state"] == "pending":
+                box = trash_move(t)
+                with LOCK, db() as c:
+                    c.execute("UPDATE trash SET state='trash', moved=?, msg=? WHERE id=?", (now, box, t["id"]))
+                log("коллекция: №%d «%s» — в корзине (%s)" % (t["id"], json.loads(t["item"]).get("title"), loc))
+            elif t["state"] == "restore":
+                trash_restore_files(t)
+                trash_back_to_library(t)
+                with LOCK, db() as c:
+                    c.execute("UPDATE trash SET state='restored' WHERE id=?", (t["id"],))
+                log("коллекция: №%d возвращён на место" % t["id"])
+            else:
+                sc = smb(LOCS[loc][0])
+                box = trash_unc(loc, t["msg"]) if t["msg"] else ""
+                if box:
+                    try:
+                        smb_rmtree(sc, box)
+                    except FileNotFoundError:
+                        pass
+                with LOCK, db() as c:
+                    c.execute("UPDATE trash SET state='purged' WHERE id=?", (t["id"],))
+                log("коллекция: №%d удалён навсегда (%s ГБ)" % (t["id"], json.loads(t["item"]).get("gb")))
+        except Exception as e:
+            log("коллекция: №%d ошибка: %s" % (t["id"], e))
+            traceback.print_exc()
+            smb_drop(LOCS[loc][0])
+            if t["state"] == "pending":
+                with LOCK, db() as c:
+                    c.execute("UPDATE trash SET state='error', msg=? WHERE id=?", (str(e)[:200], t["id"]))
 
 
 def replace_status(h):
@@ -2915,6 +3179,17 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, sound_view(qs.get("level") or "4", qs.get("sort", "rating"), qs.get("kind", "movie")))
             if u.path == "/api/card":
                 return self.send(200, film_card(qs.get("key") or "", qs.get("full") == "1") or {"error": "нет раздач"})
+            if u.path == "/api/col_delete":
+                try:
+                    return self.send(200, {"ok": True, "id": col_delete(body.get("id") or "")})
+                except LookupError as e:
+                    return self.send(404, {"error": str(e)})
+            if u.path == "/api/col_restore":
+                try:
+                    col_restore(int(body.get("id") or 0))
+                    return self.send(200, {"ok": True})
+                except LookupError as e:
+                    return self.send(404, {"error": str(e)})
             if u.path == "/api/cancel":
                 # отменить загрузку: раздачу из Transmission вместе со скачанным, задачу замены — долой.
                 # Ваша старая копия (медиатека) не трогается: она в другом месте и в Transmission её нет.
@@ -2940,6 +3215,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {"ok": True})
             if u.path == "/api/library":
                 return self.send(200, {"items": json.loads(state_get("library", "[]"))})
+            if u.path == "/api/collection":
+                return self.send(200, collection_view())
             if u.path == "/api/replace_check":
                 out = {"night": is_night(), "pc_online": pc_online(), "ha_token": bool(os.environ.get("SUPERVISOR_TOKEN"))}
                 with db() as c:
@@ -3174,6 +3451,13 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .aud .other{color:var(--muted)}
 .aud b{font-weight:600}
 .btn.cancel{margin:6px 0 2px;color:#e66}
+.colh{font-weight:700;font-size:16px;margin:14px 4px 6px}
+.crow{display:flex;gap:10px;align-items:center;background:var(--card,#1b1d23);border-radius:12px;padding:8px;margin:0 0 8px}
+.crow img,.crow .np{width:46px;height:69px;border-radius:6px;object-fit:cover;flex:none;background:#2a2d35}
+.crow .ct{flex:1;min-width:0;font-size:14px}
+.crow .ct .sub{font-size:12px}
+.crow.trash{opacity:.85}
+.btn.del{color:#e66;flex:none}
 .aud .raw{color:var(--muted);font-size:11px}
 .vid{font-size:12px;color:var(--muted)}
 .acts{display:flex;gap:8px;margin-top:10px}
@@ -3237,6 +3521,7 @@ a{color:inherit}
   <div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button><button data-v="snd">Звук</button><button data-v="dl">Загрузки</button></div>
   <div class="row" id="kindrow"><div class="seg" id="kinds"><button data-v="movie" class="on">Фильмы</button><button data-v="serial">Сериалы</button></div>
     <div class="seg" id="srt" style="flex:.6;display:none"><button data-v="rating" class="on">★</button><button data-v="year">Год</button></div></div>
+  <div class="row" id="dlrow" style="display:none"><div class="seg" id="dls"><button data-v="dl" class="on">Загрузки</button><button data-v="col">Коллекция</button></div></div>
   <div class="row" id="sndrow" style="display:none"><div class="seg" id="lvl"><button data-v="4" class="on">Atmos HD / DTS:X</button><button data-v="a">Любой Atmos</button><button data-v="3">Без потерь+</button></div></div>
 </header>
 <main id="list"><div class="empty">Загрузка…</div></main>
@@ -3247,7 +3532,7 @@ a{color:inherit}
 </div></div>
 <div id="toast"></div>
 <script>
-const S={tab:'week',kind:'movie',lvl:'4',srt:'rating'};let pend=null;
+const S={tab:'week',kind:'movie',lvl:'4',srt:'rating',dl:'dl'};let pend=null;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 (()=>{const h=document.querySelector('header h1');let tm;h.style.webkitUserSelect=h.style.userSelect='none';
   const go=async()=>{const n=(await (await fetch('/api/hidden_count')).json()).n;
@@ -3260,7 +3545,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 function toast(t){const e=document.getElementById('toast');e.textContent=t;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2600)}
 function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
-seg('tabs','tab');seg('kinds','kind');seg('lvl','lvl');seg('srt','srt');
+seg('tabs','tab');seg('kinds','kind');seg('lvl','lvl');seg('srt','srt');seg('dls','dl');
 function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d<60?d+' дн. назад':d<730?Math.round(d/30.4)+' мес. назад':Math.floor(d/365)+' г. назад'}
 function audio(a){if(!a.length)return '<div class="aud"><div class="other">дорожки ещё не известны</div></div>';
   return '<div class="aud">'+a.slice(0,7).map(x=>`<div class="${x.ru?'ru':'other'}"><span class="l">${esc((x.lang||'?').slice(0,3).toUpperCase())}</span><span>${esc(x.codec)} ${esc(x.ch)}${x.kbps?' · '+x.kbps+' кбит/с':''}${x.nice?' — <b>'+esc(x.nice)+'</b>':''}${x.title&&x.title!==x.nice?(x.nice?' <span class="raw">('+esc(x.title)+')</span>':' — '+esc(x.title)):''}</span></div>`).join('')+(a.length>7?`<div class="other"><span class="l"></span><span>ещё ${a.length-7}…</span></div>`:'')+'</div>'}
@@ -3353,7 +3638,8 @@ function card(f){
    ${rest.length?`<button class="more" data-more>Ещё ${rest.length} ${rest.length==1?'раздача':rest.length<5?'раздачи':'раздач'}</button><div class="extra">${rest.map(r=>rel(f,r)).join('')}</div>`:''}
   </article>`}
 // место на каждой вкладке: какая карточка была вверху экрана (переживает и перезапуск приложения)
-const TK=()=>S.tab+'|'+S.kind+(S.tab==='snd'?'|'+S.lvl+'|'+S.srt:'');
+const COL=()=>S.tab==='dl'&&S.dl==='col';
+const TK=()=>COL()?'col':S.tab+'|'+S.kind+(S.tab==='snd'?'|'+S.lvl+'|'+S.srt:'');
 let POS={};try{POS=JSON.parse(localStorage.getItem('pos')||'{}')}catch(e){}
 const DATA={};let curTK=null,restoring=false,spt;
 const hdrB=()=>{const h=document.querySelector('header');return h?Math.max(0,h.getBoundingClientRect().bottom):0};
@@ -3374,16 +3660,23 @@ function sndHTML(d){return d.length?`<div class="sub" style="padding:0 4px 6px">
         :'<div class="empty">Ничего не нашлось</div>'}
 function filmsHTML(d){const tr=S.tab==='dl'?'<a class="trl" href="/transmission/web/" target="_blank" rel="noopener">Открыть Transmission ›</a><div class="sub" style="padding:0 4px 10px">Работает дома и с включённым WireGuard, пароль не нужен</div>':'';
   return tr+(d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>'))}
+const gbs=g=>g>=1000?(g/1024).toFixed(1).replace('.',',')+' ТБ':Math.round(g)+' ГБ';
+function colHTML(d){
+  const tr=d.trash.length?'<div class="colh">Корзина</div><div class="sub" style="padding:0 4px 8px">Удалённое лежит здесь 7 дней на том же диске, потом удаляется навсегда. Пока не удалилось — можно вернуть.</div>'+
+    d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div>${t.can_restore?`<button class="btn" data-crest="${t.id}">Вернуть</button>`:''}</div>`).join(''):'';
+  return tr+`<div class="colh">Мои фильмы · ${d.items.length} · ${gbs(d.total_gb)}</div>`+
+    (d.items.length?d.items.map(x=>`<div class="crow">${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}</div></div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
 async function load(){
   const L=document.getElementById('list');
   if(curTK)savePos();
   const tk=TK(),first=curTK!==tk;curTK=tk;
   document.getElementById('kindrow').style.display=S.tab==='dl'?'none':'';
   document.getElementById('sndrow').style.display=S.tab==='snd'?'':'none';
+  document.getElementById('dlrow').style.display=S.tab==='dl'?'':'none';
   document.getElementById('srt').style.display=S.tab==='snd'?'':'none';
-  const html=S.tab==='snd'?sndHTML:filmsHTML;
+  const html=COL()?colHTML:S.tab==='snd'?sndHTML:filmsHTML;
   if(first){if(DATA[tk]){L.innerHTML=html(DATA[tk].d);restorePos()}else{L.innerHTML='<div class="empty">Загрузка…</div>';window.scrollTo(0,0)}}
-  try{const r=await fetch(S.tab==='snd'?`/api/sound?level=${S.lvl}&sort=${S.srt}&kind=${S.kind}`:`/api/films?tab=${S.tab}&kind=${S.kind}`);
+  try{const r=await fetch(COL()?'/api/collection':S.tab==='snd'?`/api/sound?level=${S.lvl}&sort=${S.srt}&kind=${S.kind}`:`/api/films?tab=${S.tab}&kind=${S.kind}`);
     const txt=await r.text();if(curTK!==tk)return;
     const open=L.querySelector('.pcard:not([hidden])')||L.querySelector('.extra.open');
     if(!DATA[tk]||DATA[tk].t!==txt){if(DATA[tk]&&open){DATA[tk]={t:txt,d:JSON.parse(txt)};return status()}
@@ -3417,6 +3710,15 @@ document.addEventListener('click',async e=>{
       if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено. Ход загрузки — во вкладке «Загрузки»');
       const c=t.closest('.card');if(!t.closest('.pv'))setTimeout(()=>{if(S.tab==='dl')load();else if(c)c.remove()},1500)}
     catch(err){t.disabled=false;t.textContent=repl?'Заменить':'Скачать';toast('Не получилось: '+err.message)}return}
+  if(t.dataset.cdel){if(!confirm('Удалить «'+t.dataset.ct+'»?\n\n'+t.dataset.cg+' ГБ · '+t.dataset.cw+'\n\nФильм уйдёт в «Корзину» на том же диске и через 7 дней удалится навсегда. До этого его можно вернуть здесь же, в «Коллекции».'))return;
+    t.disabled=true;t.textContent='Удаляю…';
+    try{const r=await fetch('/api/col_delete',{method:'POST',body:JSON.stringify({id:t.dataset.cdel})});const d=await r.json();
+      if(!r.ok)throw new Error(d.error||r.status);toast('Убрано в корзину');load()}
+    catch(err){t.disabled=false;t.textContent='Удалить';toast('Не получилось: '+err.message)}return}
+  if(t.dataset.crest){t.disabled=true;t.textContent='Возвращаю…';
+    try{const r=await fetch('/api/col_restore',{method:'POST',body:JSON.stringify({id:t.dataset.crest})});const d=await r.json();
+      if(!r.ok)throw new Error(d.error||r.status);toast('Фильм вернётся на место');load()}
+    catch(err){t.disabled=false;t.textContent='Вернуть';toast('Не получилось: '+err.message)}return}
   if(t.dataset.cancel){if(!confirm('Отменить и удалить скачанное?\n\nЗагрузка остановится, скачанная часть удалится. Ваши фильмы в медиатеке не тронутся.'))return;
     t.disabled=true;t.textContent='Отменяю…';
     try{const r=await fetch('/api/cancel',{method:'POST',body:JSON.stringify({hash:t.dataset.cancel})});const d=await r.json();
