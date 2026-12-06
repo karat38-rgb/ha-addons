@@ -338,6 +338,10 @@ def concert_audio(aud, title):
         tr = max(aud, key=lambda a: (audio_rank(a), a["atmos"], a["ch"], a["kbps"] or 0))
         return audio_rank(tr), tr, track_name(tr)
     r, nm = title_audio(title)
+    if not nm and re.search(r"remux|blu-?ray|bdmv|\bbd(?:-?25|-?50|-?66|-?100)\b|\buhd\b", title, re.I) and \
+            not re.search(r"rip\b", title, re.I):
+        # диск или ремукс: звук оригинального диска (решение Димы 06.12) — ранг не знаем, сравниваем только видео
+        nm = "звук с диска (обычно без потерь)"
     return r, None, nm
 
 
@@ -828,6 +832,12 @@ def enrich_seasons():
 
 def worker():
     load_concert_keys()
+    # 0.1.41–0.1.50: замена падала на подписи для шапки (ошибка 'name') — такие задачи вернуть в очередь
+    with LOCK, db() as c:
+        n = c.execute("""UPDATE replace_jobs SET state='wait', fails=0, msg='Скачано ✓ · повторяю перенос'
+                         WHERE msg LIKE '%''name''%' AND state IN ('error','wait')""").rowcount
+    if n:
+        log("замена: возвращено в очередь после ошибки 'name':", n)
     rescore_all()
     migrate_hidden_serials()
     fix_missing_years()
@@ -894,7 +904,7 @@ def release_view(r):
     if r["film_key"] in CONCERT_KEYS:
         ca, ctr, cnm = concert_audio(aud, r["title"] or "")
         if cnm:
-            badges.append(["accent" if ca >= 3 else "", cnm + ("" if ctr else " (по названию)")])
+            badges.append(["accent" if ca >= 3 else "", cnm + ("" if ctr or not ca else " (по названию)")])
     if fl["ru_atmos"]:
         top = [a for a in aud if is_ru(a) and voice_ok(a) and (a["dtsx"] or (a["raw"] == "truehd" and (a["atmos"] or a["ch"] >= 8)))]
         sure = any(a["lang"].split("-")[0] in ("rus", "ru") for a in top)     # язык указан в файле, а не угадан по названию
@@ -1450,8 +1460,8 @@ def replace_job(j, t, rel):
                 c.execute("UPDATE replace_jobs SET dest=? WHERE hash=?", (dest_loc + "|" + dest_dir, h))
         new_rels = []
         tr_pause_all()
-        STATUS["moving"] = "замена: переношу «%s» на компьютер" % t["name"][:40]
         try:
+            STATUS["moving"] = "замена: переношу «%s» на компьютер" % (rel["title"] or h).split(" / ")[0][:40]
             done = 0
             for f in todo:
                 name = f["name"].rsplit("/", 1)[-1] if single else f["name"]
@@ -2312,7 +2322,7 @@ def col_best(lib, wait=False):
         better = [w for w, ok in (("видео", bv > hv), ("звуку", ba > ha)) if ok]
         worse = [w for w, ok in (("видео", bv < hv), ("звуку", ba < ha)) if ok]
         short = re.sub(r", (?:RUS )?", " · ", release_label(b), count=1)
-        if conc and not b["ra"]:
+        if conc and not b["ra"] and "звук не указан" in short:
             short = short.replace(" · звук не указан", "") + " (звук не указан)"
         if better and not worse:
             vs, cls = "Есть лучше: " + short, "up"
