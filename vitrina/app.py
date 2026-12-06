@@ -304,6 +304,43 @@ def track_nice(a, fallback=""):
     return " · ".join(x for x in (VOICE_NAME[v] + (" " + st if st else ""), bs) if x)
 
 
+CONCERT_RE = re.compile(r"концерт|\bin concert\b|\bconcert\b|\blive (?:in|at|from|on)\b|\bunplugged\b|\bworld tour\b|"
+                        r"\bthe tour\b|\blive on tour\b|\bsymphonic\b", re.I)
+
+
+CONCERT_MOVIE_RE = re.compile(r"\bin concert\b|\blive (?:in|at|from|on)\b|\bunplugged\b|\bworld tour\b|концертн\w* (?:тур|фильм)", re.I)
+
+
+def is_concert(t):
+    """Концерт / музыкальный фильм: тип JacRed (тв-шоу, документальное) и слова «концерт», «Live in…» и т.п.;
+    у типа «кино» — только явные «Live in/at…», «in Concert» (фильм «Концерт» 2009 — не концерт)."""
+    types, title = set(t.get("types") or []), t.get("title") or ""
+    if types & {"tvshow", "documovie", "docuserial"}:
+        return bool(CONCERT_RE.search(title))
+    return "movie" in types and bool(CONCERT_MOVIE_RE.search(title))
+
+
+def title_audio(title):
+    """Звук по названию раздачи (у концертов JacRed часто без дорожек): 4 Atmos/DTS:X, 3 без потерь, 2 5.1."""
+    if re.search(r"atmos|dts[:\- ]?x\b|auro", title, re.I) and not re.search(r"dd\+|e-?ac-?3|ddp", title, re.I):
+        return 4, ("TrueHD Atmos" if re.search(r"atmos", title, re.I) else "DTS:X")
+    m = re.search(r"truehd|dts-?hd(?:[ .-]?ma)?|lpcm|\bpcm\b|flac", title, re.I)
+    if m:
+        return 3, {"t": "TrueHD", "d": "DTS-HD MA", "l": "LPCM", "p": "LPCM", "f": "FLAC"}[m.group(0)[0].lower()]
+    if re.search(r"\b(?:5|7)\.1\b|\bdts\b|\bac-?3\b|\bdd\b", title, re.I):
+        return 2, "5.1"
+    return 0, ""
+
+
+def concert_audio(aud, title):
+    """Лучшая дорожка концерта на любом языке: (ранг, дорожка или None, подпись)."""
+    if aud:
+        tr = max(aud, key=lambda a: (audio_rank(a), a["atmos"], a["ch"], a["kbps"] or 0))
+        return audio_rank(tr), tr, track_name(tr)
+    r, nm = title_audio(title)
+    return r, None, nm
+
+
 def classify(t, ff):
     """Признаки раздачи по названию, голосам и дорожкам."""
     title = t.get("title") or ""
@@ -326,6 +363,7 @@ def classify(t, ff):
                or bool(re.search(r"\bПМ\b|\bMVO\b|\| P\b|, P\b", title)),
         "en_atmos": any(a["raw"] == "truehd" and a["ch"] >= 8 and not is_ru(a) for a in aud),
         "aud": aud,
+        "concert": bool(t.get("concert")),
     }
     # одноголосые (АП/AVO/ЛО) сами по себе не годятся — нужен дубляж, многоголосый или русский lossless
     f["voiced"] = f["dub"] or f["mvo"] or f["ru_lossless"]
@@ -335,6 +373,12 @@ def classify(t, ff):
 def wanted(t, f, kind):
     q = t.get("quality") or 0
     size = t.get("size") or 0
+    if f.get("concert"):
+        # концерты: язык не важен; только хорошее качество — Remux/Blu-ray или крупный файл, не рипы
+        if re.search(r"hdcam|camrip|\bCAM\b|\bTS\b|dvd[59]?\b", t.get("title") or "", re.I):
+            return False
+        return q >= 1080 and not f["rip"] and (f["remux"] or bool(re.search(r"blu-?ray|bdmv|uhd", t.get("title") or "", re.I))
+                                              or size >= 15e9)
     if q < 1080 or not f["voiced"]:
         return False
     if re.search(r"\b3D\b|\bTS\b|camrip|\bCAM\b", t.get("title") or "", re.I):
@@ -449,6 +493,8 @@ def sync_once():
                 created = parse_dt(t.get("createTime"))
                 types = set(t.get("types") or [])
                 kind = "serial" if types & SERIAL_TYPES else "movie"
+                if is_concert(t):
+                    t["concert"], kind = True, "concert"
                 ff = t.get("ffprobe") or []
                 f = classify(t, ff)
                 if not wanted(t, f, kind):
@@ -483,6 +529,9 @@ def store(rows):
                        t.get("relased") or 0, now))
             # ремейк с тем же названием: карточка следует за свежей раздачей, TMDB ищем заново
             yr = t.get("relased") or 0
+            if kind == "concert":
+                c.execute("UPDATE films SET kind='concert' WHERE key=?", (key,))
+                CONCERT_KEYS.add(key)
             if kind == "movie" and yr and created >= now - OPT["lookback_days"] * 86400:
                 c.execute("""UPDATE films SET year=?, tmdb_done=0 WHERE key=? AND hidden=0
                              AND (year IS NULL OR year=0 OR abs(year-?)>1)""", (yr, key, yr))
@@ -699,10 +748,12 @@ def rescore_all():
             t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"),
                  "quality": r["quality"], "videotype": r["videotype"], "size": r["size"]}
             ff = compact_ff(json.loads(r["ffprobe"] or "[]"))
+            kind, fy = kinds.get(r["film_key"], ("movie", 0))
+            if kind == "concert":
+                t["concert"] = True
             fl = classify(t, ff)
             sc, why = release_score(t, fl)
             rv, ra = rank_tf(t, fl)
-            kind, fy = kinds.get(r["film_key"], ("movie", 0))
             c.execute("""UPDATE releases SET score=?, why=?, rv=?, ra=?, ffprobe=?,
                            seasons=COALESCE(seasons, ?), episodes=COALESCE(episodes, ?), year=COALESCE(year, ?) WHERE hash=?""",
                       (sc, json.dumps(why, ensure_ascii=False), rv, ra, json.dumps(ff, ensure_ascii=False),
@@ -776,6 +827,7 @@ def enrich_seasons():
 
 
 def worker():
+    load_concert_keys()
     rescore_all()
     migrate_hidden_serials()
     fix_missing_years()
@@ -783,6 +835,10 @@ def worker():
         # один раз проходим всю базу JacRed, чтобы знать лучшие раздачи за всё время
         state_set("cursor", filetime(datetime(2010, 1, 1, tzinfo=timezone.utc)))
         state_set("history", "1")
+    if state_get("concerts_hist") != "1":
+        # концерты раньше отсеивались (нет русской дорожки) — один раз проходим всю историю заново
+        state_set("cursor", filetime(datetime(2010, 1, 1, tzinfo=timezone.utc)))
+        state_set("concerts_hist", "1")
     while True:
         try:
             sync_once()
@@ -835,6 +891,10 @@ def release_view(r):
     rv_kinds = [k for k, rx in (("dub", r"\bДБ\b|\bDub\b"), ("mvo", r"\bПМ\b|\bMVO\b")) if re.search(rx, r["title"] or "")]
     rel_voice = rv_kinds[0] if len(rv_kinds) == 1 else ""
     badges = []
+    if r["film_key"] in CONCERT_KEYS:
+        ca, ctr, cnm = concert_audio(aud, r["title"] or "")
+        if cnm:
+            badges.append(["accent" if ca >= 3 else "", cnm + ("" if ctr else " (по названию)")])
     if fl["ru_atmos"]:
         top = [a for a in aud if is_ru(a) and voice_ok(a) and (a["dtsx"] or (a["raw"] == "truehd" and (a["atmos"] or a["ch"] >= 8)))]
         sure = any(a["lang"] in ("rus", "ru") for a in top)     # язык указан в файле, а не угадан по названию
@@ -920,6 +980,8 @@ def track_name(a):
 
 def rank_tf(t, fl):
     v = 10 * res_level(t.get("quality") or 0) + (2 if fl["dv"] else 1 if fl["hdr"] else 0) + (1 if fl["remux"] else 0)
+    if fl.get("concert"):
+        return v, concert_audio(fl["aud"], t.get("title") or "")[0]
     tr, _ = main_ru_track(fl["aud"], t.get("title") or "")
     # дорожки неизвестны — считаем скромно: дубляж/многоголосый как обычный многоканальный
     a = audio_rank(tr) if tr else (2 if fl["dub"] or fl["mvo"] else 0)
@@ -1020,12 +1082,26 @@ def rel_key(r):
     return quality_key(r) + (r["score"] or 0, 1 if (r["sid"] or 0) > 0 else 0, r["size"] or 0)
 
 
+CONCERT_KEYS = set()      # картины-концерты: звук по лучшей дорожке любого языка, без «RUS»
+
+
+def load_concert_keys():
+    with db() as c:
+        CONCERT_KEYS.clear()
+        CONCERT_KEYS.update(r[0] for r in c.execute("SELECT key FROM films WHERE kind='concert'"))
+
+
 def release_label(r):
-    """Коротко о качестве раздачи: «4K DV Remux, RUS Atmos/DTS:X»."""
+    """Коротко о качестве раздачи: «4K DV Remux, RUS Atmos/DTS:X» (у концертов — «4K DV Remux, TrueHD Atmos 7.1»)."""
     t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"), "quality": r["quality"],
          "videotype": r["videotype"], "size": r["size"]}
     fl = classify(t, json.loads(r["ffprobe"] or "[]"))
     v, a = release_rank(r)
+    vid = "%s%s%s" % ({3: "4K", 2: "1080p", 1: "720p"}.get(res_level(r["quality"] or 0), "SD"),
+                      " DV" if fl["dv"] else " HDR" if fl["hdr"] else "", " Remux" if fl["remux"] else "")
+    if r["film_key"] in CONCERT_KEYS:
+        nm = concert_audio(fl["aud"], r["title"] or "")[2]
+        return "%s, %s" % (vid, nm or "звук не указан")
     tr, kind = main_ru_track(fl["aud"], r["title"] or "")
     if tr:
         v = {"дубляж": "dub", "многоголосый": "mvo"}.get(kind, "")
@@ -2199,7 +2275,7 @@ def col_best(lib, wait=False):
     by_key = {col_key(x): x for x in lib}
     grp = {}      # ключ коллекции -> (главная запись, все записи картины)
     for g in SEARCH_IDX["rows"]:
-        if g["kind"] != "movie":
+        if g["kind"] not in ("movie", "concert"):
             continue
         for h in owned(dict(g["f"], year=g["year"]), L):
             k = col_key(h)
@@ -2218,11 +2294,14 @@ def col_best(lib, wait=False):
                 rels.setdefault(r["film_key"], []).append(r)
     now, out = time.time(), {}
     for k, (main, ks) in grp.items():
-        rs = [r for fk in ks for r in rels.get(fk, [])]
+        rs = [r for fk in set(ks) for r in rels.get(fk, [])]
         if not rs:
             continue
         x = by_key[k]
         hv, ha = x.get("v") or 0, x.get("a") or 0
+        conc = any(fk in CONCERT_KEYS for fk in ks)
+        # у концертов звук в раздаче часто не указан — тогда сравниваем только видео
+        release_rank = (lambda r: (r["rv"] or 0, (r["ra"] or ha) if conc else (r["ra"] or 0)))
         # сначала — раздача лучше вашей и ни в чём не хуже; нет такой — лучше хоть в чём-то; иначе — лучшая вообще
         up = [r for r in rs if release_rank(r)[0] >= hv and release_rank(r)[1] >= ha and release_rank(r) != (hv, ha)]
         mix = [r for r in rs if release_rank(r)[0] > hv or release_rank(r)[1] > ha]
@@ -2230,7 +2309,9 @@ def col_best(lib, wait=False):
         bv, ba = release_rank(b)
         better = [w for w, ok in (("видео", bv > hv), ("звуку", ba > ha)) if ok]
         worse = [w for w, ok in (("видео", bv < hv), ("звуку", ba < ha)) if ok]
-        short = release_label(b).replace(", RUS ", " · ")
+        short = re.sub(r", (?:RUS )?", " · ", release_label(b), count=1)
+        if conc and not b["ra"]:
+            short = short.replace(" · звук не указан", "") + " (звук не указан)"
         if better and not worse:
             vs, cls = "Есть лучше: " + short, "up"
         elif better:
@@ -3012,11 +3093,14 @@ def person_card(keys, kind, year, x, have, full=False):
             v["episodes"] = episodes_label(json.loads(r["episodes"] or "null"), 0)
         if have:
             rv_, ra_ = release_rank(r)
+            unk = r["film_key"] in CONCERT_KEYS and not ra_       # концерт без сведений о звуке
+            if unk:
+                ra_ = ha
             better = [w for w, ok in (("видео", rv_ > hv), ("звуку", ra_ > ha)) if ok]
             worse = [w for w, ok in (("видео", rv_ < hv), ("звуку", ra_ < ha)) if ok]
             v["vs"] = "Эта: %s — %s" % (release_label(r), "; ".join(
                 (["лучше вашей по " + " и ".join(better)] if better else []) +
-                (["хуже по " + " и ".join(worse)] if worse else [])) or "как ваша")
+                (["хуже по " + " и ".join(worse)] if worse else [])) or ("по видео как ваша" if unk else "как ваша"))
         views.append(v)
     sig = json.loads(best["seasons"] or "[]")
     lab = release_label(best)
