@@ -1128,8 +1128,28 @@ def release_label(r):
                                " DV" if fl["dv"] else " HDR" if fl["hdr"] else "", " Remux" if fl["remux"] else "", snd)
 
 
+TR_CACHE = {"ts": 0, "data": None}
+
+
 def torrents_status():
-    """Состояние торрентов в Transmission по хешу; None — Transmission не ответил."""
+    """Состояние торрентов для страницы: из копии, которую фоновый поток обновляет раз в 10 с.
+    Страница никогда не ждёт Transmission (когда роутер занят диском, он отвечает по 20+ с).
+    None — Transmission не отвечает дольше 3 минут."""
+    if time.time() - TR_CACHE["ts"] < 180:
+        return TR_CACHE["data"]
+    return None
+
+
+def tr_cache_worker():
+    while True:
+        d = torrents_status_now()
+        if d is not None:
+            TR_CACHE.update(ts=time.time(), data=d)
+        time.sleep(10)
+
+
+def torrents_status_now():
+    """Состояние торрентов в Transmission по хешу (запрос сейчас); None — Transmission не ответил."""
     try:
         res = transmission("torrent-get", {"fields": ["hashString", "percentDone", "rateDownload", "eta", "status",
                                                       "error", "errorString", "peersSendingToUs", "doneDate",
@@ -3083,6 +3103,8 @@ def downloads_view():
         added = r["downloaded_at"] or (t or {}).get("addedDate") or 0
         if ts is None:
             state, problem, done = "Transmission не отвечает", False, False
+        elif t is None and now - added < 120:
+            state, problem, done = "Добавляю в Transmission…", False, False
         else:
             state, problem, done = dl_state(t)
         rs_ = replace_status(r["hash"])
@@ -3958,6 +3980,8 @@ class H(BaseHTTPRequestHandler):
                         c.execute("INSERT OR REPLACE INTO replace_jobs(hash,film_key,old,mode,why,state,msg,created,updated) "
                                   "VALUES(?,?,?,?,?,'new','',?,?)", job + (time.time(), time.time()))
                 args = res.get("arguments") or {}
+                threading.Thread(target=lambda: TR_CACHE.update(ts=time.time(), data=torrents_status_now() or TR_CACHE["data"]),
+                                 daemon=True).start()
                 with LOCK, db() as c:
                     c.execute("UPDATE releases SET downloaded=1, downloaded_at=? WHERE hash=?", (time.time(), body["hash"]))
                 return self.send(200, {"ok": True, "duplicate": "torrent-duplicate" in args})
@@ -3994,7 +4018,7 @@ class H(BaseHTTPRequestHandler):
                     return self.send(404, {"error": "раздача не найдена"})
                 if jj and jj["state"] in ("copy", "done"):
                     return self.send(409, {"error": "замена уже идёт или сделана — отменять поздно"})
-                ts = torrents_status() or {}
+                ts = torrents_status_now() or {}     # для отмены — только свежие сведения
                 t = ts.get(h)
                 if t and (t.get("percentDone") or 0) >= 1:
                     return self.send(409, {"error": "уже скачано — отмена удалила бы готовый фильм"})
@@ -4342,8 +4366,13 @@ function colHTML(d){
     d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">${t.replaced?'Вернуть старую':'Вернуть'}</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить сейчас</button>`:''}</div></div>`).join(''):'';
   return tr+`<div class="colh">Мои фильмы · ${d.items.length} · ${gbs(d.total_gb)}</div>`+
     (d.items.length?d.items.map(x=>`${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом, старая не тронута: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · скачан '+x.dl:''}</div>${x.pair?`<div class="pw">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''}${x.after?' · вышла после вашей загрузки':''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
+let LOADING=0;
 async function load(){
   const L=document.getElementById('list');
+  if(LOADING&&Date.now()-LOADING<60000&&curTK===TK())return;   // прошлый запрос ещё идёт — не копим новые
+  LOADING=Date.now();
+  try{await load1(L)}finally{LOADING=0}}
+async function load1(L){
   if(curTK)savePos();
   const tk=TK(),first=curTK!==tk;curTK=tk;
   document.getElementById('kindrow').style.display=S.tab==='dl'?'none':'';
@@ -4352,13 +4381,14 @@ async function load(){
   document.getElementById('srt').style.display=S.tab==='snd'?'':'none';
   const html=COL()?colHTML:S.tab==='snd'?sndHTML:filmsHTML;
   if(first){if(DATA[tk]){L.innerHTML=html(DATA[tk].d);restorePos()}else{L.innerHTML='<div class="empty">Загрузка…</div>';window.scrollTo(0,0)}}
-  try{const r=await fetch(COL()?'/api/collection':S.tab==='snd'?`/api/sound?level=${S.lvl}&sort=${S.srt}&kind=${S.kind}`:`/api/films?tab=${S.tab}&kind=${S.kind}`);
-    const txt=await r.text();if(curTK!==tk)return;
+  const ac=new AbortController(),tmo=setTimeout(()=>ac.abort(),45000);
+  try{const r=await fetch(COL()?'/api/collection':S.tab==='snd'?`/api/sound?level=${S.lvl}&sort=${S.srt}&kind=${S.kind}`:`/api/films?tab=${S.tab}&kind=${S.kind}`,{signal:ac.signal});
+    const txt=await r.text();clearTimeout(tmo);if(curTK!==tk)return;
     const open=L.querySelector('.pcard:not([hidden])')||L.querySelector('.extra.open');
     if(!DATA[tk]||DATA[tk].t!==txt){if(DATA[tk]&&open){DATA[tk]={t:txt,d:JSON.parse(txt)};return status()}
       if(!first||DATA[tk])savePos();
       DATA[tk]={t:txt,d:JSON.parse(txt)};L.innerHTML=html(DATA[tk].d);restorePos()}
-  }catch(e){if(!DATA[tk])L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
+  }catch(e){clearTimeout(tmo);if(!DATA[tk]&&curTK===tk)L.innerHTML='<div class="empty">'+(e.name==='AbortError'?'Витрина долго не отвечает — повторю через 20 секунд':'Нет связи с витриной')+'</div>'}
   status()}
 async function status(){try{const s=await (await fetch('/api/status')).json();
   document.getElementById('st').innerHTML=(s.syncing?'обновляю…':s.last_sync?('обновлено '+new Date(s.last_sync*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})):'')+
@@ -4458,6 +4488,7 @@ def main():
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=episodes_worker, daemon=True).start()
     threading.Thread(target=replace_worker, daemon=True).start()
+    threading.Thread(target=tr_cache_worker, daemon=True).start()
     threading.Thread(target=fv_warm, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
