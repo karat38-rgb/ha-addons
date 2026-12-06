@@ -1442,6 +1442,24 @@ LANG_PREP = {"en": "английском", "fr": "французском", "de":
              "ja": "японском", "ko": "корейском", "zh": "китайском", "uk": "украинском", "hi": "хинди", "te": "телугу"}
 
 
+STUDIO_GENERIC = set("""дублированный дублированная дубляж дублирование dublyazh dub license licence лицензия лицензионный
+cee eur kbps studio studios студия video видео int film films фильм movie pictures records production канал kanal ac
+ненормативная лексика mvo rus russian русский многоголосый профессиональный""".split())
+
+
+def studio_words(st):
+    """Значимые слова названия студии: «Kbps Дублированный CEE» → [], «CEE / Мост Видео» → ["мост"]."""
+    ws = re.findall(r"[a-zа-я0-9]+", (st or "").lower().replace("ё", "е"))
+    out = []
+    for w in ws:
+        if len(w) < 2 or w.isdigit() or w in STUDIO_GENERIC:
+            continue
+        if re.fullmatch(r"[a-z]+b", w) and w[:-1] in STUDIO_GENERIC:     # «StudioB» — хвост от склейки подписи
+            continue
+        out.append(w)
+    return out
+
+
 def item_ff(x):
     """Дорожки копии из медиатеки: из описи файла или из раздачи, с которой файл совпал по размеру."""
     if x.get("ff"):
@@ -1488,7 +1506,9 @@ def voices_of(ff, rel_title=""):
         st = track_studio(a["title"], v)
         names[st.lower().replace("ё", "е")] = st
         voices.add((v, st.lower().replace("ё", "е")))
-    return {"voices": voices, "authors": authors, "langs": langs, "unsigned": unsigned, "n": len(aud), "names": names}
+    text = " ".join([a["title"] or "" for a in aud] + [rel_title or ""]).lower().replace("ё", "е")
+    return {"voices": voices, "authors": authors, "langs": langs, "unsigned": unsigned, "n": len(aud), "names": names,
+            "text": text}
 
 
 def replace_plan(olds, rel):
@@ -1497,7 +1517,6 @@ def replace_plan(olds, rel):
     if not audio_tracks(new_ff):
         return "side", "дорожки новой раздачи неизвестны — проверить, что в ней есть все ваши переводы, нельзя"
     nv = voices_of(new_ff, rel["title"])
-    nst = [st for _, st in nv["voices"] if st]
     for o in olds:
         ff, trel = item_ff(o)
         ov = voices_of(ff, trel)
@@ -1508,7 +1527,8 @@ def replace_plan(olds, rel):
         for v, st in sorted(ov["voices"]):
             if v not in {k for k, _ in nv["voices"]}:
                 return "side", "в вашей копии есть %s, в новой его нет" % VOICE_NAME[v]
-            if st and not any(st in x or x in st for x in nst):
+            ws = studio_words(ov["names"].get(st, st))
+            if ws and not any(w in nv["text"] or (re.fullmatch(r"[a-z]{3,}b", w) and w[:-1] in nv["text"]) for w in ws):
                 return "side", "в вашей копии есть %s «%s», в новой его нет" % (VOICE_NAME[v], ov["names"].get(st, st))
         for au in sorted(ov["authors"]):
             if au not in nv["authors"]:
@@ -3660,7 +3680,7 @@ class H(BaseHTTPRequestHandler):
                 except Exception as e:
                     out["free_gb"] = str(e)
                 with db() as c:
-                    out["jobs"] = [dict(x) for x in c.execute("SELECT hash,state,msg,dest,updated FROM replace_jobs ORDER BY created DESC LIMIT 10")]
+                    out["jobs"] = [dict(x) for x in c.execute("SELECT hash,film_key,state,msg,dest,mode,why,updated FROM replace_jobs ORDER BY created DESC LIMIT 30")]
                     out["offload"] = [dict(x) for x in c.execute("SELECT * FROM offload_log ORDER BY id DESC LIMIT 20")]
                     out["trash"] = [{k: (json.loads(x["item"]).get("title") if k == "item" else x[k]) for k in x.keys()}
                                     for x in c.execute("SELECT * FROM trash ORDER BY id DESC LIMIT 20")]
