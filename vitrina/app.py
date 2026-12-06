@@ -1201,7 +1201,8 @@ def episodes_worker():
 # ---------------------------------------------------------------- замена копии в медиатеке
 # «Заменить»: новая версия качается на роутер; когда готова — переносится на место старой копии
 # (на компьютер — по сети, рядом с постером и описанием), размер сверяется, и только потом старая удаляется.
-# Ночью (23:00–7:30 МСК) компьютер не будим и на нём ничего не делаем — он в детской.
+# Ночью (23:00–8:00 МСК) компьютер не будим и на нём ничего не делаем — он в детской.
+# Днём компьютер только будим (никогда не выключаем и не усыпляем): за ним могут работать дочь или жена.
 PC_IP, PC_MAC = "192.168.1.142", "f4:b5:20:29:eb:31"
 LOCS = {"pc:Films1": ("192.168.1.142", "Films1", ""),
         "pc:1 5Gb": ("192.168.1.142", "1 5Gb", ""),
@@ -1218,7 +1219,47 @@ SMB_LOCK = threading.Lock()
 def is_night(now=None):
     n = now or datetime.now(MSK)
     m = n.hour * 60 + n.minute
-    return m >= 23 * 60 or m < 7 * 60 + 30
+    return m >= 23 * 60 or m < 8 * 60
+
+
+PC_SPEED_DEFAULT = 110e6        # байт/с роутер -> компьютер (замер 05–06.12); уточняется по каждой копии
+PC_MARGIN = 600                 # запас 10 минут
+
+
+def pc_time_left(now=None):
+    """Сколько секунд осталось до 23:00 (ночью — 0)."""
+    n = now or datetime.now(MSK)
+    if is_night(n):
+        return 0
+    return (n.replace(hour=23, minute=0, second=0, microsecond=0) - n).total_seconds()
+
+
+def pc_need(nbytes):
+    """Сколько секунд займёт работа с компьютером: перенос nbytes по реальной скорости + 10 минут запаса."""
+    sp = float(state_get("pc_speed", "0") or 0) or PC_SPEED_DEFAULT
+    return nbytes / sp + PC_MARGIN
+
+
+def pc_fits(nbytes, now=None):
+    """Успеем ли до 23:00. Не успеваем — компьютер не будим и не начинаем, всё откладывается на 8:00."""
+    return pc_need(nbytes) <= pc_time_left(now)
+
+
+def pc_may_wake(now=None):
+    """Компьютер выключил человек после того, как его разбудила Витрина, — до конца дня больше не будим."""
+    n = now or datetime.now(MSK)
+    off = float(state_get("pc_user_off", "0") or 0)
+    day_start = n.replace(hour=8, minute=0, second=0, microsecond=0).timestamp()
+    return off < day_start
+
+
+def pc_lost(what):
+    """Сбой посреди работы с компьютером: если он пропал из сети — значит, его выключили. Запоминаем."""
+    if not pc_online():
+        state_set("pc_user_off", time.time())
+        log("компьютер пропал из сети во время «%s» — похоже, его выключили; сегодня больше не бужу" % what)
+        return True
+    return False
 
 
 def pc_online():
@@ -1411,6 +1452,7 @@ def copy_file(src, dst, size, h, done_before, total):
             q.put(b"")
     threading.Thread(target=reader, daemon=True).start()
     n = 0
+    t0 = time.time()
     try:
         with sc.open_file(part, "wb", buffering=0) as w:
             while True:
@@ -1431,6 +1473,10 @@ def copy_file(src, dst, size, h, done_before, total):
         sc.remove(part)
         raise RuntimeError("размер копии не совпал")
     sc.rename(part, dst)
+    if size >= 2**30:               # реальная скорость — для расчёта «успеем ли до 23:00»
+        sp = size / max(time.time() - t0, 1)
+        old = float(state_get("pc_speed", "0") or 0)
+        state_set("pc_speed", round(sp if not old else old * 0.5 + sp * 0.5))
 
 
 # ---- безопасная замена (решение Димы 06.12, вариант «в»): перед заменой сравниваем дорожки.
@@ -2145,9 +2191,17 @@ def replace_tick():
         olds = json.loads(j["old"])
         if any(o["loc"].startswith("pc:") for o in olds):
             if is_night():
-                upd("wait", "Скачано ✓ · замена утром после 7:30 (ночью компьютер не включаю)")
+                upd("wait", "Скачано ✓ · перенос утром после 8:00 (ночью компьютер не включаю)")
+                continue
+            nbytes = sum(f["length"] for f in t.get("files") or [])
+            if not pc_fits(nbytes):
+                upd("wait", "Скачано ✓ · до 23:00 не успеть перенести (~%d мин) — перенесу утром после 8:00"
+                    % (pc_need(nbytes) // 60))
                 continue
             if not pc_online():
+                if not pc_may_wake():
+                    upd("wait", "Скачано ✓ · компьютер сегодня выключили — перенесу завтра после 8:00")
+                    continue
                 if now - (j["woke"] or 0) > 600:
                     try:
                         wake_pc()
@@ -2171,6 +2225,10 @@ def replace_tick():
             traceback.print_exc()
             smb_drop(PC_IP)
             smb_drop(LOCS["router:download"][0])
+            if pc_lost("замена"):        # компьютер выключили — это не сбой замены, попытку не считаем
+                upd("wait", "Скачано ✓ · компьютер выключили во время переноса — перенесу завтра после 8:00",
+                    fails=j["fails"] or 0)
+                continue
             if fails >= 3:
                 upd("error", "Замена не удалась: %s. Старая копия не тронута" % e, fails=fails)
             else:
@@ -2277,7 +2335,14 @@ def offload_tick():
     if not cands:
         STATUS["moving"] = "на роутере мало места, а переносить нечего"
         return
+    cands = [c for c in cands if pc_fits(sum(f["length"] for f in c[2].get("files") or []))]
+    if not cands:
+        STATUS["moving"] = "на роутере мало места — перенос на компьютер утром (до 23:00 не успеть)"
+        return
     if not pc_online():
+        if not pc_may_wake():
+            STATUS["moving"] = "на роутере мало места — компьютер сегодня выключили, перенос завтра после 8:00"
+            return
         if now - float(state_get("offload_woke", "0")) > 600:
             STATUS["moving"] = "на роутере мало места — включаю компьютер, чтобы перенести фильмы"
             state_set("offload_woke", now)
@@ -2286,11 +2351,14 @@ def offload_tick():
     for upd_, lc, t in cands:
         if free >= OFFLOAD_TARGET:
             break
+        if not pc_fits(sum(f["length"] for f in t.get("files") or [])):
+            break
         try:
             free += offload_one(t, upd_, lc)
         except Exception as e:
             STATUS["moving"] = "уборка роутера: %s" % e
             log("уборка роутера: «%s»: %s" % (t["name"], e))
+            pc_lost("уборка роутера")
             traceback.print_exc()
             smb_drop(PC_IP)
             smb_drop(LOCS["router:download"][0])
@@ -2343,7 +2411,7 @@ def replace_worker():
 # ---------------------------------------------------------------- «Коллекция»: удаление своих фильмов
 # Удалённый фильм сначала уходит в «Корзину» на том же диске (папка «.Корзина Витрины» в корне общей папки,
 # видеофайлы с припиской .deleted — Zidoo их не видит). Через 7 дней удаляется навсегда; до этого — «Вернуть».
-# Компьютер ночью (23:00–7:30) не трогаем и не будим; днём, если спит, — будим, как при замене.
+# Компьютер ночью (23:00–8:00) не трогаем и не будим; днём, если спит, — будим, как при замене.
 TRASH_DIR = ".Корзина Витрины"
 TRASH_DAYS = 7
 WHERE = {"pc:Films1": "Компьютер · Films1", "pc:1 5Gb": "Компьютер · 1 5Gb",
@@ -2557,11 +2625,11 @@ def collection_view():
     for t in tr:
         x = json.loads(t["item"])
         st = {"pending": "удаляю…" if not (t["loc"].startswith("pc:") and is_night()) else
-              "удалю утром (ночью компьютер не трогаю)",
+              "удалю утром после 8:00 (ночью компьютер не трогаю)",
               "restore": "возвращаю…", "error": "не получилось: %s" % (t["msg"] or "")}.get(t["state"])
         if t["state"] == "trash" and t["moved"] < 1000:
             st = "удаляю навсегда…" if not (t["loc"].startswith("pc:") and is_night()) else \
-                "удалю навсегда утром (ночью компьютер не трогаю)"
+                "удалю навсегда утром после 8:00 (ночью компьютер не трогаю)"
         elif t["state"] == "trash":
             left = max(0, int((t["moved"] + (t["days"] or TRASH_DAYS) * 86400 - now) // 86400) + 1)
             st = "в корзине · удалится навсегда через %d дн." % left
@@ -2788,10 +2856,11 @@ def trash_tick():
             continue
         loc = t["loc"]
         if loc.startswith("pc:"):
-            if is_night():
+            if is_night() or not pc_fits(0):        # переносы внутри диска быстрые — нужен лишь запас 10 мин до 23:00
                 continue
             if not pc_online():
-                if (t["state"] != "trash" or t["moved"] < 1000) and now - float(state_get("trash_woke", "0")) > 600:
+                if (t["state"] != "trash" or t["moved"] < 1000) and pc_may_wake() \
+                        and now - float(state_get("trash_woke", "0")) > 600:
                     state_set("trash_woke", now)
                     try:
                         wake_pc()
@@ -4206,7 +4275,7 @@ document.addEventListener('click',async e=>{
       const msg=p.mode==='replace'
         ?'Заменить вашу копию на эту версию?\n\nСейчас у вас: '+repl+'\n\nВыбрано: ЗАМЕНА. Почему: '+p.why+'.\n\nНовая версия скачается и встанет на место старой. Старая уйдёт в «Корзину» на 30 дней — до этого её можно вернуть в «Коллекции» кнопкой «Вернуть старую».'
         :'Скачать эту версию?\n\nСейчас у вас: '+repl+'\n\nВыбрано: СКАЧАТЬ РЯДОМ, старую не трогать. Почему: '+p.why+'.\n\nПосле скачивания в «Коллекции» будут обе копии и кнопки «Оставить новую» / «Оставить старую» / «Оставить обе». Без вашего выбора ничего не удалится.';
-      if(!confirm(msg+'\n\nНочью (23:00–7:30) компьютер не включаю — перенос будет утром.'))return}
+      if(!confirm(msg+'\n\nНочью (23:00–8:00) компьютер не включаю. Если до 23:00 перенос не успеть — он будет утром после 8:00. Днём компьютер только включаю, никогда не выключаю.'))return}
     t.disabled=true;t.textContent='Отправляю…';
     try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({hash:t.dataset.dl,replace:!!repl,col:t.dataset.col||''})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено. Ход загрузки — во вкладке «Загрузки»');
