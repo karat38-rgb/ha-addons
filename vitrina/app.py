@@ -2105,6 +2105,45 @@ def downloads_view():
 
 
 FV_CACHE = {}
+FV_BUSY = set()
+
+
+def fv_build(ck):
+    t0 = time.time()
+    data = json.dumps(films_view(*ck), ensure_ascii=False).encode()
+    FV_CACHE[ck] = (time.time(), data)
+    if time.time() - t0 > 0.7:
+        log("медленно: лента %s/%s собрана за %.1f с (%d КБ)" % (ck[0], ck[1], time.time() - t0, len(data) // 1024))
+    return data
+
+
+def fv_refresh(ck):
+    if ck in FV_BUSY:
+        return
+    FV_BUSY.add(ck)
+
+    def run():
+        try:
+            fv_build(ck)
+        except Exception:
+            log("лента:", traceback.format_exc())
+        finally:
+            FV_BUSY.discard(ck)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def fv_warm():
+    """Главные ленты держим собранными: открываются сразу."""
+    time.sleep(60)
+    while True:
+        for ck in (("top", "movie"), ("week", "movie"), ("month", "movie"), ("top", "serial"), ("week", "serial")):
+            hit = FV_CACHE.get(ck)
+            if not hit or time.time() - hit[0] > 240:
+                try:
+                    fv_build(ck)
+                except Exception:
+                    log("лента:", traceback.format_exc())
+        time.sleep(60)
 
 
 def films_view(tab, kind):
@@ -2704,16 +2743,13 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/films":
                 if qs.get("tab") == "dl":
                     return self.send(200, downloads_view())
-                t0 = time.time()
                 ck = (qs.get("tab", "week"), qs.get("kind", "movie"))
                 hit = FV_CACHE.get(ck)
-                if hit and time.time() - hit[0] < 90:
-                    return self.send(200, hit[1])
-                data = json.dumps(films_view(*ck), ensure_ascii=False).encode()
-                FV_CACHE[ck] = (time.time(), data)
-                if time.time() - t0 > 0.7:
-                    log("медленно: лента %s/%s собрана за %.1f с (%d КБ)" % (ck[0], ck[1], time.time() - t0, len(data) // 1024))
-                return self.send(200, data, "application/json; charset=utf-8")
+                if hit:
+                    if time.time() - hit[0] > 90:
+                        fv_refresh(ck)              # отдаём сразу, свежую собираем в фоне
+                    return self.send(200, hit[1], "application/json; charset=utf-8")
+                return self.send(200, fv_build(ck), "application/json; charset=utf-8")
             if u.path == "/api/sound":
                 return self.send(200, sound_view(qs.get("level") or "4", qs.get("sort", "rating"), qs.get("kind", "movie")))
             if u.path == "/api/card":
@@ -3187,6 +3223,7 @@ def main():
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=episodes_worker, daemon=True).start()
     threading.Thread(target=replace_worker, daemon=True).start()
+    threading.Thread(target=fv_warm, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
 
