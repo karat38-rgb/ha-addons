@@ -3662,6 +3662,8 @@ class H(BaseHTTPRequestHandler):
                 with db() as c:
                     out["jobs"] = [dict(x) for x in c.execute("SELECT hash,state,msg,dest,updated FROM replace_jobs ORDER BY created DESC LIMIT 10")]
                     out["offload"] = [dict(x) for x in c.execute("SELECT * FROM offload_log ORDER BY id DESC LIMIT 20")]
+                    out["trash"] = [{k: (json.loads(x["item"]).get("title") if k == "item" else x[k]) for k in x.keys()}
+                                    for x in c.execute("SELECT * FROM trash ORDER BY id DESC LIMIT 20")]
                 out["moving"] = STATUS["moving"]
                 return self.send(200, out)
             if u.path == "/api/search":
