@@ -1544,7 +1544,9 @@ def replace_job(j, t, rel):
     lib.append({"tmdb": f["tmdb_id"] if f and f["tmdb_kind"] == "movie" else main.get("tmdb"),
                 "title": main.get("title") or (f["name"] if f else ""), "orig": main.get("orig") or (f["orig"] if f else ""),
                 "year": main.get("year") or (f["year"] if f else None), "v": v, "a": a, "label": release_label(rel),
-                "gb": round((rel["size"] or 0) / 2**30, 1), "path": new_video, "loc": new_loc})
+                "gb": round((rel["size"] or 0) / 2**30, 1), "path": new_video, "loc": new_loc,
+                # дорожки новой копии — это дорожки раздачи (для карточки «Коллекции»)
+                "ff": json.loads(rel["ffprobe"] or "[]"), "tsrc": "раздача", "trel": rel["title"]})
     state_set("library", json.dumps(lib, ensure_ascii=False))
     # Zidoo: новая копия встаёт на место старой — с её датой добавления (не «новинкой» в начале списка)
     for o in olds:
@@ -2342,6 +2344,28 @@ def col_card(cid):
     if not d:
         return {"error": "Раздач этого фильма на трекерах нет"}
     d["col"] = cid
+    sz = (x.get("gb") or 0) * 2**30
+    # ваши дорожки: из самого файла (опись) или из раздачи, с которой файл совпал по размеру
+    if not x.get("ff") and sz:
+        with db() as c:
+            q = ",".join("?" * len(e["keys"]))
+            for r in c.execute("SELECT title, size, ffprobe FROM releases WHERE film_key IN (%s)" % q, e["keys"]):
+                if abs((r["size"] or 0) - sz) <= max(0.15 * 2**30, sz * 0.003) and len(r["ffprobe"] or "") > 2:
+                    x = dict(x, ff=json.loads(r["ffprobe"]), tsrc="раздача", trel=r["title"])
+                    break
+    if x.get("ff"):
+        aud = audio_tracks(x["ff"])
+        trel = x.get("trel") or ""
+        rvk = [k for k, rx in (("dub", r"\bДБ\b|\bDub\b"), ("mvo", r"\bПМ\b|\bMVO\b")) if re.search(rx, trel)]
+        rel_voice = rvk[0] if len(rvk) == 1 else ""
+        aud.sort(key=lambda a: (not (is_ru(a) and voice_ok(a)), not is_ru(a), -(a["ch"] or 0)))
+        d["have_audio"] = [{"ru": is_ru(a) and voice_ok(a), "codec": a["codec"], "ch": a["chl"], "kbps": a["kbps"],
+                            "title": a["title"], "lang": a["lang"],
+                            "nice": track_nice(a, rel_voice if is_ru(a) else "") if is_ru(a) else ""} for a in aud]
+        d["have_src"] = ("Дорожки — по раздаче, с которой ваш файл совпал по размеру" if x.get("tsrc") == "раздача"
+                         else "Дорожки — из самого файла") + \
+            ((". Раздача: «%s»" if x.get("tsrc") == "раздача" else ". По размеру совпадает с раздачей «%s»") % trel if trel else "") + \
+            (". В файле язык и перевод не подписаны" if aud and not any(a["lang"] or a["title"] for a in aud) else "")
     d["have"] = ["%s · %s ГБ · %s" % (x.get("label") or "", x.get("gb"), WHERE.get(x.get("loc"), x.get("loc") or ""))]
     sz = (x.get("gb") or 0) * 2**30
     hs = [v["hash"] for v in d["releases"]]
@@ -3687,6 +3711,8 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .crow .ct .sub{font-size:12px}
 .crow.trash{opacity:.85}
 .crow[data-cid]{cursor:pointer}
+.hvaud{margin:6px 0 4px;padding:8px 10px;border-radius:10px;background:rgba(111,208,140,.07)}
+.hvaud .hvt{font-size:12px;font-weight:600;color:#8fd19e;margin-bottom:4px}.hvaud .hvs{font-size:11.5px;color:#8a909a;margin-top:4px}
 .cbadge{display:inline-block;margin-top:4px;font-size:12px;line-height:1.3;padding:2px 7px;border-radius:6px;background:#2a2d35;color:#9aa0aa}
 .cbadge.up{background:rgba(111,208,140,.15);color:#6fd08c}.cbadge.mix{background:rgba(232,163,61,.14);color:#e8a33d}
 .cbtns{display:flex;flex-direction:column;gap:6px;flex:none}
@@ -3875,6 +3901,7 @@ function card(f){
    ${f.dl?`<div class="dlst ${f.dl.done?'ok':f.dl.problem?'bad':''}">${esc(f.dl.state)}</div>${f.dl.cancel?`<button class="btn cancel" data-cancel="${f.dl.hash}">Отменить загрузку</button>`:''}${f.dl.problem&&f.releases.length>1?'<div class="sub">Ниже — другие раздачи, можно взять вместо этой</div>':''}`:''}
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
    ${f.have&&f.have.length?`<div class="have">${f.col?'У вас':'У вас есть'}: ${esc(f.have.join('; '))}</div>`:''}
+   ${f.have_audio?`<div class="hvaud"><div class="hvt">Ваши дорожки</div>${audio(f.have_audio)}${f.have_src?`<div class="hvs">${esc(f.have_src)}</div>`:''}</div>`:''}
    ${f.overview?`<div class="ovw" onclick="this.classList.toggle('full')">${esc(f.overview)}</div>`:''}</div></div>
    ${people(f.people)}
    ${rel(f,best)}
