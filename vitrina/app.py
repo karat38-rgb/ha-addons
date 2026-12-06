@@ -97,10 +97,12 @@ def init_db():
                 c.execute("ALTER TABLE releases ADD COLUMN " + col)
             except sqlite3.OperationalError:
                 pass
-        try:
-            c.execute("ALTER TABLE replace_jobs ADD COLUMN dest TEXT")
-        except sqlite3.OperationalError:
-            pass
+        for tbl, col in (("replace_jobs", "dest TEXT"), ("replace_jobs", "mode TEXT"), ("replace_jobs", "why TEXT"),
+                         ("trash", "days INT")):
+            try:
+                c.execute("ALTER TABLE %s ADD COLUMN %s" % (tbl, col))
+            except sqlite3.OperationalError:
+                pass
         for tbl in ("films", "tv_seasons"):
             try:
                 c.execute("ALTER TABLE %s ADD COLUMN trailer TEXT" % tbl)
@@ -1292,8 +1294,12 @@ def sidecars(loc, d, base):
         names = smb(LOCS[loc][0]).listdir(unc(loc, d))
     except OSError:
         return []
+    # «Alpha-poster.jpg» — постер «Alpha.mkv», но «Alpha.2160p-poster.jpg» — постер соседнего «Alpha.2160p.mkv»
+    longer = [os.path.splitext(nm)[0] for nm in names if nm.lower().endswith(VIDEO_EXT)]
+    longer = [vb for vb in longer if len(vb) > len(base) and vb.startswith(base)]
     return [nm for nm in names if nm.startswith(base) and len(nm) > len(base) and nm[len(base)] in "-."
-            and not nm.lower().endswith(VIDEO_EXT)]
+            and not nm.lower().endswith(VIDEO_EXT) and not nm.lower().endswith(".deleted")
+            and not any(nm.startswith(vb) and len(nm) > len(vb) and nm[len(vb)] in "-." for vb in longer)]
 
 
 def move_small(src_loc, src_rel, dst_loc, dst_rel):
@@ -1427,6 +1433,93 @@ def copy_file(src, dst, size, h, done_before, total):
     sc.rename(part, dst)
 
 
+# ---- безопасная замена (решение Димы 06.12, вариант «в»): перед заменой сравниваем дорожки.
+# В новой есть всё, что было в старой, — замена, старая в «Корзину» на 30 дней («Вернуть старую»).
+# В старой есть перевод/студия, которых нет в новой, или её дорожки не подписаны — новая качается РЯДОМ,
+# в «Коллекции» обе копии и выбор «Оставить новую / старую / обе». Без выбора Димы ничего не удаляется.
+REPLACE_TRASH_DAYS, PAIR_WAIT_DAYS = 30, 14
+LANG_PREP = {"en": "английском", "fr": "французском", "de": "немецком", "it": "итальянском", "es": "испанском",
+             "ja": "японском", "ko": "корейском", "zh": "китайском", "uk": "украинском", "hi": "хинди", "te": "телугу"}
+
+
+def item_ff(x):
+    """Дорожки копии из медиатеки: из описи файла или из раздачи, с которой файл совпал по размеру."""
+    if x.get("ff"):
+        return x["ff"], x.get("trel") or ""
+    sz = (x.get("gb") or 0) * 2**30
+    if not sz:
+        return [], ""
+    keys = []
+    if x.get("tmdb"):
+        with db() as c:
+            keys = [r[0] for r in c.execute("SELECT key FROM films WHERE tmdb_kind='movie' AND tmdb_id=?", (x["tmdb"],))]
+    if not keys:
+        return [], ""
+    with db() as c:
+        for r in c.execute("SELECT title, size, ffprobe FROM releases WHERE film_key IN (%s)" % ",".join("?" * len(keys)),
+                           keys):
+            if abs((r["size"] or 0) - sz) <= max(0.15 * 2**30, sz * 0.003) and len(r["ffprobe"] or "") > 2:
+                return json.loads(r["ffprobe"]), r["title"]
+    return [], ""
+
+
+def voices_of(ff, rel_title=""):
+    """Что за переводы в копии: {(вид, студия)}, имена авторов, языки, есть ли неподписанные дорожки."""
+    aud = audio_tracks(ff)
+    rvk = [k for k, rx in (("dub", r"\bДБ\b|\bDub\b"), ("mvo", r"\bПМ\b|\bMVO\b")) if re.search(rx, rel_title or "")]
+    rel_voice = rvk[0] if len(rvk) == 1 else ""
+    voices, authors, langs, unsigned, names = set(), set(), set(), 0, {}
+    for a in aud:
+        if not a["lang"] and not a["title"]:
+            unsigned += 1
+            continue
+        for m in AUTHOR_RE.finditer(a["title"] or ""):
+            authors.add(m.group(0).lower().replace("ё", "е")[:6])
+        if not is_ru(a):
+            if a["lang"] and a["lang"] not in ("und", "unk", "mul", "zxx"):
+                langs.add(a["lang"].split("-")[0][:2])
+            continue
+        if not voice_ok(a):
+            continue
+        v = track_voice(a["title"]) or rel_voice
+        if not v:
+            unsigned += 1          # русская, но какой перевод — не подписано
+            continue
+        st = track_studio(a["title"], v)
+        names[st.lower().replace("ё", "е")] = st
+        voices.add((v, st.lower().replace("ё", "е")))
+    return {"voices": voices, "authors": authors, "langs": langs, "unsigned": unsigned, "n": len(aud), "names": names}
+
+
+def replace_plan(olds, rel):
+    """('replace' | 'side', почему) — заменить старую копию или скачать новую рядом."""
+    new_ff = json.loads(rel["ffprobe"] or "[]") if rel else []
+    if not audio_tracks(new_ff):
+        return "side", "дорожки новой раздачи неизвестны — проверить, что в ней есть все ваши переводы, нельзя"
+    nv = voices_of(new_ff, rel["title"])
+    nst = [st for _, st in nv["voices"] if st]
+    for o in olds:
+        ff, trel = item_ff(o)
+        ov = voices_of(ff, trel)
+        if not ov["n"]:
+            return "side", "дорожки вашей копии неизвестны — проверить, что в новой есть все её переводы, нельзя"
+        if ov["unsigned"]:
+            return "side", "дорожки вашей копии не подписаны — не понять, какой в ней перевод"
+        for v, st in sorted(ov["voices"]):
+            if v not in {k for k, _ in nv["voices"]}:
+                return "side", "в вашей копии есть %s, в новой его нет" % VOICE_NAME[v]
+            if st and not any(st in x or x in st for x in nst):
+                return "side", "в вашей копии есть %s «%s», в новой его нет" % (VOICE_NAME[v], ov["names"].get(st, st))
+        for au in sorted(ov["authors"]):
+            if au not in nv["authors"]:
+                return "side", "в вашей копии есть авторский перевод (%s…), в новой его нет" % au.capitalize()
+        for lg in sorted(ov["langs"]):
+            if lg not in nv["langs"] and lg != "ru":
+                return "side", "в вашей копии есть дорожка на %s, в новой её нет" % LANG_PREP.get(lg, "языке «%s»" % lg)
+    have = ", ".join(sorted({(VOICE_NAME[v] + (" " + nv["names"].get(st, st) if st else "")) for v, st in nv["voices"]})) or "все дорожки"
+    return "replace", "в новой есть всё, что было в вашей копии (%s)" % have
+
+
 def replace_job(j, t, rel):
     h = j["hash"]
     olds = json.loads(j["old"])
@@ -1440,6 +1533,11 @@ def replace_job(j, t, rel):
     single = len(vids) == 1 and len(files) <= 6
     srv_r = LOCS["router:download"][0]
     sc = smb(srv_r)
+    mode, why = j["mode"], j["why"]
+    if mode not in ("replace", "side"):          # задачи, поставленные до 0.1.52
+        mode, why = replace_plan(olds, rel)
+        with LOCK, db() as c:
+            c.execute("UPDATE replace_jobs SET mode=?, why=? WHERE hash=?", (mode, why, h))
     old_rel, _ = unit_of(main["path"])
     old_dir = old_rel.rsplit("/", 1)[0] if "/" in old_rel else ""
     old_base = os.path.splitext(old_rel.rsplit("/", 1)[-1])[0]
@@ -1450,21 +1548,35 @@ def replace_job(j, t, rel):
         total = sum(f["length"] for f in todo)
         sc_pc = smb(PC_IP)
         # куда: в папку старой копии; не влезает — на следующий диск по очереди (выбор запоминаем для повторов)
+        top = (vids[0]["name"].rsplit("/", 1)[-1] if single else files[0]["name"].split("/")[0]) if (vids or files) else ""
         if j["dest"]:
-            dest_loc, _, dest_dir = j["dest"].partition("|")
+            dest_loc, dest_dir, alt = (j["dest"].split("|") + ["", ""])[:3]
         else:
-            dest_loc, dest_dir = main["loc"], old_dir
+            dest_loc, dest_dir, alt = main["loc"], old_dir, ""
             if disk_free(dest_loc) < total + MARGIN:
                 dest_loc, dest_dir = pick_disk(total), ""
+            # имя новой совпало с уже лежащим там файлом/папкой (например, со старой копией) — не затираем: «… (новая)»
+            try:
+                smb(PC_IP).stat(unc(dest_loc, (dest_dir + "/" if dest_dir else "") + top))
+                b, e = (os.path.splitext(top) if single else (top, ""))
+                alt = b + " (новая)" + e
+            except OSError:
+                pass
             with LOCK, db() as c:
-                c.execute("UPDATE replace_jobs SET dest=? WHERE hash=?", (dest_loc + "|" + dest_dir, h))
+                c.execute("UPDATE replace_jobs SET dest=? WHERE hash=?", (dest_loc + "|" + dest_dir + "|" + alt, h))
+
+        def place(name):
+            """Путь файла раздачи на компьютере (от папки назначения), с учётом замены имени при совпадении."""
+            if alt and (name == top or name.startswith(top + "/")):
+                name = alt + name[len(top):]
+            return name
         new_rels = []
         tr_pause_all()
         try:
             STATUS["moving"] = "замена: переношу «%s» на компьютер" % (rel["title"] or h).split(" / ")[0][:40]
             done = 0
             for f in todo:
-                name = f["name"].rsplit("/", 1)[-1] if single else f["name"]
+                name = place(f["name"].rsplit("/", 1)[-1] if single else f["name"])
                 dst_rel = (dest_dir + "/" if dest_dir else "") + name
                 dst = unc(dest_loc, dst_rel)
                 if "/" in dst_rel:
@@ -1482,14 +1594,19 @@ def replace_job(j, t, rel):
             STATUS["moving"] = ""
             tr_resume()
         new_loc = dest_loc
-        new_video = (dest_dir + "/" if dest_dir else "") + (vids[0]["name"].rsplit("/", 1)[-1] if single else vids[0]["name"]) if vids else new_rels[0]
+        new_video = (dest_dir + "/" if dest_dir else "") + place(vids[0]["name"].rsplit("/", 1)[-1] if single else vids[0]["name"]) if vids else new_rels[0]
         # постер и описание новой версии (их кладёт Витрина при докачке) — туда же
         router_side = torrent_sidecars(files)
         nd = new_video.rsplit("/", 1)[0] if "/" in new_video else ""
+        nb = os.path.splitext(new_video.rsplit("/", 1)[-1])[0]
+        rb = os.path.splitext(main_video(files)["name"].rsplit("/", 1)[-1])[0] if main_video(files) else ""
         for sp in router_side:
             with sc.open_file(unc("router:download", sp), "rb") as fr:
                 data = fr.read()
-            with sc_pc.open_file(unc(dest_loc, (nd + "/" if nd else "") + sp.rsplit("/", 1)[-1]), "wb") as w:
+            sn = sp.rsplit("/", 1)[-1]
+            if rb and sn.startswith(rb):        # под новое имя видео (если пришлось взять «… (новая)»)
+                sn = nb + sn[len(rb):]
+            with sc_pc.open_file(unc(dest_loc, (nd + "/" if nd else "") + sn), "wb") as w:
                 w.write(data)
     else:
         new_loc = "router:download"
@@ -1498,7 +1615,7 @@ def replace_job(j, t, rel):
     # 2. постер и описание старой копии — под имя новой (Zidoo находит их по имени файла)
     new_dir = new_video.rsplit("/", 1)[0] if "/" in new_video else ""
     new_base = os.path.splitext(new_video.rsplit("/", 1)[-1])[0]
-    if (main["loc"], old_dir, old_base) != (new_loc, new_dir, new_base):
+    if mode == "replace" and (main["loc"], old_dir, old_base) != (new_loc, new_dir, new_base):
         have_new = set(sidecars(new_loc, new_dir, new_base))
         for nm in sidecars(main["loc"], old_dir, old_base):
             src = (old_dir + "/" if old_dir else "") + nm
@@ -1510,35 +1627,8 @@ def replace_job(j, t, rel):
             elif single:
                 move_small(main["loc"], src, new_loc, (new_dir + "/" if new_dir else "") + new_base + nm[len(old_base):])
 
-    # 3. удаляем старые копии (новая уже на месте и сверена)
-    res = transmission("torrent-get", {"fields": ["id", "hashString", "name", "downloadDir"]})
-    by_path = {(x["downloadDir"].rstrip("/") + "/" + x["name"]): x for x in (res.get("arguments") or {}).get("torrents") or []}
-    for o in olds:
-        urel, is_dir = unit_of(o["path"])
-        if o["loc"] == new_loc and (urel == new_video or new_video.startswith(urel + "/")):
-            continue
-        if o["loc"] == "router:download":
-            tt = by_path.get(ddir + "/" + urel.split("/")[0])
-            if tt and tt["hashString"].lower() != h:
-                # раздача старой копии: из Transmission убираем, файлы удаляем сами — только этот фильм
-                transmission("torrent-remove", {"ids": [tt["id"]], "delete-local-data": False})
-        sco = smb(LOCS[o["loc"]][0])
-        path = unc(o["loc"], urel)
-        try:
-            smb_rmtree(sco, path) if is_dir else sco.remove(path)
-        except FileNotFoundError:
-            pass
-        # папка, где лежала копия, без единого фильма внутри (остались сэмплы, постеры) — тоже долой
-        pdir = urel.rsplit("/", 1)[0] if "/" in urel else ""
-        if pdir and not (o["loc"] == new_loc and (new_video + "/").startswith(pdir + "/")):
-            try:
-                left = [f for r_, _, fs in sco.walk(unc(o["loc"], pdir)) for f in fs
-                        if f.lower().endswith(VIDEO_EXT) and sco.stat(r_ + "\\" + f).st_size >= 500 * 2**20]
-                if not left:
-                    smb_rmtree(sco, unc(o["loc"], pdir))
-            except OSError:
-                pass
-
+    # 3. старые копии не удаляем: при замене они уходят в «Корзину» на 30 дней (ниже, после медиатеки),
+    #    при «рядом» остаются на месте до выбора Димы
     # 4. раздача перенесена на компьютер — с роутера убираем (и её постер с описанием)
     if new_loc.startswith("pc:"):
         transmission("torrent-remove", {"ids": [t["id"]], "delete-local-data": True})
@@ -1547,7 +1637,14 @@ def replace_job(j, t, rel):
     # 5. медиатека: старые копии долой, новая — на их место
     lib = json.loads(state_get("library", "[]"))
     gone = {(o["loc"], o["path"]) for o in olds}
-    lib = [x for x in lib if (x.get("loc"), x.get("path")) not in gone]
+    same = {(o["loc"], o["path"]) for o in olds if (o["loc"], o["path"]) == (new_loc, new_video)}
+    now = time.time()
+    if mode == "replace":
+        lib = [x for x in lib if (x.get("loc"), x.get("path")) not in gone]
+    else:
+        for x in lib:
+            if (x.get("loc"), x.get("path")) in gone:
+                x.update(pair=h, pair_role="old", pair_ts=now, pair_why=why)
     with db() as c:
         f = c.execute("SELECT * FROM films WHERE key=?", (rel["film_key"],)).fetchone()
     v, a = release_rank(rel)
@@ -1556,12 +1653,27 @@ def replace_job(j, t, rel):
                 "year": main.get("year") or (f["year"] if f else None), "v": v, "a": a, "label": release_label(rel),
                 "gb": round((rel["size"] or 0) / 2**30, 1), "path": new_video, "loc": new_loc,
                 # дорожки новой копии — это дорожки раздачи (для карточки «Коллекции»)
-                "ff": json.loads(rel["ffprobe"] or "[]"), "tsrc": "раздача", "trel": rel["title"]})
+                "ff": json.loads(rel["ffprobe"] or "[]"), "tsrc": "раздача", "trel": rel["title"],
+                **({"pair": h, "pair_role": "new", "pair_ts": now, "pair_why": why} if mode == "side" else {})})
+    lib = [x for x in lib if not ((x.get("loc"), x.get("path")) in same and x.get("pair_role") == "old")]
     state_set("library", json.dumps(lib, ensure_ascii=False))
+    if mode == "replace":
+        # старые копии — в «Корзину» на 30 дней (переносит trash_tick; «Вернуть старую» — там же, в «Коллекции»)
+        with LOCK, db() as c:
+            for o in olds:
+                if (o["loc"], o["path"]) in same:
+                    continue
+                c.execute("INSERT INTO trash(ts,state,loc,path,item,unhide,moves,msg,moved,days) "
+                          "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                          (now, "pending", o["loc"], o["path"], json.dumps(dict(o, replaced=1), ensure_ascii=False),
+                           "[]", "[]", "", 0, REPLACE_TRASH_DAYS))
     # Zidoo: новая копия встаёт на место старой — с её датой добавления (не «новинкой» в начале списка)
     for o in olds:
         zidoo_note(o["loc"], o["path"], new_loc, new_video, 0)
-    return "Заменено ✓ · " + ("на компьютере" if new_loc.startswith("pc:") else "на роутере") + ", старая копия удалена"
+    where = "на компьютере" if new_loc.startswith("pc:") else "на роутере"
+    if mode == "replace":
+        return "Заменено ✓ · %s · старая копия в «Корзине» 30 дней, её можно вернуть в «Коллекции»" % where
+    return "Скачано рядом ✓ · %s · %s. В «Коллекции» выберите, какую оставить" % (where, why)
 
 
 # ---------------------------------------------------------------- имена и описания для Zidoo
@@ -2400,9 +2512,21 @@ def collection_view():
                     posters[f["tmdb_id"]] = "/poster/w342" + f["poster"]
     items = [{"id": col_key(x), "title": x.get("title") or x.get("path"), "orig": x.get("orig") or "",
               "year": x.get("year") or 0, "gb": x.get("gb") or 0, "label": x.get("label") or "",
-              "where": WHERE.get(x.get("loc"), x.get("loc") or "?"), "poster": posters.get(x.get("tmdb"), "")}
+              "where": WHERE.get(x.get("loc"), x.get("loc") or "?"), "poster": posters.get(x.get("tmdb"), ""),
+              **({"pair": x["pair"], "pair_role": x.get("pair_role"), "pair_why": x.get("pair_why") or "",
+                  "pair_days": int((time.time() - (x.get("pair_ts") or time.time())) // 86400)} if x.get("pair") else {})}
              for x in lib if x.get("loc") and x.get("path")]
-    items.sort(key=lambda x: (x["title"] or "").lower().replace("ё", "е"))
+    # пара, от которой осталась одна копия (вторую удалили обычной кнопкой), — уже не пара
+    pc = {}
+    for x in items:
+        if x.get("pair"):
+            pc[x["pair"]] = pc.get(x["pair"], 0) + 1
+    for x in items:
+        if x.get("pair") and pc[x["pair"]] < 2:
+            for k in ("pair", "pair_role", "pair_why", "pair_days"):
+                x.pop(k, None)
+    # две копии одного фильма (новая скачана рядом) — наверху, ждут выбора; внутри пары сначала новая
+    items.sort(key=lambda x: (not x.get("pair"), (x["title"] or "").lower().replace("ё", "е"), x.get("pair_role") != "new"))
     best = col_best(lib)
     for x in items:
         x.update({k: v for k, v in (best.get(x["id"]) or {}).items() if k != "keys"})
@@ -2419,17 +2543,23 @@ def collection_view():
             st = "удаляю навсегда…" if not (t["loc"].startswith("pc:") and is_night()) else \
                 "удалю навсегда утром (ночью компьютер не трогаю)"
         elif t["state"] == "trash":
-            left = max(0, int((t["moved"] + TRASH_DAYS * 86400 - now) // 86400) + 1)
+            left = max(0, int((t["moved"] + (t["days"] or TRASH_DAYS) * 86400 - now) // 86400) + 1)
             st = "в корзине · удалится навсегда через %d дн." % left
+        if x.get("replaced"):
+            st = "старая копия после замены · " + st
+        elif x.get("dropped_new"):
+            st = "новая копия (оставили старую) · " + st
         trash.append({"id": t["id"], "title": x.get("title") or x.get("path"), "year": x.get("year") or 0,
+                      "replaced": bool(x.get("replaced")),
                       "gb": x.get("gb") or 0, "where": WHERE.get(t["loc"], t["loc"]), "state": st,
                       "can_restore": t["state"] in ("pending", "error") or (t["state"] == "trash" and t["moved"] >= 1000),
                       "can_purge": t["state"] == "trash" and t["moved"] >= 1000})
     return {"items": items, "trash": trash, "total_gb": round(sum(x["gb"] for x in items), 1)}
 
 
-def col_delete(key):
-    """Убрать фильм из коллекции: из медиатеки сразу, файлы — в корзину (делает trash_tick)."""
+def col_delete(key, hide=True, days=None, note=None):
+    """Убрать фильм из коллекции: из медиатеки сразу, файлы — в корзину (делает trash_tick).
+    hide=False — фильм в лентах не скрываем (выбор между двумя копиями: сам фильм нужен)."""
     lib = json.loads(state_get("library", "[]"))
     x = next((x for x in lib if col_key(x) == key), None)
     if not x:
@@ -2437,19 +2567,54 @@ def col_delete(key):
     if x.get("loc") not in LOCS:
         raise LookupError("не знаю, где лежит этот фильм — нужна новая опись медиатеки")
     hid = []
+    item = dict(x, **(note or {}))
+    for k in ("pair", "pair_role", "pair_ts", "pair_why"):
+        item.pop(k, None)
     with LOCK, db() as c:
-        if x.get("tmdb"):
+        if hide and x.get("tmdb"):
             hid = [r["key"] for r in c.execute("SELECT key FROM films WHERE kind='movie' AND tmdb_kind='movie' "
                                                "AND tmdb_id=? AND hidden=0", (x["tmdb"],))]
             c.execute("UPDATE films SET hidden=1 WHERE kind='movie' AND tmdb_kind='movie' AND tmdb_id=?", (x["tmdb"],))
-        c.execute("INSERT INTO trash(ts,state,loc,path,item,unhide,moves,msg,moved) VALUES(?,?,?,?,?,?,?,?,?)",
-                  (time.time(), "pending", x["loc"], x["path"], json.dumps(x, ensure_ascii=False),
-                   json.dumps(hid), "[]", "", 0))
+        c.execute("INSERT INTO trash(ts,state,loc,path,item,unhide,moves,msg,moved,days) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  (time.time(), "pending", x["loc"], x["path"], json.dumps(item, ensure_ascii=False),
+                   json.dumps(hid), "[]", "", 0, days))
         tid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
     lib = [y for y in lib if col_key(y) != key]
     state_set("library", json.dumps(lib, ensure_ascii=False))
     log("коллекция: «%s» (%s ГБ, %s) — в корзину, №%d" % (x.get("title"), x.get("gb"), x.get("loc"), tid))
     return tid
+
+
+def col_pair(pair, keep):
+    """Выбор Димы между двумя копиями одного фильма: keep = new | old | both."""
+    lib = json.loads(state_get("library", "[]"))
+    grp = [x for x in lib if x.get("pair") == pair]
+    if not grp:
+        raise LookupError("выбор уже сделан")
+    if keep not in ("new", "old", "both"):
+        raise LookupError("непонятный выбор")
+    drop = [] if keep == "both" else [x for x in grp if x.get("pair_role") != keep]
+    if keep != "both" and len(drop) == len(grp):
+        raise LookupError("нет такой копии")
+    if keep == "both":
+        for x in lib:
+            if x.get("pair") == pair:
+                for k in ("pair", "pair_role", "pair_ts", "pair_why"):
+                    x.pop(k, None)
+        state_set("library", json.dumps(lib, ensure_ascii=False))
+    else:
+        for x in drop:
+            col_delete(col_key(x), hide=False, days=REPLACE_TRASH_DAYS,
+                       note={"replaced": 1} if x.get("pair_role") == "old" else {"dropped_new": 1})
+        lib = json.loads(state_get("library", "[]"))
+        for x in lib:
+            if x.get("pair") == pair:
+                for k in ("pair", "pair_role", "pair_ts", "pair_why"):
+                    x.pop(k, None)
+        state_set("library", json.dumps(lib, ensure_ascii=False))
+    COL_BEST["ts"] = 0
+    log("коллекция: две копии (%s) — оставить %s" % (pair[:8], {"new": "новую", "old": "старую", "both": "обе"}[keep]))
+    return len(drop)
 
 
 def col_restore(tid):
@@ -2481,6 +2646,8 @@ def col_purge(tid):
 def trash_back_to_library(t):
     lib = json.loads(state_get("library", "[]"))
     x = json.loads(t["item"])
+    for k in ("replaced", "dropped_new", "pair", "pair_role", "pair_ts", "pair_why"):
+        x.pop(k, None)
     if not any(col_key(y) == col_key(x) for y in lib):
         lib.append(x)
         state_set("library", json.dumps(lib, ensure_ascii=False))
@@ -2597,7 +2764,7 @@ def trash_tick():
     with db() as c:
         rows = c.execute("SELECT * FROM trash WHERE state IN ('pending','restore','trash')").fetchall()
     for t in rows:
-        if t["state"] == "trash" and now - t["moved"] < TRASH_DAYS * 86400:
+        if t["state"] == "trash" and now - t["moved"] < (t["days"] or TRASH_DAYS) * 86400:
             continue
         loc = t["loc"]
         if loc.startswith("pc:"):
@@ -3457,6 +3624,21 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, film_card(qs.get("key") or "", qs.get("full") == "1") or {"error": "нет раздач"})
             if u.path == "/api/library":
                 return self.send(200, {"items": json.loads(state_get("library", "[]"))})
+            if u.path == "/api/replace_plan":
+                # что будет по кнопке «Заменить»: заменить (старая в «Корзину») или скачать рядом — и почему
+                with db() as c:
+                    rr = c.execute("SELECT * FROM releases WHERE hash=?", (qs.get("hash") or "",)).fetchone()
+                    f = c.execute("SELECT * FROM films WHERE key=?", (rr["film_key"],)).fetchone() if rr else None
+                if not rr:
+                    return self.send(404, {"error": "раздача не найдена"})
+                olds = owned(f, library()) if f else []
+                col = qs.get("col") or ""
+                if col:
+                    olds = [y for y in json.loads(state_get("library", "[]")) if col_key(y) == col] or olds
+                if not olds:
+                    return self.send(404, {"error": "не нашёл вашу копию этого фильма"})
+                mode, why = replace_plan(olds, rr)
+                return self.send(200, {"mode": mode, "why": why})
             if u.path == "/api/col_card":
                 return self.send(200, col_card(qs.get("id") or ""))
             if u.path == "/api/collection":
@@ -3561,14 +3743,15 @@ class H(BaseHTTPRequestHandler):
                         return self.send(400, {"error": "не нашёл вашу копию этого фильма"})
                     if any(o.get("loc") not in LOCS or not o.get("path") for o in olds):
                         return self.send(400, {"error": "не знаю, где лежит ваша копия — нужна новая опись медиатеки"})
-                    job = (body["hash"], rr["film_key"], json.dumps(olds, ensure_ascii=False))
+                    mode, why = replace_plan(olds, rr)
+                    job = (body["hash"], rr["film_key"], json.dumps(olds, ensure_ascii=False), mode, why)
                 res = transmission("torrent-add", {"filename": r["magnet"]})
                 if res.get("result") != "success":
                     return self.send(502, {"error": res.get("result")})
                 if job:
                     with LOCK, db() as c:
-                        c.execute("INSERT OR REPLACE INTO replace_jobs(hash,film_key,old,state,msg,created,updated) "
-                                  "VALUES(?,?,?,'new','',?,?)", job + (time.time(), time.time()))
+                        c.execute("INSERT OR REPLACE INTO replace_jobs(hash,film_key,old,mode,why,state,msg,created,updated) "
+                                  "VALUES(?,?,?,?,?,'new','',?,?)", job + (time.time(), time.time()))
                 args = res.get("arguments") or {}
                 with LOCK, db() as c:
                     c.execute("UPDATE releases SET downloaded=1, downloaded_at=? WHERE hash=?", (time.time(), body["hash"]))
@@ -3576,6 +3759,11 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/col_delete":
                 try:
                     return self.send(200, {"ok": True, "id": col_delete(body.get("id") or "")})
+                except LookupError as e:
+                    return self.send(404, {"error": str(e)})
+            if u.path == "/api/col_pair":
+                try:
+                    return self.send(200, {"ok": True, "n": col_pair(body.get("pair") or "", body.get("keep") or "")})
                 except LookupError as e:
                     return self.send(404, {"error": str(e)})
             if u.path == "/api/col_purge":
@@ -3726,6 +3914,9 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .cbadge{display:inline-block;margin-top:4px;font-size:12px;line-height:1.3;padding:2px 7px;border-radius:6px;background:#2a2d35;color:#9aa0aa}
 .cbadge.up{background:rgba(111,208,140,.15);color:#6fd08c}.cbadge.mix{background:rgba(232,163,61,.14);color:#e8a33d}
 .cbtns{display:flex;flex-direction:column;gap:6px;flex:none}
+.cpair{border:1px solid rgba(232,163,61,.45)}.cpair .pw{font-size:12px;color:#e8a33d;margin-top:4px}
+.pchoice{background:rgba(232,163,61,.08);border-radius:12px;padding:8px 10px;margin:-4px 0 10px;font-size:13px}
+.pchoice .pb{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}.pchoice .wait{color:#e8a33d;font-weight:600}
 .btn.del{color:#e66;flex:none}
 .aud .raw{color:var(--muted);font-size:11px}
 .vid{font-size:12px;color:var(--muted)}
@@ -3942,10 +4133,10 @@ function filmsHTML(d){const tr=S.tab==='dl'?'<a class="trl" href="/transmission/
   return tr+(d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>'))}
 const gbs=g=>g>=1000?(g/1024).toFixed(1).replace('.',',')+' ТБ':Math.round(g)+' ГБ';
 function colHTML(d){
-  const tr=d.trash.length?'<div class="colh">Корзина</div><div class="sub" style="padding:0 4px 8px">Удалённое лежит здесь 7 дней на том же диске, потом удаляется навсегда. Пока не удалилось — можно вернуть.</div>'+
-    d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">Вернуть</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить сейчас</button>`:''}</div></div>`).join(''):'';
+  const tr=d.trash.length?'<div class="colh">Корзина</div><div class="sub" style="padding:0 4px 8px">Удалённое лежит здесь на том же диске 7 дней (старые копии после замены — 30), потом удаляется навсегда. Пока не удалилось — можно вернуть.</div>'+
+    d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">${t.replaced?'Вернуть старую':'Вернуть'}</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить сейчас</button>`:''}</div></div>`).join(''):'';
   return tr+`<div class="colh">Мои фильмы · ${d.items.length} · ${gbs(d.total_gb)}</div>`+
-    (d.items.length?d.items.map(x=>`<div class="crow"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}</div>${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
+    (d.items.length?d.items.map(x=>`${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом, старая не тронута: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}</div>${x.pair?`<div class="pw">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
 async function load(){
   const L=document.getElementById('list');
   if(curTK)savePos();
@@ -3986,7 +4177,14 @@ document.addEventListener('click',async e=>{
     if(!box.innerHTML)box.innerHTML=card(L.rows[i].card);box.hidden=!box.hidden;return}
   if(t.dataset.more!==undefined){const x=t.nextElementSibling;t._l=t._l||t.textContent;x.classList.toggle('open');t.textContent=x.classList.contains('open')?'Свернуть':t._l;return}
   if(t.dataset.dl){if(t.classList.contains('done'))return;const repl=t.dataset.repl;
-    if(repl&&!confirm('Заменить вашу копию на эту версию?\n\nСейчас у вас: '+repl+'\n\nНовая версия скачается и встанет на место старой, после этого старая копия удалится. Ночью (23:00–7:30) компьютер не включаю — перенос будет утром.'))return;
+    if(repl){let p;t.disabled=true;
+      try{const r=await fetch('/api/replace_plan?hash='+encodeURIComponent(t.dataset.dl)+'&col='+encodeURIComponent(t.dataset.col||''));p=await r.json();if(!r.ok)throw new Error(p.error||r.status)}
+      catch(err){t.disabled=false;toast('Не получилось: '+err.message);return}
+      t.disabled=false;
+      const msg=p.mode==='replace'
+        ?'Заменить вашу копию на эту версию?\n\nСейчас у вас: '+repl+'\n\nВыбрано: ЗАМЕНА. Почему: '+p.why+'.\n\nНовая версия скачается и встанет на место старой. Старая уйдёт в «Корзину» на 30 дней — до этого её можно вернуть в «Коллекции» кнопкой «Вернуть старую».'
+        :'Скачать эту версию?\n\nСейчас у вас: '+repl+'\n\nВыбрано: СКАЧАТЬ РЯДОМ, старую не трогать. Почему: '+p.why+'.\n\nПосле скачивания в «Коллекции» будут обе копии и кнопки «Оставить новую» / «Оставить старую» / «Оставить обе». Без вашего выбора ничего не удалится.';
+      if(!confirm(msg+'\n\nНочью (23:00–7:30) компьютер не включаю — перенос будет утром.'))return}
     t.disabled=true;t.textContent='Отправляю…';
     try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({hash:t.dataset.dl,replace:!!repl,col:t.dataset.col||''})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено. Ход загрузки — во вкладке «Загрузки»');
@@ -3997,6 +4195,11 @@ document.addEventListener('click',async e=>{
     try{const r=await fetch('/api/col_delete',{method:'POST',body:JSON.stringify({id:t.dataset.cdel})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);toast('Убрано в корзину');load()}
     catch(err){t.disabled=false;t.textContent='Удалить';toast('Не получилось: '+err.message)}return}
+  if(t.dataset.cpair){const k=t.dataset.keep,w={new:'Оставить новую копию? Старая уйдёт в «Корзину» на 30 дней.',old:'Оставить старую копию? Новая уйдёт в «Корзину» на 30 дней.',both:'Оставить обе копии? Ничего не удалится.'}[k];
+    if(!confirm(w))return;t.disabled=true;
+    try{const r=await fetch('/api/col_pair',{method:'POST',body:JSON.stringify({pair:t.dataset.cpair,keep:k})});const d=await r.json();
+      if(!r.ok)throw new Error(d.error||r.status);toast(k==='both'?'Оставлены обе':'Готово, ненужная — в «Корзине»');load()}
+    catch(err){t.disabled=false;toast('Не получилось: '+err.message)}return}
   if(t.dataset.cpurge){if(!confirm('Удалить «'+t.dataset.ct+'» навсегда?\n\n'+t.dataset.cg+' ГБ · '+t.dataset.cw+'\n\nФайлы сотрутся с диска сразу. Вернуть будет нельзя.'))return;
     t.disabled=true;t.textContent='Удаляю…';
     try{const r=await fetch('/api/col_purge',{method:'POST',body:JSON.stringify({id:t.dataset.cpurge})});const d=await r.json();
