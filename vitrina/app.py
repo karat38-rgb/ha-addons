@@ -2101,6 +2101,10 @@ def replace_worker():
         except Exception as e:
             log("коллекция:", e)
         try:
+            lib_posters_tick()
+        except Exception as e:
+            log("постеры коллекции:", e)
+        try:
             if OPT["transmission_password"]:
                 offload_tick()
         except Exception as e:
@@ -2132,10 +2136,33 @@ def col_key(x):
     return "%s|%s" % (x.get("loc") or "", x.get("path") or "")
 
 
+def lib_posters_tick():
+    """Постеры своих фильмов, которых нет в ленте (старые, без свежих раздач): берём из TMDB по номеру фильма.
+    Только для Витрины — файлов рядом с фильмом не создаём (Zidoo свои постеры уже имеет)."""
+    if not OPT["tmdb_api_key"]:
+        return
+    lib = json.loads(state_get("library", "[]"))
+    cache = json.loads(state_get("lib_posters", "{}"))
+    tm = {x.get("tmdb") for x in lib if x.get("tmdb")}
+    with db() as c:
+        have = {r[0] for r in c.execute("SELECT tmdb_id FROM films WHERE tmdb_kind='movie' AND poster<>''")}
+    todo = [t for t in tm if t not in have and str(t) not in cache][:40]
+    for t in todo:
+        try:
+            d = tmdb("/movie/%s" % t)
+        except Exception as e:
+            log("постер TMDB", t, e)
+            continue
+        cache[str(t)] = d.get("poster_path") or ""
+        time.sleep(0.2)
+    if todo:
+        state_set("lib_posters", json.dumps(cache))
+
+
 def collection_view():
     lib = json.loads(state_get("library", "[]"))
     tm = {x.get("tmdb") for x in lib if x.get("tmdb")}
-    posters = {}
+    posters = {int(k): "/poster/w342" + v for k, v in json.loads(state_get("lib_posters", "{}")).items() if v}
     if tm:
         with db() as c:
             for f in c.execute("SELECT tmdb_id, poster, key FROM films WHERE tmdb_kind='movie' AND tmdb_id IN (%s)"
