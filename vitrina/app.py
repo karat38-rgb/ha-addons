@@ -2104,6 +2104,9 @@ def downloads_view():
     return out
 
 
+FV_CACHE = {}
+
+
 def films_view(tab, kind):
     # «Топ» — за всё время: лучшие картины, которых у вас нет в таком качестве
     since = 0 if tab == "top" else time.time() - {"week": 7, "month": 30}.get(tab, 7) * 86400
@@ -2121,6 +2124,26 @@ def films_view(tab, kind):
             hidden_s.setdefault(x["film_key"], set()).add(x["season"])
         tvs = {(x["tmdb_id"], x["season"]): x for x in c.execute("SELECT * FROM tv_seasons")}
         dls = c.execute("SELECT * FROM releases WHERE downloaded=1 AND film_key IN (%s)" % q, keys).fetchall()
+        hidden_tmdb = {(x["tmdb_kind"], x["tmdb_id"]) for x in c.execute(
+            "SELECT tmdb_kind, tmdb_id FROM films WHERE hidden=1 AND tmdb_id IS NOT NULL AND tmdb_id!=0")}
+    # одна картина под разными английскими названиями («Captain America» и «… The First Avenger») — одна карточка
+    canon = {}
+    if kind == "movie":
+        nrel = {}
+        for r in rels:
+            nrel[r["film_key"]] = nrel.get(r["film_key"], 0) + 1
+        by_tmdb = {}
+        for k, f in films.items():
+            if f["tmdb_id"]:
+                by_tmdb.setdefault((f["tmdb_kind"], f["tmdb_id"]), []).append(k)
+        for tk, ks in by_tmdb.items():
+            if tk in hidden_tmdb:
+                for k in ks:
+                    canon[k] = None            # скрыта под другим названием — скрыта и эта
+                continue
+            main = max(ks, key=lambda k: (bool(films[k]["poster"]), nrel.get(k, 0), k))
+            for k in ks:
+                canon[k] = main
     # скачанное через Витрину считается вашим, как фильмы на дисках
     dl_have, dl_seasons = {}, {}
     for r in dls:
@@ -2129,7 +2152,7 @@ def films_view(tab, kind):
             if f["year"] and r["year"] and abs(r["year"] - f["year"]) > 1:
                 continue
             v, a = release_rank(r)
-            dl_have.setdefault(r["film_key"], []).append({"v": v, "a": a, "label": "скачано " + release_label(r)})
+            dl_have.setdefault(canon.get(r["film_key"], r["film_key"]), []).append({"v": v, "a": a, "label": "скачано " + release_label(r)})
         else:
             dl_seasons.setdefault(r["film_key"], set()).update(json.loads(r["seasons"] or "[]") or [0])
     groups = {}
@@ -2142,7 +2165,10 @@ def films_view(tab, kind):
             sig = ()
         else:
             sig = tuple(json.loads(r["seasons"] or "[]"))
-        groups.setdefault((r["film_key"], sig), []).append(r)
+        fk = canon.get(r["film_key"], r["film_key"])
+        if fk is None:
+            continue
+        groups.setdefault((fk, sig), []).append(r)
     lib = library()
     out = []
     for (key, sig), rs in groups.items():
@@ -2647,15 +2673,26 @@ class H(BaseHTTPRequestHandler):
             body = json.dumps(body, ensure_ascii=False).encode()
         elif isinstance(body, str):
             body = body.encode()
+        gz = len(body) > 2048 and "gzip" in (self.headers.get("Accept-Encoding") or "") and \
+            (ctype.startswith("application/json") or ctype.startswith("text/"))
+        if gz:
+            body = gzip.compress(body, 5)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache or "no-store")
         self.end_headers()
         self.wfile.write(body)
+        dt = time.time() - getattr(self, "_t0", time.time())
+        if dt > 1.5 and not self.path.startswith("/poster/"):
+            log("медленно: %s — %.1f с, %d КБ" % (self.path.split("?")[0], dt, len(body) // 1024))
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
+        self._t0 = time.time()
         qs = dict(urllib.parse.parse_qsl(u.query))
         try:
             if u.path in ("/", "/index.html"):
@@ -2667,7 +2704,16 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/films":
                 if qs.get("tab") == "dl":
                     return self.send(200, downloads_view())
-                return self.send(200, films_view(qs.get("tab", "week"), qs.get("kind", "movie")))
+                t0 = time.time()
+                ck = (qs.get("tab", "week"), qs.get("kind", "movie"))
+                hit = FV_CACHE.get(ck)
+                if hit and time.time() - hit[0] < 90:
+                    return self.send(200, hit[1])
+                data = json.dumps(films_view(*ck), ensure_ascii=False).encode()
+                FV_CACHE[ck] = (time.time(), data)
+                if time.time() - t0 > 0.7:
+                    log("медленно: лента %s/%s собрана за %.1f с (%d КБ)" % (ck[0], ck[1], time.time() - t0, len(data) // 1024))
+                return self.send(200, data, "application/json; charset=utf-8")
             if u.path == "/api/sound":
                 return self.send(200, sound_view(qs.get("level") or "4", qs.get("sort", "rating"), qs.get("kind", "movie")))
             if u.path == "/api/card":
@@ -2744,6 +2790,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
+        FV_CACHE.clear()          # что-то скрыли/скачали — ленты собрать заново
         try:
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or b"{}")
@@ -2805,6 +2852,9 @@ class H(BaseHTTPRequestHandler):
                                       (film, n, time.time()))
                     elif film:
                         c.execute("UPDATE films SET hidden=1 WHERE key=?", (film,))
+                        if fr and fr["tmdb_id"] and fr["kind"] == "movie":      # та же картина под другим названием
+                            c.execute("UPDATE films SET hidden=1 WHERE kind='movie' AND tmdb_kind=? AND tmdb_id=?",
+                                      (fr["tmdb_kind"], fr["tmdb_id"]))
                     if body.get("hash"):
                         c.execute("UPDATE releases SET hidden=1 WHERE hash=?", (body["hash"],))
                 return self.send(200, {"ok": True})
@@ -3033,7 +3083,7 @@ window.addEventListener('popstate',e=>{const n=(e.state&&e.state.pv)||0;while(PV
 function card(f){
   const [best,...rest]=f.releases;
   const sub=[f.orig&&f.orig!==f.name?f.orig:'',f.year||'',f.rating?('★ '+f.rating.toFixed(1)):'',f.directors.length?(((f.kind||S.kind)==='serial'&&S.tab!=='dl'?'автор ':'реж. ')+f.directors.slice(0,2).join(', ')):''].filter(Boolean).join(' · ');
-  return `<article class="card">
+  return `<article class="card" data-k="${esc(f.key)}">
    <div class="head"><a class="pw" target="_blank" rel="noopener" href="${trailer(f)}">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="">`:'<div class="pst"></div>'}<span class="play">▶</span></a>
    <div class="meta"><div class="name">${esc(f.name)}</div>
    ${f.season?`<div class="season">${esc(f.season)}${f.new_season?' <span class="b accent">Новый сезон</span>':''}</div>`:''}
@@ -3046,22 +3096,43 @@ function card(f){
    ${rel(f,best)}
    ${rest.length?`<button class="more" data-more>Ещё ${rest.length} ${rest.length==1?'раздача':rest.length<5?'раздачи':'раздач'}</button><div class="extra">${rest.map(r=>rel(f,r)).join('')}</div>`:''}
   </article>`}
-async function load(){
-  const L=document.getElementById('list');
-  document.getElementById('kindrow').style.display=S.tab==='dl'?'none':'';
-  document.getElementById('sndrow').style.display=S.tab==='snd'?'':'none';
-  document.getElementById('srt').style.display=S.tab==='snd'?'':'none';
-  if(S.tab==='snd'){L.innerHTML='<div class="empty">Загрузка…</div>';
-    try{const d=await (await fetch(`/api/sound?level=${S.lvl}&sort=${S.srt}&kind=${S.kind}`)).json();
-      L.innerHTML=d.length?`<div class="sub" style="padding:0 4px 6px">${d.length} ${S.kind==='serial'?'сериалов':'фильмов'}</div>`+d.map(r=>`<div class="prow has" data-skey="${esc(r.key)}">
+// место на каждой вкладке: какая карточка была вверху экрана (переживает и перезапуск приложения)
+const TK=()=>S.tab+'|'+S.kind+(S.tab==='snd'?'|'+S.lvl+'|'+S.srt:'');
+let POS={};try{POS=JSON.parse(localStorage.getItem('pos')||'{}')}catch(e){}
+const DATA={};let curTK=null,restoring=false,spt;
+const hdrB=()=>{const h=document.querySelector('header');return h?Math.max(0,h.getBoundingClientRect().bottom):0};
+const anchors=()=>document.querySelectorAll('#list > .card[data-k], #list > .prow[data-skey]');
+function savePos(){if(PV.length||restoring||!curTK)return;const top=hdrB();let a=null;
+  for(const el of anchors()){const r=el.getBoundingClientRect();if(r.bottom>top+4){a={k:el.dataset.k||el.dataset.skey,off:Math.round(r.top-top)};break}}
+  POS[curTK]=window.scrollY<5?null:Object.assign({y:Math.round(window.scrollY)},a||{});
+  try{localStorage.setItem('pos',JSON.stringify(POS))}catch(e){}}
+window.addEventListener('scroll',()=>{clearTimeout(spt);spt=setTimeout(savePos,200)},{passive:true});
+function restorePos(){const p=POS[curTK];restoring=true;
+  if(!p)window.scrollTo(0,0);
+  else{const el=p.k&&[...anchors()].find(e=>(e.dataset.k||e.dataset.skey)===p.k);
+    window.scrollTo(0,el?el.getBoundingClientRect().top+window.scrollY-hdrB()-(p.off||0):(p.y||0))}
+  setTimeout(()=>{restoring=false},400)}
+function sndHTML(d){return d.length?`<div class="sub" style="padding:0 4px 6px">${d.length} ${S.kind==='serial'?'сериалов':'фильмов'}</div>`+d.map(r=>`<div class="prow has" data-skey="${esc(r.key)}">
         <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
         <div class="rl">${esc(r.rel)}</div>${r.have&&r.have.length?`<div class="hv">У вас есть: ${esc(r.have.join('; '))}</div>`:''}</div><div class="pcard" hidden></div>`).join('')
         :'<div class="empty">Ничего не нашлось</div>'}
-    catch(e){L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
-    return status()}
-  try{const r=await fetch(`/api/films?tab=${S.tab}&kind=${S.kind}`);const d=await r.json();
-    L.innerHTML=d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>');
-  }catch(e){L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
+function filmsHTML(d){return d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>')}
+async function load(){
+  const L=document.getElementById('list');
+  if(curTK)savePos();
+  const tk=TK(),first=curTK!==tk;curTK=tk;
+  document.getElementById('kindrow').style.display=S.tab==='dl'?'none':'';
+  document.getElementById('sndrow').style.display=S.tab==='snd'?'':'none';
+  document.getElementById('srt').style.display=S.tab==='snd'?'':'none';
+  const html=S.tab==='snd'?sndHTML:filmsHTML;
+  if(first){if(DATA[tk]){L.innerHTML=html(DATA[tk].d);restorePos()}else{L.innerHTML='<div class="empty">Загрузка…</div>';window.scrollTo(0,0)}}
+  try{const r=await fetch(S.tab==='snd'?`/api/sound?level=${S.lvl}&sort=${S.srt}&kind=${S.kind}`:`/api/films?tab=${S.tab}&kind=${S.kind}`);
+    const txt=await r.text();if(curTK!==tk)return;
+    const open=L.querySelector('.pcard:not([hidden])')||L.querySelector('.extra.open');
+    if(!DATA[tk]||DATA[tk].t!==txt){if(DATA[tk]&&open){DATA[tk]={t:txt,d:JSON.parse(txt)};return status()}
+      if(!first||DATA[tk])savePos();
+      DATA[tk]={t:txt,d:JSON.parse(txt)};L.innerHTML=html(DATA[tk].d);restorePos()}
+  }catch(e){if(!DATA[tk])L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
   status()}
 async function status(){try{const s=await (await fetch('/api/status')).json();
   document.getElementById('st').innerHTML=(s.syncing?'обновляю…':s.last_sync?('обновлено '+new Date(s.last_sync*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})):'')+
