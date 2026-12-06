@@ -3263,7 +3263,7 @@ def search_view(q):
     out = []
     for g in hits:
         f, n = g["f"], g["n"]
-        have = owned(dict(f, year=g["year"]), lib) if f["kind"] == "movie" else []
+        have = owned(dict(f, year=g["year"]), lib) if f["kind"] in ("movie", "concert") else []
         b = best.get(f["key"])
         out.append({"key": f["key"], "kind": f["kind"], "year": g["year"], "title": f["name"],
                     "orig": g["orig"] if g["orig"] and norm_title(g["orig"]) != norm_title(f["name"]) else "",
@@ -3281,7 +3281,7 @@ def film_card(key, full=False):
         return None
     x = {"title": f["name"], "overview": f["overview"], "vote_average": f["rating"], "vote_count": f["votes"],
          "poster_path": f["poster"]}
-    have = owned(f, library()) if f["kind"] == "movie" else []
+    have = owned(f, library()) if f["kind"] in ("movie", "concert") else []
     keys = SEARCH_GROUPS.get(key, {key}) if full else {key}
     return person_card(keys, f["kind"], f["year"] or 0, x, have, full)
 
