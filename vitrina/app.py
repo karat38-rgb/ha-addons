@@ -220,7 +220,7 @@ NOT_RU_WORDS = re.compile(r"оригинал|английск|комментар
 def is_ru(t):
     """Русская ли дорожка. Указанному языку верим; по русским буквам в названии судим, только если язык не указан
     (на трекерах английские дорожки часто подписаны «Оригинал»/«Английский», а украинские — «Дубляж»)."""
-    lang = (t.get("lang") or "").lower()
+    lang = (t.get("lang") or "").lower().split("-")[0]     # «ru-RU» тоже русский
     if lang in ("rus", "ru"):
         return True
     if lang and lang not in ("und", "unk", "mul", "zxx"):
@@ -897,7 +897,7 @@ def release_view(r):
             badges.append(["accent" if ca >= 3 else "", cnm + ("" if ctr else " (по названию)")])
     if fl["ru_atmos"]:
         top = [a for a in aud if is_ru(a) and voice_ok(a) and (a["dtsx"] or (a["raw"] == "truehd" and (a["atmos"] or a["ch"] >= 8)))]
-        sure = any(a["lang"] in ("rus", "ru") for a in top)     # язык указан в файле, а не угадан по названию
+        sure = any(a["lang"].split("-")[0] in ("rus", "ru") for a in top)     # язык указан в файле, а не угадан по названию
         badges.append(["accent", ("RU " if sure or not top else "RU? ") +
                        ("Atmos" if any(a["atmos"] for a in top) else "DTS:X" if any(a["dtsx"] for a in top) else "TrueHD 7.1")
                        + next((" · " + ("Custom Atmos" if b == "Custom" else b) for b in map(lambda a: track_build(a["title"]), top) if b), "")])
