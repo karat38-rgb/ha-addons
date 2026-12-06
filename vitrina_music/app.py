@@ -1916,12 +1916,14 @@ async function load(keep){
     if(keep)window.scrollTo(0,y)
   }catch(e){if(!keep)L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
   status()}
+const IOS=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+function amHref(u){return IOS&&/^https:\/\/music\.apple\.com\//.test(u||'')?`href="${esc(u.replace(/^https:/,'music:'))}"`:`href="${esc(u)}" target="_blank" rel="noopener"`}
 function amq(x){return [x.atmos?'Dolby Atmos':'',x.hires?'Hi-Res без потерь':x.lossless?'без потерь':''].filter(Boolean).join(' · ')}
-function amItem(x){return `<div class="it"><a href="${esc(x.url)}" target="_blank" rel="noopener"><img class="cv" loading="lazy" src="${esc(x.cover)}" alt=""></a>
+function amItem(x){return `<div class="it"><a ${amHref(x.url)}><img class="cv" loading="lazy" src="${esc(x.cover)}" alt=""></a>
    <div class="mt"><button class="ar" data-art="${esc(x.akey)}" data-aname="${esc(x.artist)}">${esc(x.artist)}</button>
    <div class="al">${esc(x.title)}</div><div class="sub">${esc([x.year,x.new?'новинка':''].filter(Boolean).join(' · '))}</div>
    <div class="snd ${x.atmos?'s5':'s3'}">${esc(amq(x))}</div>
-   <div class="acts"><a class="btn dl" style="text-decoration:none" href="${esc(x.url)}" target="_blank" rel="noopener">Открыть в Apple Music</a></div></div></div>`}
+   <div class="acts"><a class="btn dl" style="text-decoration:none" ${amHref(x.url)}>Открыть в Apple Music</a></div></div></div>`}
 function renderAM(L,d,v){const what=v==='hires'?'в Hi-Res':'в Atmos';
   const head=`<div class="cnt">${d.total} альбомов ${what}${v==='fav'?' у моих артистов':''} · проверено артистов: ${d.artists}, альбомов: ${d.albums}${d.busy?'<br>сейчас проверяю: '+esc(d.busy):''}</div>
     <div class="hint" style="margin:-2px 4px 10px">Список растёт сам: сначала ваши артисты, потом остальные. Atmos здесь сжатый, как в любом стриминге; без сжатия — диски Blu-ray в «Концертах» и «Альбомах».</div>`;
@@ -1964,7 +1966,7 @@ async function loadAM(L,key,name,n){const pl=L.el.querySelector('.plist');if(!pl
   try{const d=await (await fetch('/api/am_artist?key='+encodeURIComponent(key)+'&name='+encodeURIComponent(name))).json();
     if(!d.checked){box.innerHTML='<h2>В Apple Music</h2><div class="hint">Проверяю, какие альбомы есть в Atmos и Hi-Res…</div>';if((n||0)<6)setTimeout(()=>{if(box.isConnected)loadAM(L,key,name,(n||0)+1)},20000);return}
     if(!d.found){box.innerHTML='';return}
-    box.innerHTML=d.items.length?`<h2>В Apple Music</h2><div class="hint" style="margin:-4px 4px 8px">альбомы в Atmos и Hi-Res — нажмите, чтобы открыть</div><div class="alb">`+d.items.map(x=>`<a class="ab" href="${esc(x.url)}" target="_blank" rel="noopener"><img src="${esc(x.cover)}" loading="lazy" alt=""><div class="at">${esc(x.title)}</div><div class="ay">${esc(x.year||'')}</div><div class="ah ${x.atmos?'r6':''}">${x.atmos?'Dolby Atmos':'Hi-Res'}</div></a>`).join('')+'</div>'
+    box.innerHTML=d.items.length?`<h2>В Apple Music</h2><div class="hint" style="margin:-4px 4px 8px">альбомы в Atmos и Hi-Res — нажмите, чтобы открыть</div><div class="alb">`+d.items.map(x=>`<a class="ab" ${amHref(x.url)}><img src="${esc(x.cover)}" loading="lazy" alt=""><div class="at">${esc(x.title)}</div><div class="ay">${esc(x.year||'')}</div><div class="ah ${x.atmos?'r6':''}">${x.atmos?'Dolby Atmos':'Hi-Res'}</div></a>`).join('')+'</div>'
       :'<h2>В Apple Music</h2><div class="hint">Альбомов в Atmos или Hi-Res нет.</div>'}
   catch(e){box.innerHTML=''}}
 async function loadAbout(L,key,name){const box=L.el.querySelector('.about');if(!box)return;
