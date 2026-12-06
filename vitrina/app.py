@@ -2518,10 +2518,12 @@ def lib_dates_tick(force=False):
     LIB_DATES["ts"] = time.time()
     lib = json.loads(state_get("library", "[]"))
     dates = json.loads(state_get("lib_dates", "{}"))
-    todo = [x for x in lib if x.get("loc") and x.get("path") and col_key(x) not in dates]
+    # на роутере дата файла — запасная: когда Transmission ответит, уточняем по нему
+    todo = [x for x in lib if x.get("loc") and x.get("path") and (col_key(x) not in dates or (
+        x["loc"] == "router:download" and dates[col_key(x)][1] == "дата файла на диске"))]
     if not todo:
         return
-    n0 = len(dates)
+    n0 = json.dumps(dates)
     # 1. журнал переносов: исходная дата докачки (замена, уборка роутера, переименование)
     with db() as c:
         mv = {(r["dst_loc"], r["dst_path"]): r["done_ts"] for r in c.execute(
@@ -2543,16 +2545,18 @@ def lib_dates_tick(force=False):
         elif mv.get((loc, x["path"])):
             dates[k] = [mv[(loc, x["path"])], "Transmission, до переноса на компьютер" if loc.startswith("pc:")
                         else "Transmission"]
+        elif k in dates:
+            continue
         elif loc.startswith("pc:") and pc_ok or loc == "router:download":
             try:
                 st = smb(LOCS[loc][0]).stat(unc(loc, path))
                 dates[k] = [st.st_mtime, "дата файла на диске"]
             except Exception:
                 pass
-    if len(dates) != n0:
+    if json.dumps(dates) != n0:
         state_set("lib_dates", json.dumps(dates, ensure_ascii=False))
         COL_BEST["ts"] = 0
-        log("даты коллекции: +%d (всего %d из %d)" % (len(dates) - n0, len(dates), len(lib)))
+        log("даты коллекции: всего %d из %d" % (len(dates), len(lib)))
 
 
 COL_BEST = {"ts": 0, "sig": "", "data": {}}
