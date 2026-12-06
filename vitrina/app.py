@@ -1444,6 +1444,69 @@ def tr_watch():
     TR_WATCH["prev"] = now
 
 
+# ---- место на SSD роутера: загрузки не должны забить диск (ночью на ПК ничего не уносим)
+SPACE_RESERVE = 30 * 2**30
+
+
+def space_guard_tick():
+    """Раз в минуту: если всё, что качается и ждёт в очереди, не влезет на роутер с запасом 30 ГБ, —
+    последние в очереди ставим на паузу; когда место появится (утром часть унесут на ПК) — запускаем сами."""
+    if json.loads(state_get("paused_ids", "[]") or "[]"):
+        return                      # идёт перенос на ПК — всё и так на паузе
+    res = transmission("torrent-get", {"fields": ["id", "hashString", "status", "leftUntilDone", "queuePosition",
+                                                  "metadataPercentComplete", "downloadDir", "name"]})
+    ts = (res.get("arguments") or {}).get("torrents") or []
+    mine = [t for t in ts if t["downloadDir"].rstrip("/").endswith("/Transmision/download")]
+    if not mine:
+        return
+    free = (transmission("free-space", {"path": mine[0]["downloadDir"]}).get("arguments") or {}).get("size-bytes")
+    if not free:
+        return
+    paused = json.loads(state_get("space_paused", "[]") or "[]")
+    with db() as c:
+        sizes = {r["hash"]: r["size"] or 0 for r in c.execute("SELECT hash, size FROM releases WHERE downloaded=1")}
+
+    def need(t):
+        if (t.get("metadataPercentComplete") or 0) >= 1:
+            return t["leftUntilDone"] or 0
+        return sizes.get(t["hashString"].lower()) or 70 * 2**30     # magnet без сведений — по размеру раздачи
+    room = free - SPACE_RESERVE
+    act = sorted([t for t in mine if t["status"] in (3, 4)], key=lambda t: t["queuePosition"])
+    used, stop = 0, []
+    for t in act:
+        if t["status"] == 4 or used + need(t) <= room:      # уже качающиеся не трогаем — их место учтено
+            used += need(t)
+        else:
+            stop.append(t)
+    if stop:
+        transmission("torrent-stop", {"ids": [t["id"] for t in stop]})
+        paused += [t["hashString"].lower() for t in stop]
+        state_set("space_paused", json.dumps(paused))
+        TR_WATCH["ours"] |= {t["id"] for t in stop}
+        log("место на роутере: свободно %.0f ГБ, нужно ещё %.0f ГБ — пауза до освобождения места: %s" % (
+            free / 2**30, (used + sum(need(t) for t in stop)) / 2**30, "; ".join(t["name"][:40] for t in stop)))
+        return
+    if paused:
+        by = {t["hashString"].lower(): t for t in mine}
+        start = []
+        for h in paused:
+            t = by.get(h)
+            if t is None or t["status"] != 0:
+                continue
+            if used + need(t) <= room:
+                used += need(t)
+                start.append(t)
+            else:
+                break               # по порядку: следующий ждёт, пока не влезет этот
+        started = {t["hashString"].lower() for t in start}
+        keep = [h for h in paused if h in by and by[h]["status"] == 0 and h not in started]
+        if start:
+            transmission("torrent-start", {"ids": [t["id"] for t in start]})
+            log("место на роутере: свободно %.0f ГБ — продолжаю: %s" % (free / 2**30, "; ".join(t["name"][:40] for t in start)))
+        if keep != paused:
+            state_set("space_paused", json.dumps(keep))
+
+
 def copy_file(src, dst, size, h, done_before, total):
     """Копия роутер -> компьютер: чтение и запись параллельно, сначала во временный файл."""
     import queue
@@ -2440,6 +2503,10 @@ def replace_worker():
         except Exception as e:
             log("коллекция:", e)
         try:
+            space_guard_tick()
+        except Exception as e:
+            log("место на роутере:", e)
+        try:
             lib_dates_tick()
         except Exception as e:
             log("даты коллекции:", e)
@@ -3096,6 +3163,7 @@ def downloads_view():
     ts = torrents_status()
     now = time.time()
     out = []
+    space_wait = set(json.loads(state_get("space_paused", "[]") or "[]"))
     for r in rows:
         t = ts.get(r["hash"]) if ts is not None else None
         if t is None and ts is not None and r["fhidden"]:
@@ -3105,6 +3173,8 @@ def downloads_view():
             state, problem, done = "Transmission не отвечает", False, False
         elif t is None and now - added < 120:
             state, problem, done = "Добавляю в Transmission…", False, False
+        elif t is not None and t.get("status") == 0 and r["hash"] in space_wait:
+            state, problem, done = "Ждёт места на роутере — продолжится сама, когда готовое унесу на компьютер", False, False
         else:
             state, problem, done = dl_state(t)
         rs_ = replace_status(r["hash"])
