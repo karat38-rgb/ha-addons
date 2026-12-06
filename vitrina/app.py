@@ -1901,14 +1901,37 @@ def zadb(cmd, wait=40):
     raise RuntimeError("Zidoo не ответил на команду")
 
 
+ZD_TV_ENT, ZD_AVR_ENT = "media_player.gostinaia_lg_webos_tv_oled65c2rla", "media_player.tx_rz50"
+
+
+def zidoo_tv_ok():
+    """Можно ли трогать Zidoo: ТВ включён и стоит на входе Zidoo («AV Receiver»), ресивер на BD/DVD.
+    Схема 06.12: Zidoo при ЛЮБОМ пробуждении/Home шлёт One Touch Play — включает ТВ и переключает его вход.
+    Поэтому ни будить, ни жать Home, если ТВ выключен или на другом входе, нельзя."""
+    try:
+        tv = ha_api("GET", "/states/" + ZD_TV_ENT)
+        avr = ha_api("GET", "/states/" + ZD_AVR_ENT)
+    except Exception:
+        return False
+    return (tv.get("state") == "on" and (tv.get("attributes") or {}).get("source") == "AV Receiver"
+            and avr.get("state") == "on" and (avr.get("attributes") or {}).get("source") == "DVD ··· BD/DVD")
+
+
+def zidoo_home():
+    """Выход из меню Zidoo: Home — только если ТВ всё ещё на входе Zidoo, иначе лишь «Назад»."""
+    return "input keyevent 3" if zidoo_tv_ok() else "input keyevent 4; input keyevent 4"
+
+
 def zidoo_idle():
-    """Zidoo в заставке и не воспроизводит — им никто не пользуется."""
+    """ТВ включён на входе Zidoo, Zidoo в заставке и не воспроизводит — им никто не пользуется."""
+    if not zidoo_tv_ok():
+        return False
     try:
         socket.create_connection(("192.168.1.34", 5555), 2).close()
     except OSError:
         return False
     out = zadb("dumpsys power | grep -m1 mWakefulness=; dumpsys media_session | grep -c 'state=PlaybackState {state=3'")
-    return "Dreaming" in out and out.strip().endswith("0")
+    return "Dreaming" in out and out.strip().endswith("0") and zidoo_tv_ok()
 
 
 def zidoo_focus(want=None, secs=15):
@@ -1928,6 +1951,8 @@ def ztap(name, pause=3):
 
 
 def zidoo_open_library():
+    if not zidoo_tv_ok():           # перед пробуждением — ещё раз: ТВ мог выключиться за эти секунды
+        raise RuntimeError("ТВ выключен или не на входе Zidoo — Zidoo не трогаю")
     zadb("input keyevent 224; echo ok")
     time.sleep(1)
     zadb("am start -n com.zidoo.poster/.main.WelcomeActivity >/dev/null; echo ok")
@@ -2044,7 +2069,7 @@ def zidoo_sync(moves, extra_sql=""):
     dbn = [n for n in zin.namelist() if n.endswith("databases//theater.db") or n.endswith("databases/theater.db")][0]
     fixed, done = zidoo_fix_db(zin.read(dbn), moves, extra_sql)
     if not done:
-        zadb("rm -f /sdcard/BACKUP-*.ztb; input keyevent 3; echo ok")
+        zadb("rm -f /sdcard/BACKUP-*.ztb; %s; echo ok" % zidoo_home())
         return []
     # та же упаковка, другое имя (на секунду позже — Zidoo проверяет имя папки внутри)
     t = datetime.strptime(stem[7:], "%Y%m%d-%H%M%S") + timedelta(seconds=1)
@@ -2072,7 +2097,7 @@ def zidoo_sync(moves, extra_sql=""):
     time.sleep(2)
     ztap("last", 3)
     ztap("restore", 30)
-    zadb("rm -f /sdcard/%s.ztb; input keyevent 3; echo ok" % stem2)
+    zadb("rm -f /sdcard/%s.ztb; %s; echo ok" % (stem2, zidoo_home()))
     return done
 
 
@@ -2109,7 +2134,7 @@ def zidoo_fix_old_replacements():
 
 def zidoo_tick():
     """Раз в 20 минут: есть переносы — и Zidoo в заставке — правим даты одним заходом."""
-    if time.time() - ZD["last"] < 1200:
+    if time.time() - ZD["last"] < 1200 or state_get("zidoo_tick_off"):    # аварийный выключатель
         return
     zidoo_fix_old_replacements()
     with db() as c:
@@ -2122,7 +2147,7 @@ def zidoo_tick():
         done = zidoo_sync(moves)
     except Exception:
         try:
-            zadb("input keyevent 4; input keyevent 4; input keyevent 3; echo ok")
+            zadb("input keyevent 4; input keyevent 4; %s; echo ok" % zidoo_home())
         except Exception:
             pass
         raise
