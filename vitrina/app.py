@@ -3208,40 +3208,6 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, sound_view(qs.get("level") or "4", qs.get("sort", "rating"), qs.get("kind", "movie")))
             if u.path == "/api/card":
                 return self.send(200, film_card(qs.get("key") or "", qs.get("full") == "1") or {"error": "нет раздач"})
-            if u.path == "/api/col_delete":
-                try:
-                    return self.send(200, {"ok": True, "id": col_delete(body.get("id") or "")})
-                except LookupError as e:
-                    return self.send(404, {"error": str(e)})
-            if u.path == "/api/col_restore":
-                try:
-                    col_restore(int(body.get("id") or 0))
-                    return self.send(200, {"ok": True})
-                except LookupError as e:
-                    return self.send(404, {"error": str(e)})
-            if u.path == "/api/cancel":
-                # отменить загрузку: раздачу из Transmission вместе со скачанным, задачу замены — долой.
-                # Ваша старая копия (медиатека) не трогается: она в другом месте и в Transmission её нет.
-                h = (body.get("hash") or "").lower()
-                with db() as c:
-                    rr = c.execute("SELECT hash FROM releases WHERE hash=?", (h,)).fetchone()
-                    jj = c.execute("SELECT state FROM replace_jobs WHERE hash=?", (h,)).fetchone()
-                if not rr:
-                    return self.send(404, {"error": "раздача не найдена"})
-                if jj and jj["state"] in ("copy", "done"):
-                    return self.send(409, {"error": "замена уже идёт или сделана — отменять поздно"})
-                ts = torrents_status() or {}
-                t = ts.get(h)
-                if t and (t.get("percentDone") or 0) >= 1:
-                    return self.send(409, {"error": "уже скачано — отмена удалила бы готовый фильм"})
-                if t:
-                    transmission("torrent-remove", {"ids": [h], "delete-local-data": True})
-                with LOCK, db() as c:
-                    c.execute("UPDATE releases SET downloaded=0, downloaded_at=NULL WHERE hash=?", (h,))
-                    c.execute("DELETE FROM replace_jobs WHERE hash=?", (h,))
-                EPISODES.pop(h, None)
-                log("загрузка отменена:", h[:10], "(была в Transmission)" if t else "(в Transmission не было)")
-                return self.send(200, {"ok": True})
             if u.path == "/api/library":
                 return self.send(200, {"items": json.loads(state_get("library", "[]"))})
             if u.path == "/api/collection":
@@ -3356,6 +3322,17 @@ class H(BaseHTTPRequestHandler):
                 with LOCK, db() as c:
                     c.execute("UPDATE releases SET downloaded=1, downloaded_at=? WHERE hash=?", (time.time(), body["hash"]))
                 return self.send(200, {"ok": True, "duplicate": "torrent-duplicate" in args})
+            if u.path == "/api/col_delete":
+                try:
+                    return self.send(200, {"ok": True, "id": col_delete(body.get("id") or "")})
+                except LookupError as e:
+                    return self.send(404, {"error": str(e)})
+            if u.path == "/api/col_restore":
+                try:
+                    col_restore(int(body.get("id") or 0))
+                    return self.send(200, {"ok": True})
+                except LookupError as e:
+                    return self.send(404, {"error": str(e)})
             if u.path == "/api/cancel":
                 # отменить загрузку: раздачу из Transmission вместе со скачанным, задачу замены — долой.
                 # Ваша старая копия (медиатека) не трогается: она в другом месте и в Transmission её нет.
