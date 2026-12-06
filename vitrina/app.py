@@ -1238,12 +1238,19 @@ def smb_rmtree(sc, path):
     sc.rmdir(path)
 
 
+def _caller():
+    st = traceback.extract_stack()[:-2]
+    return " < ".join(f.name for f in reversed(st[-3:]))
+
+
 def tr_pause_all():
     res = transmission("torrent-get", {"fields": ["id", "status"]})
     ids = [t["id"] for t in (res.get("arguments") or {}).get("torrents") or [] if t["status"] in (3, 4, 5, 6)]
     if ids:
         state_set("paused_ids", json.dumps(ids))
         transmission("torrent-stop", {"ids": ids})
+    log("Transmission: Витрина ставит на паузу %d раздач (%s) ids=%s" % (len(ids), _caller(), ids))
+    TR_WATCH["ours"] = set(ids)
     return ids
 
 
@@ -1252,6 +1259,32 @@ def tr_resume():
     if ids:
         transmission("torrent-start", {"ids": ids})
         state_set("paused_ids", "[]")
+        log("Transmission: Витрина снимает паузу с %d раздач (%s) ids=%s" % (len(ids), _caller(), ids))
+    TR_WATCH["ours"] = set()
+
+
+TR_WATCH = {"prev": None, "ours": set()}
+
+
+def tr_watch():
+    """Раз в минуту: если раздачи остановились не по воле Витрины — запись в журнал (кто-то другой поставил паузу)."""
+    res = transmission("torrent-get", {"fields": ["id", "status", "name"]})
+    ts = (res.get("arguments") or {}).get("torrents") or []
+    now = {t["id"]: t["status"] for t in ts}
+    prev = TR_WATCH["prev"]
+    if prev is None:
+        stopped = [t["id"] for t in ts if t["status"] == 0]
+        log("Transmission при запуске Витрины: раздач %d, остановлено %d %s; paused_ids=%s" %
+            (len(ts), len(stopped), stopped, state_get("paused_ids", "[]")))
+    else:
+        new = [t for t in ts if t["status"] == 0 and prev.get(t["id"], 0) != 0 and t["id"] not in TR_WATCH["ours"]]
+        if new:
+            log("Transmission: остановлено НЕ Витриной %d раздач: %s" %
+                (len(new), "; ".join("%s «%s»" % (t["id"], t["name"][:40]) for t in new[:10])))
+        back = [t for t in ts if t["status"] != 0 and prev.get(t["id"]) == 0]
+        if len(back) >= 3:
+            log("Transmission: запущено %d раздач (не обязательно Витриной)" % len(back))
+    TR_WATCH["prev"] = now
 
 
 def copy_file(src, dst, size, h, done_before, total):
@@ -2047,6 +2080,10 @@ def replace_worker():
         log("замена: возврат раздач:", e)
     while True:
         try:
+            tr_watch()
+        except Exception as e:
+            log("Transmission: проверка паузы:", e)
+        try:
             if OPT["transmission_password"]:
                 naming_tick()
         except Exception as e:
@@ -2823,6 +2860,14 @@ class H(BaseHTTPRequestHandler):
         if OPT["transmission_password"]:
             hdr["Authorization"] = "Basic " + base64.b64encode(
                 ("%s:%s" % (OPT["transmission_user"], OPT["transmission_password"])).encode()).decode()
+        if body and b'"method"' in body:
+            try:
+                rq = json.loads(body)
+                if rq.get("method") not in ("torrent-get", "session-get", "session-stats", "free-space"):
+                    log("Transmission (веб-страница, %s): %s %s" % (self.client_address[0], rq.get("method"),
+                                                                  json.dumps(rq.get("arguments") or {})[:200]))
+            except Exception:
+                pass
         req = urllib.request.Request(base + self.path, data=body, headers=hdr, method=method)
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -3343,7 +3388,19 @@ load();setInterval(status,30000);setInterval(()=>{if(S.tab==='dl'&&!document.hid
 </script></body></html>"""
 
 
+def on_stop(sig, frame):
+    """Дополнение останавливают посреди копирования — раздачи с паузы снять сразу, не дожидаясь нового запуска."""
+    log("Витрина останавливается (сигнал %s)" % sig)
+    try:
+        tr_resume()
+    except Exception as e:
+        log("Transmission: снять паузу при остановке не вышло:", e)
+    os._exit(0)
+
+
 def main():
+    import signal
+    signal.signal(signal.SIGTERM, on_stop)
     init_db()
     log("Витрина: JacRed %s, Transmission %s, TMDB %s" % (
         OPT["jacred_url"], OPT["transmission_url"], "ключ есть" if OPT["tmdb_api_key"] else "БЕЗ КЛЮЧА"))
