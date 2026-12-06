@@ -213,6 +213,33 @@ def first_year(s):
     return int(m.group(1)) if m else None
 
 
+CONCERT_SEP = re.compile(r"\s[-–—]\s|\s★\s|:\s")
+
+
+def concert_head(head):
+    """«Queen: Hungarian Rhapsody - Live…», «Hugh Laurie ★ Live…», «Jeff Beck - Live…» -> (артист, название)."""
+    head = head.replace("\u200e", "").replace("\u200f", "").strip()
+    for m in CONCERT_SEP.finditer(head):
+        a = head[:m.start()].strip(" .")
+        if m.group(0).startswith(":") and (len(a.split()) > 6 or "(" in a or "/" in a or "." in a):
+            continue
+        if a:
+            return a, head[m.end():].strip()
+    return "", head
+
+
+_FAVS = {"t": 0, "v": {}}
+
+
+def FAVS_CACHE():
+    if NOW() - _FAVS["t"] > 300:
+        try:
+            _FAVS.update(t=NOW(), v=fav_keys())
+        except Exception:
+            pass
+    return _FAVS["v"]
+
+
 def parse(it):
     """Название раздачи -> артист, альбом, год, жанр, источник, разрешение, класс звука и подпись к нему."""
     t = it["title"]
@@ -234,11 +261,7 @@ def parse(it):
         gen = [p for p in parts if p and not first_year(p) and not re.search(RES_RE, p, re.I)
                and not any(re.search(rx, p, re.I) for _, rx in SRC_RE) and not re.search(r"hdr|dolby vision|\bdv\b|sdr|\d{2,}\s*fps", p, re.I)]
         r["genre"] = ", ".join(gen[:3])
-        if " - " in head:
-            a, _, b = head.partition(" - ")
-            r["artist"], r["album"] = a.strip(), b.strip()
-        else:
-            r["album"] = head.strip()
+        r["artist"], r["album"] = concert_head(head)
         for name, rx in SRC_RE:
             if re.search(rx, low):
                 r["src"] = name
@@ -295,6 +318,14 @@ def parse(it):
             r["src"] = "CD"
     r["artist"] = re.sub(r"\s+", " ", r["artist"]).strip()
     r["akey"] = norm(re.split(r"\s+(?:feat\.?|ft\.|featuring|with|и|&|,|/)\s+|,\s*|\s+/\s+", r["artist"])[0]) if r["artist"] else ""
+    # «The World of Hans Zimmer», «Queen + Adam Lambert», «Hugh Laurie ★ …» — к «моему» артисту, если его имя внутри
+    if r["kind"] == "concert":
+        whole = " %s " % norm(r["artist"] or r["album"])
+        for k in FAVS_CACHE():
+            if k and k != r["akey"] and " %s " % k in whole:
+                r["akey"] = k
+                r["artist"] = r["artist"] or FAVS_CACHE()[k]
+                break
     r.update(sound(r, low, forum))
     return r
 
@@ -412,7 +443,7 @@ def reparse_all():
 
 
 # ---------------------------------------------------------------- сбор
-PARSER_VER = "5"
+PARSER_VER = "6"
 FEEDS = [("", CONCERTS_UHD), ("", CONCERTS_HD), ("Blu-ray", CONCERTS_HD), ("", ATMOS)] + [("", [c]) for c in MCH + HIRES] + \
         [("", OST_LOSSLESS)] + [(q, MUSIC_ANY) for q in ("Atmos", "TrueHD", "DTS-HD", "DTS:X", "SACD", "DVD-Audio", "Multichannel", "5.1", "Blu-ray Audio", "LPCM")]
 
@@ -979,7 +1010,7 @@ def view(r, favs=None):
             "pic": video_plain(r) if r["kind"] == "concert" else ""}
 
 
-def list_view(tab, kind, flt, period="all", cn="", limit=200):
+def list_view(tab, kind, flt, period="all", cn="", limit=200, sort="new"):
     favs = fav_keys()
     o = origins()
     blocked = blocked_keys()
@@ -1000,7 +1031,7 @@ def list_view(tab, kind, flt, period="all", cn="", limit=200):
         rows = [r for r in rows if is_ost(r)]
     if cn in ("ru", "fo"):
         rows = [r for r in rows if origin(r, o) == cn]
-    if tab == "top":
+    if tab == "top" or (sort == "best" and tab in ("concert", "music")):
         rows.sort(key=lambda r: -score(r, favs))
     elif tab == "fav":
         rows = [r for r in rows if is_fav(r, favs)]
@@ -1010,7 +1041,7 @@ def list_view(tab, kind, flt, period="all", cn="", limit=200):
     out = []
     for r in rows[:limit]:
         v = view(r, favs)
-        if tab == "top":
+        if tab == "top" or sort == "best":
             v["score"] = score(r, favs)
         out.append(v)
     return out
@@ -1315,7 +1346,8 @@ def album_view(akey, name, title):
 # ---------------------------------------------------------------- Apple Music: у каких альбомов есть Atmos / Hi-Res
 # Открытый поиск iTunes даёт альбомы артиста, а открытая страница альбома на music.apple.com — пометки качества
 # (audioBadges: dolbyAtmos, hiResLossless, lossless). Подписка и ключи не нужны. Бережно: один запрос в 3 с.
-AM = {"next": 0.0, "queue": [], "busy": "", "done": 0}
+AM = {"next": 0.0, "queue": [], "albq": [], "busy": "", "done": 0}
+AMS = {}          # поиск в Apple: запрос -> (время, найденные альбомы)
 AM_LOCK = threading.Lock()
 AM_COUNTRY = (OPT.get("apple_country") or "us").strip().lower()[:2]
 
@@ -1325,7 +1357,7 @@ def am_get(url):
         w = AM["next"] - NOW()
         if w > 0:
             time.sleep(w)
-        AM["next"] = NOW() + 3
+        AM["next"] = NOW() + 2
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh) VitrinaMusic/0.1", "Accept-Language": "ru"})
     for i in range(3):
         try:
@@ -1351,6 +1383,17 @@ def am_artist_id(name):
     for x in res:
         if norm(x.get("artistName")) == n:
             return x["artistId"]
+    # в турецком каталоге отечественные записаны латиницей («Alla Pugacheva»): берём артиста, у которого больше всего альбомов по запросу
+    d = json.loads(am_get("https://itunes.apple.com/search?" + urllib.parse.urlencode(
+        {"term": name, "entity": "album", "country": AM_COUNTRY, "limit": 100})))
+    cnt = {}
+    for x in d.get("results") or []:
+        if x.get("artistId"):
+            cnt[x["artistId"]] = cnt.get(x["artistId"], 0) + 1
+    if cnt:
+        best = max(cnt, key=cnt.get)
+        if cnt[best] >= 3 and cnt[best] * 10 >= sum(cnt.values()) * 4:
+            return best
     for x in res:
         if n and (n in norm(x.get("artistName")) or norm(x.get("artistName")) in n):
             return x["artistId"]
@@ -1362,8 +1405,81 @@ def am_badges(url):
     return json.loads(m.group(1)) if m else {}
 
 
-def am_scan(akey, name, force=False):
-    """Все альбомы артиста в Apple Music + пометки Atmos/Hi-Res (новые альбомы — сразу, старые без Atmos — раз в 60 дней)."""
+def am_put(x, akey, name, b, k=None):
+    rd = x.get("releaseDate") or ""
+    with LOCK, db() as c:
+        c.execute("""INSERT OR REPLACE INTO am(id,akey,artist,title,year,released,url,cover,genre,tracks,atmos,hires,lossless,checked,first_seen)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  (x["collectionId"], akey, x.get("artistName") or name, x.get("collectionName") or "",
+                   int(rd[:4]) if rd[:4].isdigit() else None, rd[:10], (x.get("collectionViewUrl") or "").split("?")[0],
+                   (x.get("artworkUrl100") or "").replace("100x100bb", "400x400bb"), x.get("primaryGenreName") or "",
+                   x.get("trackCount") or 0, int(bool(b.get("dolbyAtmos"))), int(bool(b.get("hiResLossless"))),
+                   int(bool(b.get("lossless"))), NOW(), k["first_seen"] if k else NOW()))
+
+
+def am_akey(x):
+    return norm(re.split(r"\s+(?:feat\.?|ft\.|&|x)\s+|,\s*", x.get("artistName") or "")[0])
+
+
+def am_drain():
+    """Альбомы из поиска — без очереди, пока человек ждёт."""
+    while AM["albq"]:
+        x = AM["albq"].pop(0)
+        with db() as c:
+            k = c.execute("SELECT * FROM am WHERE id=?", (x["collectionId"],)).fetchone()
+        if k and NOW() - (k["checked"] or 0) < 30 * 86400:
+            continue
+        AM["busy"] = "%s — %s" % (x.get("artistName", ""), x.get("collectionName", ""))
+        try:
+            b = am_badges((x.get("collectionViewUrl") or "").split("?")[0])
+        except Exception as e:
+            log("Apple Music поиск: %s" % e)
+            continue
+        am_put(x, k["akey"] if k else am_akey(x), x.get("artistName") or "", b, k)
+    AM["busy"] = ""
+
+
+def am_search(q):
+    """Поиск альбомов в каталоге Apple по исполнителю/названию; качество каждого — с его страницы (проверяется в фоне)."""
+    qn = norm(q)
+    if len(qn) < 2:
+        return {"items": [], "pending": 0}
+    hit = AMS.get(qn)
+    if not hit or NOW() - hit[0] > 6 * 3600:
+        d = json.loads(am_get("https://itunes.apple.com/search?" + urllib.parse.urlencode(
+            {"term": q, "entity": "album", "country": AM_COUNTRY, "limit": 80})))
+        res = [x for x in d.get("results") or [] if x.get("wrapperType") == "collection" and x.get("collectionViewUrl")]
+        hit = AMS[qn] = (NOW(), res)
+        with db() as c:
+            known = {r["id"]: r["checked"] or 0 for r in c.execute(
+                "SELECT id, checked FROM am WHERE id IN (%s)" % ",".join("?" * len(res)), [x["collectionId"] for x in res])} if res else {}
+        queued = {x["collectionId"] for x in AM["albq"]}
+        new = [x for x in res if NOW() - known.get(x["collectionId"], 0) > 30 * 86400 and x["collectionId"] not in queued]
+        AM["albq"][:0] = new
+    res = hit[1]
+    ids = [x["collectionId"] for x in res]
+    with db() as c:
+        rows = {r["id"]: r for r in c.execute("SELECT * FROM am WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)} if ids else {}
+    out, pend = [], 0
+    for x in res:
+        r = rows.get(x["collectionId"])
+        if r:
+            v = am_row(r)
+        else:
+            pend += 1
+            rd = x.get("releaseDate") or ""
+            v = {"id": x["collectionId"], "akey": am_akey(x), "artist": x.get("artistName") or "", "title": x.get("collectionName") or "",
+                 "year": int(rd[:4]) if rd[:4].isdigit() else None, "url": (x.get("collectionViewUrl") or "").split("?")[0],
+                 "cover": (x.get("artworkUrl100") or "").replace("100x100bb", "400x400bb"), "genre": x.get("primaryGenreName") or "",
+                 "single": (x.get("trackCount") or 0) < 4, "pending": True, "atmos": False, "hires": False, "lossless": False}
+        out.append(v)
+    out.sort(key=lambda v: (v.get("pending", False), -int(v["atmos"]), -int(v["hires"]), -int(v["lossless"]), -(v["year"] or 0)))
+    return {"items": out, "pending": pend, "busy": AM["busy"]}
+
+
+def am_scan(akey, name, force=False, singles=False):
+    """Все альбомы артиста в Apple Music + пометки Atmos/Hi-Res (новые альбомы — сразу, старые без Atmos — раз в 60 дней).
+    singles — смотреть и синглы/EP (у отечественных Atmos почти всегда в синглах)."""
     with db() as c:
         a = c.execute("SELECT * FROM am_artist WHERE akey=?", (akey,)).fetchone()
     amid = a["amid"] if a and a["amid"] is not None else None
@@ -1376,11 +1492,12 @@ def am_scan(akey, name, force=False):
     d = json.loads(am_get("https://itunes.apple.com/lookup?" + urllib.parse.urlencode(
         {"id": amid, "entity": "album", "country": AM_COUNTRY, "limit": 200})))
     albums = [x for x in d.get("results") or [] if x.get("wrapperType") == "collection"
-              and x.get("artistId") == amid and (x.get("trackCount") or 0) >= 4]
+              and x.get("artistId") == amid and (x.get("trackCount") or 0) >= (1 if singles else 4)]
     with db() as c:
         known = {r["id"]: r for r in c.execute("SELECT * FROM am WHERE akey=?", (akey,))}
     n = 0
     for x in albums:
+        am_drain()
         k = known.get(x["collectionId"])
         if k and (k["atmos"] or NOW() - (k["checked"] or 0) < 60 * 86400):
             continue
@@ -1391,15 +1508,7 @@ def am_scan(akey, name, force=False):
         except Exception as e:
             log("Apple Music %s: %s" % (url, e))
             continue
-        rd = x.get("releaseDate") or ""
-        with LOCK, db() as c:
-            c.execute("""INSERT OR REPLACE INTO am(id,akey,artist,title,year,released,url,cover,genre,tracks,atmos,hires,lossless,checked,first_seen)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                      (x["collectionId"], akey, x.get("artistName") or name, x.get("collectionName") or "",
-                       int(rd[:4]) if rd[:4].isdigit() else None, rd[:10], url,
-                       (x.get("artworkUrl100") or "").replace("100x100bb", "400x400bb"), x.get("primaryGenreName") or "",
-                       x.get("trackCount") or 0, int(bool(b.get("dolbyAtmos"))), int(bool(b.get("hiResLossless"))),
-                       int(bool(b.get("lossless"))), NOW(), k["first_seen"] if k else NOW()))
+        am_put(x, akey, name, b, k)
         n += 1
     AM["busy"] = ""
     AM["done"] += 1
@@ -1433,21 +1542,33 @@ def am_worker():
             c.execute("DELETE FROM am")
             c.execute("DELETE FROM am_artist")
         state_set("am_country", AM_COUNTRY)
+    if state_get("am_v2", "") != "1":                     # мои артисты — заново: с синглами и точным выбором артиста
+        favs = list(fav_keys())
+        with LOCK, db() as c:
+            c.executemany("DELETE FROM am_artist WHERE akey=?", [(k,) for k in favs])
+        state_set("am_v2", "1")
     time.sleep(90)
     while True:
         try:
+            if AM["albq"]:
+                am_drain()
+                continue
             if AM["queue"]:
                 k, n = AM["queue"].pop(0)
-                am_scan(k, n)
+                am_scan(k, n, singles=True)
                 continue
             todo = am_want()
             if not todo:
-                time.sleep(3600)
+                for _ in range(1800):          # ждём час, но поиск обслуживаем сразу
+                    if AM["albq"] or AM["queue"]:
+                        break
+                    time.sleep(2)
                 continue
+            favs = fav_keys()
             for k, n in todo[:20]:
-                if AM["queue"]:
+                if AM["queue"] or AM["albq"]:
                     break
-                am_scan(k, n)
+                am_scan(k, n, singles=k in favs)
         except Exception:
             log("Apple Music:", traceback.format_exc())
             time.sleep(600)
@@ -1456,10 +1577,30 @@ def am_worker():
 def am_row(r):
     return {"id": r["id"], "akey": r["akey"], "artist": r["artist"], "title": r["title"], "year": r["year"],
             "released": r["released"], "url": r["url"], "cover": r["cover"], "atmos": bool(r["atmos"]),
-            "hires": bool(r["hires"]), "lossless": bool(r["lossless"]), "new": (r["released"] or "") >= time.strftime("%Y-%m-%d", time.gmtime(NOW() - 60 * 86400))}
+            "hires": bool(r["hires"]), "lossless": bool(r["lossless"]), "genre": r["genre"] or "", "single": (r["tracks"] or 0) < 4,
+            "new": (r["released"] or "") >= time.strftime("%Y-%m-%d", time.gmtime(NOW() - 60 * 86400))}
 
 
-def am_view(f="atmos", cn="", sort="new"):
+AM_GENRES = [("pop", "Поп", r"pop|поп"), ("rock", "Рок", r"rock|рок|alternative|альтернатив|metal"),
+             ("ost", "Кино и сериалы", r"soundtrack|score|саундтрек|к фильм|musicals?"),
+             ("jazz", "Джаз и блюз", r"jazz|blues|джаз|блюз"), ("el", "Электроника", r"electronic|dance|house|techno|электрон|танц"),
+             ("rnb", "Соул, R&B", r"r&b|soul|funk|соул"), ("cl", "Классика", r"classical|opera|классик|опер"),
+             ("rap", "Рэп", r"hip-hop|rap|рэп|хип"), ("chanson", "Шансон и эстрада", r"chanson|шансон|эстрад|singer|songwriter|авторск")]
+
+
+def am_origin(r, o):
+    """Отечественный ли альбом Apple: ручная отметка/трекер по артисту, иначе — русское название альбома."""
+    if r["akey"] in o["over"]:
+        return o["over"][r["akey"]]
+    v = o["votes"].get(r["akey"], 0)
+    if v:
+        return "ru" if v > 0 else "fo"
+    if re.search(r"[а-яё]", (r["title"] or "") + " " + (r["artist"] or ""), re.I) and not re.search(r"[іїєґ]", r["title"] or "", re.I):
+        return "ru"
+    return name_origin(r["artist"])
+
+
+def am_view(f="atmos", cn="", sort="new", g="", q=""):
     favs = fav_keys()
     o = origins()
     col = "hires" if f == "hires" else "atmos"
@@ -1473,11 +1614,19 @@ def am_view(f="atmos", cn="", sort="new"):
         {"akey": r["akey"], "artist": r["artist"], "album": r["title"], "title": r["title"],
          "genre": r["genre"] or "", "cat": None}, favs, t, o)]
     if cn in ("ru", "fo"):
-        rows = [r for r in rows if origin_of_artist(r["akey"], r["artist"], o) == cn]
+        rows = [r for r in rows if am_origin(r, o) == cn]
+    genres = [(k, t, sum(1 for r in rows if re.search(rx, r["genre"] or "", re.I))) for k, t, rx in AM_GENRES]
+    gx = next((rx for k, t, rx in AM_GENRES if k == g), None)
+    if gx:
+        rows = [r for r in rows if re.search(gx, r["genre"] or "", re.I)]
+    qn = norm(q)
+    if qn:
+        rows = [r for r in rows if all(w in norm((r["artist"] or "") + " " + (r["title"] or "")) for w in qn.split())]
     if sort == "fav":
         rows = [r for r in rows if r["akey"] in favs]
     rows.sort(key=lambda r: (r["released"] or ""), reverse=True)
     return {"items": [am_row(r) for r in rows[:300]], "total": len(rows), "artists": n_art, "albums": n_alb,
+            "genres": [{"k": k, "t": t, "n": n} for k, t, n in genres if n],
             "busy": AM["busy"], "queue": len(AM["queue"])}
 
 
@@ -1647,7 +1796,7 @@ class H(BaseHTTPRequestHandler):
                 tab = qs.get("tab", "concert")
                 if tab == "dl":
                     return self.send(200, downloads_view())
-                return self.send(200, list_view(tab, qs.get("kind", ""), qs.get("f", "good"), qs.get("period", "all"), qs.get("cn", "")))
+                return self.send(200, list_view(tab, qs.get("kind", ""), qs.get("f", "good"), qs.get("period", "all"), qs.get("cn", ""), sort=qs.get("sort", "new")))
             if u.path == "/api/artists":
                 return self.send(200, artists_view(qs.get("cn", "")))
             if u.path == "/api/details":
@@ -1655,7 +1804,9 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/album":
                 return self.send(200, album_view(qs.get("key") or "", qs.get("name") or "", qs.get("title") or ""))
             if u.path == "/api/am":
-                return self.send(200, am_view(qs.get("f", "atmos"), qs.get("cn", ""), qs.get("sort", "new")))
+                return self.send(200, am_view(qs.get("f", "atmos"), qs.get("cn", ""), qs.get("sort", "new"), qs.get("g", ""), qs.get("q", "")))
+            if u.path == "/api/am_search":
+                return self.send(200, am_search(qs.get("q") or ""))
             if u.path == "/api/am_artist":
                 return self.send(200, am_artist_view(qs.get("key") or "", qs.get("name") or ""))
             if u.path == "/api/about":
@@ -1856,6 +2007,7 @@ h2{font-size:17px;margin:14px 4px 8px}
     <button class="ib" id="sbtn" aria-label="Поиск"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg></button></div></div>
   <div class="seg" id="tabs"><button data-v="concert" class="on">Концерты</button><button data-v="music">Альбомы</button><button data-v="top">Топ</button><button data-v="art">Артисты</button><button data-v="am">Apple</button><button data-v="dl">Загрузки</button></div>
   <div class="row" id="toprow" style="display:none"><div class="seg" id="period"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="all">Всё время</button></div></div>
+  <div class="row" id="sortrow" style="display:none"><div class="seg" id="sort"><button data-v="best" class="on">Лучшие</button><button data-v="new">Новые</button></div></div>
   <div class="row" id="kindrow" style="display:none"><div class="seg" id="kind"><button data-v="" class="on">Всё</button><button data-v="concert">Концерты</button><button data-v="music">Альбомы</button><button data-v="fav">★ Мои</button></div></div>
   <div class="row" id="cnrow"><div class="seg" id="cn"><button data-v="">Все</button><button data-v="fo">Зарубежные</button><button data-v="ru">Отечественные</button></div></div>
   <div class="chips" id="flt"></div>
@@ -1871,7 +2023,7 @@ h2{font-size:17px;margin:14px 4px 8px}
 <script>
 const FL=[['atmos','Atmos'],['atmos_hd','Atmos без потерь'],['hd','Без потерь 5.1+'],['mch','Многоканальный'],['hires','Hi-Res стерео'],['good','Всё хорошее'],['ost','Саундтреки']];
 const DEF={concert:'hd',music:'atmos',top:'mch'};
-const S={tab:'concert',period:'week',kind:'',f:{concert:'hd',music:'atmos',top:'mch',am:'atmos'}};let pend=null;
+const S={tab:'concert',period:'week',kind:'',sort:'best',g:'',amq:'',f:{concert:'hd',music:'atmos',top:'mch',am:'atmos'}};let pend=null;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(t){const e=document.getElementById('toast');e.textContent=t;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2600)}
 function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d<60?d+' дн. назад':d<730?Math.round(d/30.4)+' мес. назад':Math.floor(d/365)+' г. назад'}
@@ -1879,7 +2031,7 @@ function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.on
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
 S.cn=localStorage.getItem('cn')||'';
 document.querySelectorAll('#cn button').forEach(b=>b.classList.toggle('on',b.dataset.v===S.cn));
-seg('tabs','tab');seg('period','period');seg('kind','kind');seg('cn','cn');
+seg('tabs','tab');seg('period','period');seg('kind','kind');seg('cn','cn');seg('sort','sort');
 document.getElementById('cn').addEventListener('click',()=>localStorage.setItem('cn',S.cn));
 const AMF=[['atmos','Dolby Atmos'],['hires','Hi-Res без потерь'],['fav','★ Мои в Atmos']];
 function chips(){const el=document.getElementById('flt');const show=['concert','music','top','am'].includes(S.tab);el.style.display=show?'':'none';if(!show)return;
@@ -1899,35 +2051,51 @@ function item(r){
    <div class="acts">${r.dl?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>
      <button class="btn" data-hide="${esc(r.tid)}" data-akey="${esc(r.akey)}">Неинтересно</button>`}
      <button class="lnk" data-det="${esc(r.tid)}">Подробнее ›</button></div></div></div>`}
-function list(d,el,empty){el.innerHTML=d.length?`<div class="cnt">${d.length>=200?'Первые 200':d.length} · ${S.tab==='top'?'лучшие сверху: звук, сиды, скачивания, мои артисты':S.tab==='dl'?'загрузки':'новые сверху'}</div>`+d.map(item).join(''):`<div class="empty">${empty}</div>`}
+function list(d,el,empty){el.innerHTML=d.length?`<div class="cnt">${d.length>=200?'Первые 200':d.length} · ${S.tab==='top'||S.sort==='best'&&S.tab!=='dl'?'лучшие сверху: звук, сиды, скачивания, мои артисты':S.tab==='dl'?'загрузки':'новые сверху'}</div>`+d.map(item).join(''):`<div class="empty">${empty}</div>`}
 async function load(keep){
   const L=document.getElementById('list'),y=window.scrollY;chips();
   document.getElementById('toprow').style.display=S.tab==='top'?'':'none';
   document.getElementById('kindrow').style.display=S.tab==='top'?'':'none';
+  document.getElementById('sortrow').style.display=(S.tab==='concert'||S.tab==='music')?'':'none';
   document.getElementById('cnrow').style.display=S.tab==='dl'?'none':'';
   if(!keep)L.innerHTML='<div class="empty">Загрузка…</div>';
   try{
-    if(S.tab==='am'){const v=S.f.am||'atmos';const d=await (await fetch(`/api/am?f=${v==='hires'?'hires':'atmos'}&sort=${v==='fav'?'fav':'new'}&cn=${S.cn}`)).json();renderAM(L,d,v);if(keep)window.scrollTo(0,y);return status()}
+    if(S.tab==='am'){if(S.amq){await amSearch(L);return status()}
+      const v=S.f.am||'atmos';const d=await (await fetch(`/api/am?f=${v==='hires'?'hires':'atmos'}&sort=${v==='fav'?'fav':'new'}&cn=${S.cn}&g=${S.g}`)).json();renderAM(L,d,v);if(keep)window.scrollTo(0,y);return status()}
     if(S.tab==='art'){const d=await (await fetch('/api/artists?cn='+S.cn)).json();renderArtists(L,d);if(keep)window.scrollTo(0,y);return status()}
     const k=S.tab==='top'?(S.kind==='fav'?'':S.kind):S.tab;
     const tab=S.tab==='top'&&S.kind==='fav'?'fav':S.tab;
-    const d=await (await fetch(`/api/list?tab=${tab}&kind=${k}&f=${S.f[S.tab]||'good'}&period=${S.period}&cn=${S.cn}`)).json();
+    const d=await (await fetch(`/api/list?tab=${tab}&kind=${k}&f=${S.f[S.tab]||'good'}&period=${S.period}&cn=${S.cn}&sort=${S.sort}`)).json();
     list(d,L,S.tab==='dl'?'Сейчас ничего не качается.':S.cn?`Среди ${S.cn==='ru'?'отечественных':'зарубежных'} здесь ничего нет — нажмите «Все» вверху.`:'Пока ничего. Раздачи подтягиваются с трекера раз в полчаса — первый сбор идёт несколько минут.')
     if(keep)window.scrollTo(0,y)
   }catch(e){if(!keep)L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
   status()}
 const IOS=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
 function amHref(u){return IOS&&/^https:\/\/music\.apple\.com\//.test(u||'')?`href="${esc(u.replace(/^https:/,'music:'))}"`:`href="${esc(u)}" target="_blank" rel="noopener"`}
-function amq(x){return [x.atmos?'Dolby Atmos':'',x.hires?'Hi-Res без потерь':x.lossless?'без потерь':''].filter(Boolean).join(' · ')}
+function amq(x){if(x.pending)return 'проверяю качество…';const q=[x.atmos?'Dolby Atmos':'',x.hires?'Hi-Res без потерь':x.lossless?'без потерь (как CD)':''].filter(Boolean).join(' · ');
+  return q?(x.atmos||x.hires?q:q+' · Atmos и Hi-Res нет'):'обычное качество'}
+function amBox(){return `<form class="add" id="amf"><input id="amqi" type="search" enterkeyhint="search" placeholder="Найти в Apple Music: исполнитель или альбом" value="${esc(S.amq)}" autocomplete="off" autocorrect="off" spellcheck="false"><button class="btn dl">Найти</button></form>`}
+function amBind(L){const f=document.getElementById('amf');if(!f)return;f.onsubmit=e=>{e.preventDefault();S.amq=document.getElementById('amqi').value.trim();load()};
+  L.querySelectorAll('[data-g]').forEach(b=>b.onclick=()=>{S.g=S.g===b.dataset.g?'':b.dataset.g;load()});
+  const c=L.querySelector('[data-amclear]');if(c)c.onclick=()=>{S.amq='';load()}}
+let amTimer=null;
+async function amSearch(L){clearTimeout(amTimer);const q=S.amq;
+  if(!L.querySelector('#amf'))L.innerHTML=amBox()+'<div class="empty">Ищу в каталоге Apple Music…</div>';
+  const d=await (await fetch('/api/am_search?q='+encodeURIComponent(q))).json();if(S.tab!=='am'||S.amq!==q)return;
+  const good=d.items.filter(x=>x.atmos||x.hires).length;
+  L.innerHTML=amBox()+`<div class="cnt">«${esc(q)}» в Apple Music: найдено ${d.items.length}, в Atmos или Hi-Res — ${good}${d.pending?` · проверяю качество ещё у ${d.pending}…`:''} · <button class="lnk" data-amclear style="padding:0">✕ сбросить поиск</button></div>`+
+    (d.items.length?d.items.map(amItem).join(''):'<div class="empty">В каталоге Apple Music ничего не нашлось. Попробуйте написать иначе, например латиницей.</div>');
+  amBind(L);if(d.pending)amTimer=setTimeout(()=>{if(S.tab==='am'&&S.amq===q)amSearch(L)},4000)}
 function amItem(x){return `<div class="it"><a ${amHref(x.url)}><img class="cv" loading="lazy" src="${esc(x.cover)}" alt=""></a>
    <div class="mt"><button class="ar" data-art="${esc(x.akey)}" data-aname="${esc(x.artist)}">${esc(x.artist)}</button>
-   <div class="al">${esc(x.title)}</div><div class="sub">${esc([x.year,x.new?'новинка':''].filter(Boolean).join(' · '))}</div>
-   <div class="snd ${x.atmos?'s5':'s3'}">${esc(amq(x))}</div>
+   <div class="al">${esc(x.title)}</div><div class="sub">${esc([x.year,x.single?'сингл':'',x.genre,x.new?'новинка':''].filter(Boolean).join(' · '))}</div>
+   <div class="snd ${x.atmos?'s5':x.hires?'s3':''}">${esc(amq(x))}</div>
    <div class="acts"><a class="btn dl" style="text-decoration:none" ${amHref(x.url)}>Открыть в Apple Music</a></div></div></div>`}
 function renderAM(L,d,v){const what=v==='hires'?'в Hi-Res':'в Atmos';
-  const head=`<div class="cnt">${d.total} альбомов ${what}${v==='fav'?' у моих артистов':''} · проверено артистов: ${d.artists}, альбомов: ${d.albums}${d.busy?'<br>сейчас проверяю: '+esc(d.busy):''}</div>
-    <div class="hint" style="margin:-2px 4px 10px">Список растёт сам: сначала ваши артисты, потом остальные. Atmos здесь сжатый, как в любом стриминге; без сжатия — диски Blu-ray в «Концертах» и «Альбомах».</div>`;
-  L.innerHTML=head+(d.items.length?d.items.map(amItem).join(''):`<div class="empty">${S.cn?'Среди выбранных ничего — нажмите «Все» вверху.':'Пока ничего — проверка идёт в фоне, загляните через несколько минут.'}</div>`)}
+  const gch=(d.genres||[]).length?`<div class="chips" style="margin:0 0 10px">${d.genres.map(g=>`<button data-g="${g.k}" class="${S.g===g.k?'on':''}">${esc(g.t)} ${g.n}</button>`).join('')}</div>`:'';
+  const head=amBox()+gch+`<div class="cnt">${d.total} альбомов ${what}${v==='fav'?' у моих артистов':''} · проверено артистов: ${d.artists}, альбомов: ${d.albums}${d.busy?'<br>сейчас проверяю: '+esc(d.busy):''}</div>
+    <div class="hint" style="margin:-2px 4px 10px">Здесь всё, что витрина уже проверила (сначала ваши артисты). Нужного нет — найдите через поиск выше: проверю любой альбом из каталога. Atmos здесь сжатый, как в любом стриминге; без сжатия — диски Blu-ray в «Концертах» и «Альбомах».</div>`;
+  L.innerHTML=head+(d.items.length?d.items.map(amItem).join(''):`<div class="empty">${S.cn||S.g?'Среди выбранных ничего — нажмите «Все» вверху или снимите жанр.':'Пока ничего — проверка идёт в фоне, загляните через несколько минут.'}</div>`);amBind(L)}
 function aface(a){return a.photo?`<img loading="lazy" src="${esc(a.photo)}" alt="">`:`<div class="ini">${ini(a.name)}</div>`}
 function renderArtists(L,d){
   L.innerHTML=`<h2>★ Мои артисты</h2><div class="add"><input id="addn" placeholder="Добавить артиста — имя как на трекере" autocomplete="off" autocorrect="off" spellcheck="false"><button class="btn dl" id="addb">+</button></div>
