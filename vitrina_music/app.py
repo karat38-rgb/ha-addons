@@ -80,6 +80,7 @@ def init_db():
           photo TEXT, fans INT, checked REAL, searched REAL);
         CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
         CREATE TABLE IF NOT EXISTS am_artist(akey TEXT PRIMARY KEY, name TEXT, amid INT, checked REAL);
+        CREATE TABLE IF NOT EXISTS rel_am(tid TEXT PRIMARY KEY, am_id INT, checked REAL);
         CREATE TABLE IF NOT EXISTS am(id INT PRIMARY KEY, akey TEXT, artist TEXT, title TEXT, year INT, released TEXT,
           url TEXT, cover TEXT, genre TEXT, tracks INT, atmos INT, hires INT, lossless INT, checked REAL, first_seen REAL);
         CREATE INDEX IF NOT EXISTS am_akey ON am(akey);
@@ -1007,7 +1008,7 @@ def view(r, favs=None):
             "url": r["url"], "title": r["title"], "downloaded": bool(r["downloaded"]),
             "fav": is_fav(r, favs) if favs is not None else False,
             "stars": snd_plain(r)[0], "snd_label": snd_plain(r)[1],
-            "pic": video_plain(r) if r["kind"] == "concert" else ""}
+            "pic": video_plain(r) if r["kind"] == "concert" else "", "apple": apple_info(r)}
 
 
 def list_view(tab, kind, flt, period="all", cn="", limit=200, sort="new"):
@@ -1038,6 +1039,7 @@ def list_view(tab, kind, flt, period="all", cn="", limit=200, sort="new"):
         rows.sort(key=lambda r: -r["pub"])
     else:
         rows.sort(key=lambda r: -r["pub"])
+    rel_am_want([r["tid"] for r in rows[:limit]])
     out = []
     for r in rows[:limit]:
         v = view(r, favs)
@@ -1421,6 +1423,105 @@ def am_akey(x):
     return norm(re.split(r"\s+(?:feat\.?|ft\.|&|x)\s+|,\s*", x.get("artistName") or "")[0])
 
 
+# ---------------------------------------------------------------- раздача ↔ тот же альбом в Apple Music
+REL_AM = {}          # tid -> {"id","url","atmos","hires","lossless"} или None (нет в Apple)
+RELQ = []            # раздачи, которые ещё не сверяли с Apple
+
+
+def core_title(s):
+    s = s or ""
+    s = re.sub(r"\((?:[^()]*?(?:remaster|deluxe|edition|expanded|anniversary|bonus|mono|stereo|version|reissue|re-release|издани|ремастер|переиздан)[^()]*)\)", " ", s, flags=re.I)
+    s = re.sub(r"\[[^\]]*\]", " ", s)
+    s = re.sub(r"\s[-–]\s(?:single|ep)\s*$", "", s.strip(), flags=re.I)
+    return norm(s)
+
+
+def rel_am_load():
+    with db() as c:
+        rows = c.execute("SELECT x.tid, x.am_id, a.url, a.atmos, a.hires, a.lossless FROM rel_am x LEFT JOIN am a ON a.id=x.am_id").fetchall()
+    for r in rows:
+        REL_AM[r["tid"]] = {"id": r["am_id"], "url": r["url"], "atmos": bool(r["atmos"]), "hires": bool(r["hires"]),
+                            "lossless": bool(r["lossless"])} if r["am_id"] and r["url"] else None
+
+
+def rel_am_want(tids, front=False):
+    new = [t for t in tids if t not in REL_AM and t not in RELQ]
+    if front:
+        RELQ[:0] = new
+    else:
+        RELQ.extend(new[:400 - len(RELQ)] if len(RELQ) < 400 else [])
+
+
+def am_rank(m):
+    return 4 if m["atmos"] else 3 if m["hires"] else 2 if m["lossless"] else 1
+
+
+def apple_info(r):
+    """Что знаем о том же альбоме в Apple Music и стоит ли вообще смотреть на трекер."""
+    m = REL_AM.get(r["tid"], False)
+    if m is False:
+        return {"state": "checking"}
+    if m is None:
+        return {"state": "none"}
+    tr = SND_RANK.get(r["snd"], 1)
+    ap = am_rank(m)
+    if r["kind"] == "concert":
+        better = True            # в Apple только звук, на трекере — концерт с картинкой
+    else:
+        better = tr > ap or (r["snd"] == "mch" and ap == 3 and not m["atmos"])   # многоканальный лучше стерео Hi-Res
+    q = "Dolby Atmos" if m["atmos"] else "Hi-Res" if m["hires"] else "без потерь (как CD)" if m["lossless"] else "сжатый"
+    return {"state": "found", "url": m["url"], "q": q, "better": better}
+
+
+def rel_am_check(tid):
+    with db() as c:
+        r = c.execute("SELECT * FROM rel WHERE tid=?", (tid,)).fetchone()
+    if not r:
+        return
+    album = (r["album"] or "").split(" / ")
+    cores = [core_title(a) for a in album if core_title(a)]
+    best = None
+    if cores and r["artist"]:
+        with db() as c:      # сначала — что уже проверено в каталоге
+            for x in c.execute("SELECT * FROM am WHERE akey=?", (r["akey"],)):
+                if core_title(x["title"]) in cores:
+                    if not best or am_rank(dict(x)) > am_rank(dict(best)):
+                        best = x
+        if not best:
+            art = re.split(r"\s*(?:,|&|/| feat\.?| ft\.)\s*", r["artist"])[0]
+            term = "%s %s" % (art, album[-1] if re.search(r"[a-z]", album[-1], re.I) and len(album) > 1 else album[0])
+            term = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", term)
+            d = json.loads(am_get("https://itunes.apple.com/search?" + urllib.parse.urlencode(
+                {"term": term[:100], "entity": "album", "country": AM_COUNTRY, "limit": 15})))
+            an = set(norm(art).split())
+            cyr = bool(re.search(r"[а-яё]", art, re.I))
+            cands = []
+            for x in d.get("results") or []:
+                if x.get("wrapperType") != "collection" or core_title(x.get("collectionName")) not in cores:
+                    continue
+                if not cyr and an and not (an & set(norm(x.get("artistName")).split())):
+                    continue
+                cands.append(x)
+            cands.sort(key=lambda x: -(x.get("trackCount") or 0))
+            for x in cands[:2]:
+                with db() as c:
+                    k = c.execute("SELECT * FROM am WHERE id=?", (x["collectionId"],)).fetchone()
+                if not k:
+                    try:
+                        am_put(x, am_akey(x), x.get("artistName") or "", am_badges((x.get("collectionViewUrl") or "").split("?")[0]))
+                    except Exception as e:
+                        log("Apple Music сверка: %s" % e)
+                        continue
+                    with db() as c:
+                        k = c.execute("SELECT * FROM am WHERE id=?", (x["collectionId"],)).fetchone()
+                if k and (not best or am_rank(dict(k)) > am_rank(dict(best))):
+                    best = k
+    with LOCK, db() as c:
+        c.execute("INSERT OR REPLACE INTO rel_am(tid, am_id, checked) VALUES(?,?,?)", (tid, best["id"] if best else 0, NOW()))
+    REL_AM[tid] = {"id": best["id"], "url": best["url"], "atmos": bool(best["atmos"]), "hires": bool(best["hires"]),
+                   "lossless": bool(best["lossless"])} if best else None
+
+
 def am_drain():
     """Альбомы из поиска — без очереди, пока человек ждёт."""
     while AM["albq"]:
@@ -1553,6 +1654,15 @@ def am_worker():
             if AM["albq"]:
                 am_drain()
                 continue
+            if RELQ:
+                t = RELQ.pop(0)
+                AM["busy"] = "сверяю раздачи с Apple Music (осталось %d)" % len(RELQ)
+                try:
+                    rel_am_check(t)
+                except Exception as e:
+                    log("Apple Music сверка %s: %s" % (t, e))
+                AM["busy"] = ""
+                continue
             if AM["queue"]:
                 k, n = AM["queue"].pop(0)
                 am_scan(k, n, singles=True)
@@ -1560,13 +1670,13 @@ def am_worker():
             todo = am_want()
             if not todo:
                 for _ in range(1800):          # ждём час, но поиск обслуживаем сразу
-                    if AM["albq"] or AM["queue"]:
+                    if AM["albq"] or AM["queue"] or RELQ:
                         break
                     time.sleep(2)
                 continue
             favs = fav_keys()
             for k, n in todo[:20]:
-                if AM["queue"] or AM["albq"]:
+                if AM["queue"] or AM["albq"] or RELQ:
                     break
                 am_scan(k, n, singles=k in favs)
         except Exception:
@@ -1800,6 +1910,7 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/artists":
                 return self.send(200, artists_view(qs.get("cn", "")))
             if u.path == "/api/details":
+                rel_am_want([qs.get("tid") or ""], front=True)
                 return self.send(200, details(qs.get("tid") or ""))
             if u.path == "/api/album":
                 return self.send(200, album_view(qs.get("key") or "", qs.get("name") or "", qs.get("title") or ""))
@@ -1929,6 +2040,10 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .warn{color:#e8a25c!important}
 .snd .gs{font-weight:500;color:var(--muted);font-size:11.5px;margin-left:4px}
 .vd{font-size:12.5px;color:#c3c8d0;margin-top:2px}
+.aml{display:inline-flex;align-items:center;gap:5px;flex:none!important;padding:6px 10px;border-radius:14px;background:#2a2e37;color:var(--text);font:600 12.5px/1.1 inherit;text-decoration:none;white-space:nowrap}
+.aml b{color:#fa586a;font-weight:700}
+.aml .q{color:var(--muted);font-weight:500}
+.same{font-size:12px;color:var(--muted);margin-top:6px}
 .acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:9px;align-items:center}
 .btn{border:0;border-radius:10px;padding:10px 14px;font:600 14px/1 inherit;color:#fff;background:#3a3f4a}
 .btn.dl{background:var(--acc);color:#06201f}
@@ -1964,8 +2079,8 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .about .facts{font-size:14px;color:#c3c8d0;padding:2px 4px 4px}
 .alb{display:flex;gap:10px;overflow-x:auto;padding:0 2px 6px;scrollbar-width:none;-webkit-overflow-scrolling:touch}.alb::-webkit-scrollbar{display:none}
 a.ab{text-decoration:none;display:block}
-.ab{flex:none;width:118px;border:0;background:none;color:var(--text);padding:0;text-align:left;font:inherit}
-.ab img{width:118px;height:118px;border-radius:10px;object-fit:cover;background:#262a33;display:block}
+.ab{flex:none;width:92px;border:0;background:none;color:var(--text);padding:0;text-align:left;font:inherit}
+.ab img{width:92px;height:92px;border-radius:10px;object-fit:cover;background:#262a33;display:block}
 .ab .at{font-size:12.5px;font-weight:600;line-height:1.25;margin-top:5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;pointer-events:none}
 .ab .ay{font-size:11.5px;color:var(--muted);pointer-events:none}
 .ab .ah{font-size:11.5px;font-weight:700;color:#7fd6a6;pointer-events:none}.ab .ah.r6,.ab .ah.r4{color:var(--acc)}
@@ -2039,6 +2154,8 @@ function chips(){const el=document.getElementById('flt');const show=['concert','
 document.getElementById('flt').onclick=e=>{const b=e.target.closest('[data-f]');if(!b)return;S.f[S.tab]=b.dataset.f;load()};
 const ini=n=>esc((n||'?').split(/\s+/).map(w=>w[0]).slice(0,2).join('').toUpperCase());
 function sndp(r,big){return `<div class="snd s${r.stars}"${big?' style="font-size:16px"':''}><span class="stars">${'★'.repeat(r.stars)}<span class="off">${'★'.repeat(5-r.stars)}</span></span> ${esc(r.snd_label)}${r.sure?'':'<span class="gs">скорее всего</span>'}</div>`}
+function aml(a,big){return a&&a.state==='found'?`<a class="aml"${big?' style="font-size:14px;padding:8px 12px"':''} ${amHref(a.url)}><b>▶</b> Apple Music <span class="q">${esc(a.q)}</span></a>`:''}
+function trOk(r){return !(r.apple&&r.apple.state==='found'&&!r.apple.better)}
 function item(r){
   const sub=[r.year,r.size].filter(Boolean).join(' · ');
   return `<div class="it ${r.kind}"><img class="cv" loading="lazy" src="/cover/${esc(r.tid)}" alt="" data-det="${esc(r.tid)}">
@@ -2048,9 +2165,11 @@ function item(r){
    ${r.pic?`<div class="vd">Картинка: ${esc(r.pic)}</div>`:''}
    ${r.seeders<3&&!r.dl&&!r.downloaded?'<div class="vd warn">Мало раздающих — может качаться долго</div>':''}
    ${r.dl?`<div class="dlst ${r.dl.done?'ok':r.dl.problem?'bad':''}">${esc(r.dl.state)}</div>`:''}
-   <div class="acts">${r.dl?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>
+   ${aml(r.apple)?`<div style="margin-top:7px">${aml(r.apple)}</div>`:''}
+   ${trOk(r)||r.dl||r.downloaded?'':'<div class="same">В Apple Music не хуже — скачивать незачем</div>'}
+   <div class="acts">${r.dl?'':`${trOk(r)||r.downloaded?`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>`:''}
      <button class="btn" data-hide="${esc(r.tid)}" data-akey="${esc(r.akey)}">Неинтересно</button>`}
-     <button class="lnk" data-det="${esc(r.tid)}">Подробнее ›</button></div></div></div>`}
+     ${trOk(r)?`<button class="lnk" data-det="${esc(r.tid)}">Подробнее ›</button>`:''}</div></div></div>`}
 function list(d,el,empty){el.innerHTML=d.length?`<div class="cnt">${d.length>=200?'Первые 200':d.length} · ${S.tab==='top'||S.sort==='best'&&S.tab!=='dl'?'лучшие сверху: звук, сиды, скачивания, мои артисты':S.tab==='dl'?'загрузки':'новые сверху'}</div>`+d.map(item).join(''):`<div class="empty">${empty}</div>`}
 async function load(keep){
   const L=document.getElementById('list'),y=window.scrollY;chips();
@@ -2090,7 +2209,7 @@ function amItem(x){return `<div class="it"><a ${amHref(x.url)}><img class="cv" l
    <div class="mt"><button class="ar" data-art="${esc(x.akey)}" data-aname="${esc(x.artist)}">${esc(x.artist)}</button>
    <div class="al">${esc(x.title)}</div><div class="sub">${esc([x.year,x.single?'сингл':'',x.genre,x.new?'новинка':''].filter(Boolean).join(' · '))}</div>
    <div class="snd ${x.atmos?'s5':x.hires?'s3':''}">${esc(amq(x))}</div>
-   <div class="acts"><a class="btn dl" style="text-decoration:none" ${amHref(x.url)}>Открыть в Apple Music</a></div></div></div>`}
+   <div class="acts"><a class="aml" ${amHref(x.url)}><b>▶</b> Apple Music</a></div></div></div>`}
 function renderAM(L,d,v){const what=v==='hires'?'в Hi-Res':'в Atmos';
   const gch=(d.genres||[]).length?`<div class="chips" style="margin:0 0 10px">${d.genres.map(g=>`<button data-g="${g.k}" class="${S.g===g.k?'on':''}">${esc(g.t)} ${g.n}</button>`).join('')}</div>`:'';
   const head=amBox()+gch+`<div class="cnt">${d.total} альбомов ${what}${v==='fav'?' у моих артистов':''} · проверено артистов: ${d.artists}, альбомов: ${d.albums}${d.busy?'<br>сейчас проверяю: '+esc(d.busy):''}</div>
@@ -2164,9 +2283,11 @@ async function openDet(tid){const L=pvOpen(PV.length?PV[PV.length-1].name||'На
       ${r.pic?`<h3>Картинка</h3><div class="ln">${esc(r.pic)}</div>`:''}
       <h3>Что это</h3><div class="ln">${i.error?esc(r.size):esc(i.what||r.size)}</div>
       ${r.seeders<3?'<div class="sub warn">Мало раздающих — может качаться долго</div>':''}
-      <div class="acts" style="margin-top:18px">${r.dl?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>`}</div>
+      ${aml(r.apple)?`<div style="margin-top:14px">${aml(r.apple,1)}</div>`:''}
+      ${trOk(r)?'':'<div class="same">В Apple Music не хуже, чем на трекере — скачивать незачем</div>'}
+      <div class="acts" style="margin-top:18px">${r.dl||!(trOk(r)||r.downloaded)?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${esc(r.tid)}">${r.downloaded?'В загрузках ✓':'Скачать'}</button>`}</div>
       ${(()=>{const fl=(i.files||[]).map(f=>f[0]),tr=fl.length?fl:(r.tracks||[]).map(t=>t[0]);return tr.length?`<details class="mem" style="margin-top:16px"><summary>${fl.length&&!(i.what||'').includes('трек')?'Файлы':'Треки'} (${tr.length+(fl.length?i.more||0:0)})</summary>`+tr.map((t,k)=>`<div class="tk"><span class="n">${k+1}</span><span>${esc(t)}</span></div>`).join('')+'</details>':''})()}
-      <a class="ext" target="_blank" rel="noopener" href="${esc(r.url)}" style="font-size:12.5px">Подробно на трекере ↗</a>`}
+      ${trOk(r)?`<a class="ext" target="_blank" rel="noopener" href="${esc(r.url)}" style="font-size:12.5px">Подробно на трекере ↗</a>`:''}`}
   catch(e){box.innerHTML='<div class="empty">Не получилось: '+esc(e.message)+'</div>'}}
 async function openAlbum(key,name,title){const L=pvOpen(PV.length?PV[PV.length-1].name||'Назад':'Музыка');L.name=title;
   L.el.innerHTML=`<div class="pvh">${navh(PV.length>1?PV[PV.length-2].name||'Назад':'Музыка')}</div><div class="det"><div class="al" style="font-size:19px;font-weight:700">${esc(title)}</div><div class="sub">${esc(name)}</div><div class="alist"><div class="empty">Ищу раздачи этого альбома на трекере…</div></div></div>`;
@@ -2244,6 +2365,7 @@ def main():
         OPT["jackett_url"], "ключ есть" if OPT["jackett_api_key"] else "БЕЗ КЛЮЧА", OPT["transmission_url"]))
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=wiki_worker, daemon=True).start()
+    rel_am_load()
     threading.Thread(target=am_worker, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
