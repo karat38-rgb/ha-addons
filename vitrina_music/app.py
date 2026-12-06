@@ -1467,6 +1467,11 @@ def am_view(f="atmos", cn="", sort="new"):
         rows = c.execute("SELECT * FROM am WHERE %s=1" % col).fetchall()
         n_art = c.execute("SELECT COUNT(*) FROM am_artist WHERE amid>0").fetchone()[0]
         n_alb = c.execute("SELECT COUNT(*) FROM am").fetchone()[0]
+    # тот же вкус, что и в остальных вкладках: скрытые артисты и жанры (жанр — из Apple)
+    blocked, t = blocked_keys(), taste()
+    rows = [r for r in rows if r["akey"] not in blocked and not taste_hidden(
+        {"akey": r["akey"], "artist": r["artist"], "album": r["title"], "title": r["title"],
+         "genre": r["genre"] or "", "cat": None}, favs, t, o)]
     if cn in ("ru", "fo"):
         rows = [r for r in rows if origin_of_artist(r["akey"], r["artist"], o) == cn]
     if sort == "fav":
