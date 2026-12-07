@@ -1400,7 +1400,14 @@ def _caller():
     return " < ".join(f.name for f in reversed(st[-3:]))
 
 
+# 07.12: Transmission на время переноса на ПК больше НЕ останавливаем. Раньше пауза давала 118 МБ/с вместо 43,
+# но перенос теперь и так не быстрее 50 МБ/с, а утренняя очередь замен держала все загрузки на паузе часами.
+PAUSE_TR_DURING_COPY = False
+
+
 def tr_pause_all():
+    if not PAUSE_TR_DURING_COPY:
+        return []
     res = transmission("torrent-get", {"fields": ["id", "status"]})
     ids = [t["id"] for t in (res.get("arguments") or {}).get("torrents") or [] if t["status"] in (3, 4, 5, 6)]
     if ids:
