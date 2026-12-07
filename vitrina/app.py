@@ -980,7 +980,11 @@ def br_push_once(url, tok):
     try:
         d_new, s_new, tabs, sids = br_delta(tmp, prev)
         sent, what = None, ""
-        if prev is not None:
+        full_ts = (prev or {}).get("full_ts") or 0
+        h = datetime.now(MSK).hour
+        # полная копия раз в сутки ночью (3–6 МСК) — сверка; если ночью не вышло — не позже чем через 30 ч
+        need_full = prev is None or (time.time() - full_ts > 20 * 3600 and 3 <= h < 6) or time.time() - full_ts > 30 * 3600
+        if not need_full:
             body = gzip.compress(json.dumps({"base": prev["id"], "id": bid, "last_sync": STATUS.get("last_sync") or time.time(),
                                              "tables": tabs, "sid": sids}, ensure_ascii=False, default=str).encode(), 6)
             code, res = br_post(url, tok, body, "delta") if len(body) < 20 * 2**20 else (409, "много изменений")
@@ -998,9 +1002,9 @@ def br_push_once(url, tok):
             code, res = br_post(url, tok, body, "full")
             if code != 200:
                 raise RuntimeError("VPS ответил %s: %s" % (code, res))
-            sent, what = len(body), "полная копия"
+            sent, what, full_ts = len(body), "полная копия", time.time()
         with open(BR_SENT + ".tmp", "w") as f:
-            json.dump({"id": bid, "d": d_new, "s": s_new}, f)
+            json.dump({"id": bid, "d": d_new, "s": s_new, "full_ts": full_ts}, f)
         os.replace(BR_SENT + ".tmp", BR_SENT)
         log("Blackroom: отправлено %.0f КБ (%s) за %.0f с" % (sent / 1024, what, time.time() - t0))
     finally:
