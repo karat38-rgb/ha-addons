@@ -881,9 +881,12 @@ def worker():
 
 # ---------------------------------------------------------------- Blackroom: выгрузка и приём
 BR_TABLES = ("films", "releases", "tv_seasons")
+BR_PK = {"films": ("key",), "releases": ("hash",), "tv_seasons": ("tmdb_id", "season")}
+BR_VOL = {"releases": ("sid", "pir")}        # число раздающих меняется постоянно — шлём отдельно, коротко
+BR_SENT = os.path.join(DATA, "br_sent.json")  # что уже лежит на VPS: отпечатки строк после прошлой отправки
 
 
-def br_export():
+def br_export(bid=""):
     """Копия базы для «Витрины Blackroom»: только фильмы, раздачи и сезоны (то же, что публично на трекерах + TMDB).
     Без медиатеки, скрытого, загрузок, замен, корзины, Zidoo и настроек. Баллы — без вкусов Димы."""
     tmp = os.path.join(DATA, "br_export.db")
@@ -901,11 +904,16 @@ def br_export():
         c.execute("UPDATE x.films SET hidden=0")
         c.execute("UPDATE x.releases SET hidden=0, downloaded=0, downloaded_at=NULL")
         c.execute("INSERT INTO x.state(k,v) VALUES('br_last_sync', ?)", (str(STATUS.get("last_sync") or time.time()),))
+        c.execute("INSERT INTO x.state(k,v) VALUES('br_id', ?)", (bid,))
         c.commit()
         c.execute("DETACH DATABASE x")
     rescore_all(tmp, dict(OPT, **NEUTRAL))
     with sqlite3.connect(tmp) as c:
         c.execute("VACUUM")
+    return tmp
+
+
+def br_gzip(tmp):
     with open(tmp, "rb") as fi, gzip.open(tmp + ".gz", "wb", 6) as fo:
         while True:
             b = fi.read(1 << 20)
@@ -916,6 +924,90 @@ def br_export():
     return tmp + ".gz"
 
 
+def br_delta(tmp, prev):
+    """Отпечатки всех строк копии и (если есть прошлая отправка) только новые/изменённые строки,
+    удалённые ключи и изменившееся число раздающих."""
+    d_new, s_new = {}, {}
+    tabs = {t: {"cols": [], "rows": [], "del": []} for t in BR_TABLES}
+    sids = []
+    with sqlite3.connect(tmp) as c:
+        for t in BR_TABLES:
+            cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
+            tabs[t]["cols"] = cols
+            pki = [cols.index(k) for k in BR_PK[t]]
+            vi = [cols.index(k) for k in BR_VOL.get(t, ())]
+            for row in c.execute("SELECT * FROM %s" % t):
+                key = t + json.dumps([row[i] for i in pki], ensure_ascii=False)
+                base = [v for i, v in enumerate(row) if i not in vi]
+                dg = hashlib.blake2b(json.dumps(base, ensure_ascii=False, default=str).encode(), digest_size=8).hexdigest()
+                d_new[key] = dg
+                vol = [row[i] for i in vi]
+                if vi:
+                    s_new[key] = vol
+                if prev is None:
+                    continue
+                if prev["d"].get(key) != dg:
+                    tabs[t]["rows"].append(list(row))
+                elif vi and prev["s"].get(key) != vol:
+                    sids.append([row[pki[0]]] + vol)
+    if prev is not None:
+        for key in set(prev["d"]) - set(d_new):
+            t = next(x for x in BR_TABLES if key.startswith(x + "["))
+            tabs[t]["del"].append(json.loads(key[len(t):]))
+    return d_new, s_new, tabs, sids
+
+
+def br_post(url, tok, data, mode):
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"X-BR-Token": tok, "X-BR-Mode": mode, "Content-Type": "application/octet-stream"})
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            return r.status, r.read().decode()[:200]
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")[:200]
+
+
+def br_push_once(url, tok):
+    """Раз в час: на VPS уходят только изменения с прошлой отправки. Полная копия — в первый раз
+    или если на VPS база не та (потерял, пересоздан): он отвечает 409."""
+    t0 = time.time()
+    try:
+        prev = json.load(open(BR_SENT))
+    except Exception:
+        prev = None
+    bid = "%d" % (time.time() * 1000)
+    tmp = br_export(bid)
+    try:
+        d_new, s_new, tabs, sids = br_delta(tmp, prev)
+        sent, what = None, ""
+        if prev is not None:
+            body = gzip.compress(json.dumps({"base": prev["id"], "id": bid, "last_sync": STATUS.get("last_sync") or time.time(),
+                                             "tables": tabs, "sid": sids}, ensure_ascii=False, default=str).encode(), 6)
+            code, res = br_post(url, tok, body, "delta") if len(body) < 20 * 2**20 else (409, "много изменений")
+            what = "изменения: строк %d, удалено %d, сидов %d" % (sum(len(x["rows"]) for x in tabs.values()),
+                                                               sum(len(x["del"]) for x in tabs.values()), len(sids))
+            if code == 200:
+                sent = len(body)
+            elif code != 409:
+                raise RuntimeError("VPS ответил %s: %s" % (code, res))
+        if sent is None:
+            gz = br_gzip(tmp)
+            with open(gz, "rb") as f:
+                body = f.read()
+            os.remove(gz)
+            code, res = br_post(url, tok, body, "full")
+            if code != 200:
+                raise RuntimeError("VPS ответил %s: %s" % (code, res))
+            sent, what = len(body), "полная копия"
+        with open(BR_SENT + ".tmp", "w") as f:
+            json.dump({"id": bid, "d": d_new, "s": s_new}, f)
+        os.replace(BR_SENT + ".tmp", BR_SENT)
+        log("Blackroom: отправлено %.0f КБ (%s) за %.0f с" % (sent / 1024, what, time.time() - t0))
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def br_push_worker():
     url, tok = OPT.get("blackroom_push_url") or "", OPT.get("blackroom_token") or ""
     if not url or not tok:
@@ -923,16 +1015,7 @@ def br_push_worker():
     time.sleep(180)
     while True:
         try:
-            t0 = time.time()
-            gz = br_export()
-            with open(gz, "rb") as f:
-                data = f.read()
-            req = urllib.request.Request(url, data=data, method="POST",
-                                         headers={"X-BR-Token": tok, "Content-Type": "application/octet-stream"})
-            with urllib.request.urlopen(req, timeout=600) as r:
-                res = r.read().decode()[:200]
-            os.remove(gz)
-            log("Blackroom: отправлено %.1f МБ за %.0f с — %s" % (len(data) / 2**20, time.time() - t0, res))
+            br_push_once(url, tok)
         except Exception as e:
             log("Blackroom: отправка не удалась:", e)
         time.sleep(60 * 60)       # раз в час (решение Димы 07.12)
@@ -946,6 +1029,10 @@ def br_ingest(h):
     n = int(h.headers.get("Content-Length") or 0)
     if not 0 < n < 300 * 2**20:
         return h.send(413, {"error": "size"})
+    if h.headers.get("X-BR-Mode") == "delta":
+        if n > 30 * 2**20:
+            return h.send(409, {"error": "слишком большие изменения — нужна полная копия"})
+        return br_apply_delta(h, gzip.decompress(h.rfile.read(n)))
     gz, new = os.path.join(DATA, "in.db.gz"), os.path.join(DATA, "in.db")
     with open(gz, "wb") as f:
         while n > 0:
@@ -962,19 +1049,52 @@ def br_ingest(h):
         nr = c.execute("SELECT COUNT(*) FROM releases").fetchone()[0]
         nf = c.execute("SELECT COUNT(*) FROM films").fetchone()[0]
         ls = c.execute("SELECT v FROM state WHERE k='br_last_sync'").fetchone()
+        c.execute("INSERT OR IGNORE INTO state(k,v) VALUES('br_id','')")
     if ok != "ok" or nr < 1000:
         os.remove(new)
         return h.send(400, {"error": "bad db: %s, %d" % (ok, nr)})
     with LOCK:
         os.replace(new, DB_PATH)
+    br_after()
+    STATUS.update(last_sync=float(ls[0]) if ls else time.time(), last_error=None)
+    log("Blackroom: принята полная копия — раздач %d, фильмов %d" % (nr, nf))
+    return h.send(200, {"ok": True, "releases": nr, "films": nf})
+
+
+def br_after():
     load_concert_keys()
     FV_CACHE.clear()
     PERSON_CACHE.clear()
     SEARCH_IDX.update(ts=0)
     INDEX.update(ts=0)
-    STATUS.update(last_sync=float(ls[0]) if ls else time.time(), last_error=None)
-    log("Blackroom: принята база — раздач %d, фильмов %d" % (nr, nf))
-    return h.send(200, {"ok": True, "releases": nr, "films": nf})
+
+
+def br_apply_delta(h, raw):
+    d = json.loads(raw)
+    with LOCK, db() as c:
+        cur = c.execute("SELECT v FROM state WHERE k='br_id'").fetchone()
+        if not cur or cur[0] != d.get("base"):
+            return h.send(409, {"error": "нужна полная копия"})
+        n = 0
+        for t, x in (d.get("tables") or {}).items():
+            if t not in BR_PK:
+                continue
+            have = {r[1] for r in c.execute("PRAGMA table_info(%s)" % t)}
+            cols = x["cols"]
+            if not set(cols) <= have:
+                return h.send(409, {"error": "другая схема — нужна полная копия"})
+            if x["rows"]:
+                c.executemany('INSERT OR REPLACE INTO %s (%s) VALUES (%s)' % (t, ",".join('"%s"' % k for k in cols),
+                              ",".join("?" * len(cols))), x["rows"])
+            for pk in x["del"]:
+                c.execute("DELETE FROM %s WHERE %s" % (t, " AND ".join("%s=?" % k for k in BR_PK[t])), pk)
+            n += len(x["rows"]) + len(x["del"])
+        c.executemany("UPDATE releases SET sid=?, pir=? WHERE hash=?", [(a[1], a[2], a[0]) for a in d.get("sid") or []])
+        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('br_id',?)", (d["id"],))
+    br_after()
+    STATUS.update(last_sync=float(d.get("last_sync") or time.time()), last_error=None)
+    log("Blackroom: приняты изменения — строк %d, сидов %d" % (n, len(d.get("sid") or [])))
+    return h.send(200, {"ok": True, "rows": n})
 
 
 BR_GET = {"/", "/index.html", "/manifest.webmanifest", "/icon.png", "/apple-touch-icon.png",
