@@ -1411,6 +1411,7 @@ def zidoo_playing():
         return False, ""
     v = d.get("video") if isinstance(d, dict) else None
     if isinstance(v, dict) and v.get("path") and (v.get("duration") or 0) > 0:
+        PLAY["pos"], PLAY["st"] = v.get("currentPosition") or 0, v.get("status")
         return True, v.get("path")
     return False, ""
 
@@ -1452,6 +1453,57 @@ def play_guard_tick():
         state_set("tr_limit_saved", "")
         log("Zidoo: фильм выключили — обычные скорости (закачки до %s КБ/с, перенос до 50 МБ/с)" % x.get("down"))
     PLAY["on"], PLAY["path"] = on, path
+    if on:
+        auto_tune(now)
+    else:
+        PLAY.pop("tune", None)
+
+
+# Автоподбор скоростей во время фильма (Дима 07.12: «алгоритм шагами — в Витрину»).
+# Признаки перегрузки SSD роутера (Витрина не видит iowait роутера напрямую):
+#  1) фильм идёт рывками — позиция Zidoo растёт медленнее часов (буферизация);
+#  2) перенос не дотягивает до своего потолка — диск/роутер не успевает.
+# Нагрузка растёт → сначала режем закачки, потом перенос. Всё в норме 5 мин после снижения → поднимаем
+# сначала перенос, потом закачки. Пределы: перенос 8–30 МБ/с, закачки 1–8 МБ/с. Замер 07.12: при фильме
+# роутер даёт переносу ~20 МБ/с (потолок 25 — всё равно 20), iowait 10–25%.
+TUNE_COPY = (8, 30)
+TUNE_TR = (1000, 8000)
+
+
+def auto_tune(now):
+    t = PLAY.setdefault("tune", {"ts": now, "bytes": PLAY.get("bytes", 0), "pos": PLAY.get("pos", 0),
+                                 "down": 0, "tr": PLAY_TR_DOWN})
+    dt = now - t["ts"]
+    if dt < 60:
+        return
+    moved = (PLAY.get("bytes", 0) - t["bytes"]) / dt
+    adv = (PLAY.get("pos", 0) - t["pos"]) / 1000.0
+    cap = float(state_get("play_copy_rate", "0") or 0) or PLAY_COPY_RATE / 1e6
+    copying = bool(REPLACE) or "переношу" in (STATUS.get("moving") or "")
+    stutter = PLAY.get("st") == 1 and adv < dt * 0.9 and adv >= 0   # играет, но позиция отстаёт
+    short = copying and moved < cap * 1e6 * 0.85
+    new_cap, new_tr, why = cap, t["tr"], ""
+    if stutter:
+        new_tr, new_cap, why = TUNE_TR[0], max(TUNE_COPY[0], cap - 6), "фильм идёт рывками"
+    elif short and t["tr"] > TUNE_TR[0]:
+        new_tr, why = TUNE_TR[0], "перенос не успевает — сначала закачки"
+    elif short and moved < cap * 1e6 * 0.7:
+        new_cap, why = max(TUNE_COPY[0], cap - 4), "перенос не успевает"
+    elif now - t["down"] > 300 and (not copying or moved >= cap * 1e6 * 0.95):
+        if copying and cap < TUNE_COPY[1]:
+            new_cap, why = min(TUNE_COPY[1], cap + 2), "всё в норме — перенос быстрее"
+        elif t["tr"] < TUNE_TR[1]:
+            new_tr, why = min(TUNE_TR[1], t["tr"] + 1000), "всё в норме — закачки быстрее"
+    if new_tr != t["tr"]:
+        transmission("session-set", {"speed-limit-down-enabled": True, "speed-limit-down": int(new_tr)})
+    if new_cap != cap:
+        state_set("play_copy_rate", new_cap)
+        PLAY["rate_ts"] = 0
+    if why and (new_cap != cap or new_tr != t["tr"]):
+        log("скорость при фильме: %s → перенос %g МБ/с, закачки %d МБ/с (перенос шёл %.1f МБ/с, фильм %.0f с за %.0f с)"
+            % (why, new_cap, new_tr // 1000, moved / 1e6, adv, dt))
+    down = now if (new_cap < cap or new_tr < t["tr"]) else t["down"]
+    PLAY["tune"] = {"ts": now, "bytes": PLAY.get("bytes", 0), "pos": PLAY.get("pos", 0), "down": down, "tr": new_tr}
 
 
 def torrents_status_now():
@@ -1880,6 +1932,7 @@ def copy_file(src, dst, size, h, done_before, total):
                     k = w.write(mv)
                     mv = mv[k:]
                 n += len(b)
+                PLAY["bytes"] = PLAY.get("bytes", 0) + len(b)
                 # не быстрее 50 МБ/с; пока на Zidoo идёт фильм — 30 МБ/с (запас под фильм, см. play_guard)
                 t0 = max(t0, time.time() - 2) + len(b) / pc_rate()
                 if t0 > time.time():
