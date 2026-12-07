@@ -1403,6 +1403,12 @@ def _caller():
 # 07.12: Transmission на время переноса на ПК больше НЕ останавливаем. Раньше пауза давала 118 МБ/с вместо 43,
 # но перенос теперь и так не быстрее 50 МБ/с, а утренняя очередь замен держала все загрузки на паузе часами.
 PAUSE_TR_DURING_COPY = False
+# Кнопка возврата на странице Transmission: Витрина на экране «Домой» айфона открыта без панели Safari,
+# своей кнопки «назад» там нет — без неё из Transmission в Витрину не вернуться.
+TR_BACK = ('<a href="/#dl" style="position:fixed;right:12px;bottom:calc(64px + env(safe-area-inset-bottom));'
+           'z-index:2147483647;background:#0a84ff;color:#fff;padding:11px 16px;border-radius:22px;'
+           'font:600 16px -apple-system,system-ui,sans-serif;text-decoration:none;'
+           'box-shadow:0 2px 10px rgba(0,0,0,.35)">‹ Витрина</a>')
 
 
 def tr_pause_all():
@@ -1902,6 +1908,44 @@ def tmdb_image(path, size="original"):
         return r.read()
 
 
+def free_title(title, ext, cur, tid):
+    """Две копии одного фильма рядом («скачано рядом») не должны получить одно имя: иначе Transmission
+    считает новой раздачей файл старой (07.12 так было с «Хищником»). Занято — «… (2)», «… (3)»."""
+    sc = smb(LOCS["router:download"][0])
+    res = transmission("torrent-get", {"fields": ["id", "name", "downloadDir"]})
+    taken = {x["name"] for x in (res.get("arguments") or {}).get("torrents") or []
+             if x["id"] != tid and x["downloadDir"].rstrip("/").endswith("/Transmision/download")}
+    for n in range(1, 10):
+        cand = title if n == 1 else "%s (%d)" % (title, n)
+        if cand + ext == cur:
+            return cand
+        if cand + ext in taken:
+            continue
+        try:
+            sc.stat(unc("router:download", cand + ext))
+        except OSError:
+            return cand
+    raise RuntimeError("все имена «%s (2…9)» заняты" % title)
+
+
+def lib_rename(old, new, folder=False):
+    """Медиатека Витрины: путь фильма на роутере после переименования (иначе «Коллекция» его не найдёт)."""
+    lib = json.loads(state_get("library", "[]"))
+    n = 0
+    for x in lib:
+        p = x.get("path") or ""
+        if x.get("loc") != "router:download":
+            continue
+        if not folder and p == old:
+            x["path"] = new
+            n += 1
+        elif folder and p.startswith(old + "/"):
+            x["path"] = new + p[len(old):]
+            n += 1
+    if n:
+        state_set("library", json.dumps(lib, ensure_ascii=False))
+
+
 def name_one(t, rel, f):
     """Переименовать докачанный фильм и положить рядом описание, постер и фон."""
     files = t["files"]
@@ -1918,8 +1962,10 @@ def name_one(t, rel, f):
     old_side = sidecars("router:download", old_dir, old_base) if "/" not in mv["name"] else []
     if "/" not in mv["name"] and len(files) == 1:
         ext = os.path.splitext(mv["name"])[1]
+        title = free_title(title, ext, mv["name"], t["id"])
         if mv["name"] != title + ext:
             transmission("torrent-rename-path", {"ids": [t["id"]], "path": mv["name"], "name": title + ext})
+            lib_rename(mv["name"], title + ext)
             zidoo_note("router:download", mv["name"], "router:download", title + ext, t.get("doneDate"))
             for nm in old_side:
                 try:
@@ -1928,8 +1974,10 @@ def name_one(t, rel, f):
                     pass
         video = title + ext
     else:
+        title = free_title(title, "", top, t["id"])
         if top != title:
             transmission("torrent-rename-path", {"ids": [t["id"]], "path": top, "name": title})
+            lib_rename(top, title, folder=True)
             for f_ in files:
                 zidoo_note("router:download", f_["name"], "router:download", title + f_["name"][len(top):], t.get("doneDate"))
         video = title + inner
@@ -2197,6 +2245,21 @@ def zidoo_note(src_loc, src_path, dst_loc, dst_path, done_ts):
     with LOCK, db() as c:
         c.execute("INSERT INTO zidoo_moves(ts, src_loc, src_path, dst_loc, dst_path, done_ts, state, tries) "
                   "VALUES(?,?,?,?,?,?,'new',0)", (time.time(), src_loc, src_path, dst_loc, dst_path, done_ts or 0))
+
+
+def fix_predator_trash():
+    """Разово (07.12): старая копия «Хищника» (83 ГБ) перенесена в корзину вручную — у записи №7 был старый путь,
+    потому что 05.12 файл переименовали, а медиатеку не поправили. Возврат — под старым именем, чтобы не задеть новую."""
+    if state_get("fix_predator7"):
+        return
+    with LOCK, db() as c:
+        t = c.execute("SELECT * FROM trash WHERE id=7").fetchone()
+        if t and t["state"] == "error" and t["loc"] == "router:download":
+            dst = trash_unc("router:download", "7 PREDATOR") + "\\Хищник (1987) 4K HDR Remux.mkv"
+            c.execute("UPDATE trash SET state='trash', moved=?, msg=?, moves=? WHERE id=7",
+                      (time.time(), "7 PREDATOR", json.dumps([["PREDATOR (1987).mkv", dst]], ensure_ascii=False)))
+    state_set("fix_predator7", "1")
+    log("коллекция: №7 «PREDATOR» — в корзине (перенесено вручную)")
 
 
 def zidoo_fix_old_replacements():
@@ -2506,6 +2569,7 @@ def replace_worker():
         except Exception as e:
             log("замена:", e)
         try:
+            fix_predator_trash()
             trash_tick()
         except Exception as e:
             log("коллекция:", e)
@@ -3887,6 +3951,8 @@ class H(BaseHTTPRequestHandler):
             code, data, rh = e.code, e.read(), e.headers
         except Exception as e:
             code, data, rh = 502, ("Transmission не отвечает: %s" % e).encode(), {}
+        if code == 200 and "text/html" in (rh.get("Content-Type") or "") and b"</body>" in data:
+            data = data.replace(b"</body>", TR_BACK.encode() + b"</body>", 1)
         self.send_response(code)
         for h in ("Content-Type", "X-Transmission-Session-Id", "Last-Modified"):
             if rh.get(h):
@@ -4312,6 +4378,7 @@ function toast(t){const e=document.getElementById('toast');e.textContent=t;e.cla
 function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
 seg('tabs','tab');seg('kinds','kind');seg('lvl','lvl');seg('srt','srt');seg('dls','dl');
+if(location.hash==='#dl'){S.tab='dl';document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x.dataset.v==='dl'));history.replaceState(null,'','/')}
 function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d<60?d+' дн. назад':d<730?Math.round(d/30.4)+' мес. назад':Math.floor(d/365)+' г. назад'}
 function audio(a){if(!a.length)return '<div class="aud"><div class="other">дорожки ещё не известны</div></div>';
   return '<div class="aud">'+a.slice(0,7).map(x=>`<div class="${x.ru?'ru':'other'}"><span class="l">${esc((x.lang||'?').slice(0,3).toUpperCase())}</span><span>${esc(x.codec)} ${esc(x.ch)}${x.kbps?' · '+x.kbps+' кбит/с':''}${x.nice?' — <b>'+esc(x.nice)+'</b>':''}${x.title&&x.title!==x.nice?(x.nice?' <span class="raw">('+esc(x.title)+')</span>':' — '+esc(x.title)):''}</span></div>`).join('')+(a.length>7?`<div class="other"><span class="l"></span><span>ещё ${a.length-7}…</span></div>`:'')+'</div>'}
@@ -4435,7 +4502,7 @@ function sndHTML(d){return d.length?`<div class="sub" style="padding:0 4px 6px">
         <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
         <div class="rl">${esc(r.rel)}</div>${r.have&&r.have.length?`<div class="hv">У вас есть: ${esc(r.have.join('; '))}</div>`:''}</div><div class="pcard" hidden></div>`).join('')
         :'<div class="empty">Ничего не нашлось</div>'}
-function filmsHTML(d){const tr=S.tab==='dl'?'<a class="trl" href="/transmission/web/" target="_blank" rel="noopener">Открыть Transmission ›</a><div class="sub" style="padding:0 4px 10px">Работает дома и с включённым WireGuard, пароль не нужен</div>':'';
+function filmsHTML(d){const tr=S.tab==='dl'?'<a class="trl" href="/transmission/web/">Открыть Transmission ›</a><div class="sub" style="padding:0 4px 10px">Работает дома и с включённым WireGuard, пароль не нужен</div>':'';
   return tr+(d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>'))}
 const gbs=g=>g>=1000?(g/1024).toFixed(1).replace('.',',')+' ТБ':Math.round(g)+' ГБ';
 function colHTML(d){
