@@ -1,5 +1,5 @@
 name: Витрина
-version: "0.1.64"
+version: "0.1.65"
 slug: vitrina
 description: Новинки в коллекционном качестве из JacRed с постерами TMDB и кнопкой «Скачать» в Transmission на роутере.
 arch:
@@ -167,3 +167,5 @@ schema:
     - str
   authors:
     - str
+  blackroom_push_url: str?
+  blackroom_token: password?

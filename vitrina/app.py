@@ -32,6 +32,14 @@ DEFAULTS = {
 }
 
 
+# «Витрина Blackroom» (U-BR): демо для коллег на VPS. Только просмотр: без Transmission, ПК, Zidoo, роутера, HA,
+# медиатеки и вкусовых фильтров Димы. Данные присылает домашняя Витрина (br_push_worker) — дом наружу не открыт.
+BLACKROOM = os.environ.get("BLACKROOM") == "1"
+BR_TOKEN = os.environ.get("BR_TOKEN", "")
+NEUTRAL = {"exclude_genres": [], "comedy_min_rating": 0, "min_year": 0, "classic_min_rating": 0, "classic_min_votes": 0,
+           "directors": [], "actors": [], "franchises": [], "studios": [], "authors": []}
+
+
 def load_opts():
     o = dict(DEFAULTS)
     try:
@@ -40,6 +48,8 @@ def load_opts():
     except FileNotFoundError:
         pass
     o["jacred_url"] = o["jacred_url"].rstrip("/")
+    if BLACKROOM:
+        o.update(NEUTRAL)
     return o
 
 
@@ -59,9 +69,9 @@ def db():
     return c
 
 
-def init_db():
+def init_db(path=None):
     os.makedirs(POSTERS, exist_ok=True)
-    with db() as c:
+    with (sqlite3.connect(path) if path else db()) as c:
         c.executescript("""
         CREATE TABLE IF NOT EXISTS films(
           key TEXT PRIMARY KEY, kind TEXT, name TEXT, orig TEXT, year INT,
@@ -398,7 +408,8 @@ def wanted(t, f, kind):
     return size >= 40e9 and not f["rip"]
 
 
-def release_score(t, f):
+def release_score(t, f, o=None):
+    o = o or OPT
     s, why = 0, []
     q = t.get("quality") or 0
     if f["remux"]:
@@ -416,10 +427,10 @@ def release_score(t, f):
         s += 5
     text = (t.get("title") or "") + " " + " ".join(t.get("voices") or []) + " " + \
         " ".join(a["title"] for a in f["aud"])
-    for st in OPT["studios"]:
+    for st in o["studios"]:
         if st and st.lower() in text.lower():
             s += 10; why.append(st); break
-    for au in OPT["authors"]:
+    for au in o["authors"]:
         if au and re.search(r"\b" + re.escape(au) + r"\b", text, re.I):
             s += 15; why.append("автор " + au); break
     return s, why
@@ -660,18 +671,19 @@ def enrich_trailers():
         time.sleep(0.15)
 
 
-def film_score(f):
+def film_score(f, o=None):
+    o = o or OPT
     s, why = 0, []
     dirs = json.loads(f["directors"] or "[]")
     cast = json.loads(f["cast"] or "[]")
-    for d in OPT["directors"]:
+    for d in o["directors"]:
         if any(d.lower() == x.lower() for x in dirs):
             s += 30; why.append("режиссёр " + d); break
-    for a in OPT["actors"]:
+    for a in o["actors"]:
         if any(a.lower() == x.lower() for x in cast):
             s += 30; why.append(a); break
     hay = " ".join([f["collection"] or "", f["name"] or "", f["orig"] or ""]).lower()
-    for fr in OPT["franchises"]:
+    for fr in o["franchises"]:
         if fr and fr.lower() in hay:
             s += 40; why.append("франшиза: " + fr); break
     r, v = f["rating"] or 0, f["votes"] or 0
@@ -743,10 +755,11 @@ def enrich_batch(todo):
     return progress
 
 
-def rescore_all():
-    with LOCK, db() as c:
+def rescore_all(path=None, o=None):
+    with LOCK, (sqlite3.connect(path) if path else db()) as c:
+        c.row_factory = sqlite3.Row
         for f in c.execute("SELECT * FROM films WHERE tmdb_done=1").fetchall():
-            sc, why = film_score(f)
+            sc, why = film_score(f, o)
             c.execute("UPDATE films SET film_score=?, why=? WHERE key=?",
                       (sc, json.dumps(why, ensure_ascii=False), f["key"]))
         kinds = {f["key"]: (f["kind"], f["year"]) for f in c.execute("SELECT key, kind, year FROM films")}
@@ -758,7 +771,7 @@ def rescore_all():
             if kind == "concert":
                 t["concert"] = True
             fl = classify(t, ff)
-            sc, why = release_score(t, fl)
+            sc, why = release_score(t, fl, o)
             rv, ra = rank_tf(t, fl)
             c.execute("""UPDATE releases SET score=?, why=?, rv=?, ra=?, ffprobe=?,
                            seasons=COALESCE(seasons, ?), episodes=COALESCE(episodes, ?), year=COALESCE(year, ?) WHERE hash=?""",
@@ -866,6 +879,108 @@ def worker():
         time.sleep(max(5, int(OPT["poll_minutes"])) * 60)
 
 
+# ---------------------------------------------------------------- Blackroom: выгрузка и приём
+BR_TABLES = ("films", "releases", "tv_seasons")
+
+
+def br_export():
+    """Копия базы для «Витрины Blackroom»: только фильмы, раздачи и сезоны (то же, что публично на трекерах + TMDB).
+    Без медиатеки, скрытого, загрузок, замен, корзины, Zidoo и настроек. Баллы — без вкусов Димы."""
+    tmp = os.path.join(DATA, "br_export.db")
+    for p in (tmp, tmp + "-journal", tmp + ".gz"):
+        if os.path.exists(p):
+            os.remove(p)
+    init_db(tmp)
+    with LOCK, db() as c:
+        c.execute("ATTACH DATABASE ? AS x", (tmp,))
+        for t in BR_TABLES:
+            have = [r[1] for r in c.execute("PRAGMA main.table_info(%s)" % t)]
+            want = {r[1] for r in c.execute("PRAGMA x.table_info(%s)" % t)}
+            cols = ",".join('"%s"' % k for k in have if k in want)
+            c.execute("INSERT INTO x.%s (%s) SELECT %s FROM main.%s" % (t, cols, cols, t))
+        c.execute("UPDATE x.films SET hidden=0")
+        c.execute("UPDATE x.releases SET hidden=0, downloaded=0, downloaded_at=NULL")
+        c.execute("INSERT INTO x.state(k,v) VALUES('br_last_sync', ?)", (str(STATUS.get("last_sync") or time.time()),))
+        c.commit()
+        c.execute("DETACH DATABASE x")
+    rescore_all(tmp, dict(OPT, **NEUTRAL))
+    with sqlite3.connect(tmp) as c:
+        c.execute("VACUUM")
+    with open(tmp, "rb") as fi, gzip.open(tmp + ".gz", "wb", 6) as fo:
+        while True:
+            b = fi.read(1 << 20)
+            if not b:
+                break
+            fo.write(b)
+    os.remove(tmp)
+    return tmp + ".gz"
+
+
+def br_push_worker():
+    url, tok = OPT.get("blackroom_push_url") or "", OPT.get("blackroom_token") or ""
+    if not url or not tok:
+        return
+    time.sleep(180)
+    while True:
+        try:
+            t0 = time.time()
+            gz = br_export()
+            with open(gz, "rb") as f:
+                data = f.read()
+            req = urllib.request.Request(url, data=data, method="POST",
+                                         headers={"X-BR-Token": tok, "Content-Type": "application/octet-stream"})
+            with urllib.request.urlopen(req, timeout=600) as r:
+                res = r.read().decode()[:200]
+            os.remove(gz)
+            log("Blackroom: отправлено %.1f МБ за %.0f с — %s" % (len(data) / 2**20, time.time() - t0, res))
+        except Exception as e:
+            log("Blackroom: отправка не удалась:", e)
+        time.sleep(30 * 60)
+
+
+def br_ingest(h):
+    """VPS: принять свежую копию базы от домашней Витрины и подменить свою."""
+    import hmac, shutil
+    if not BR_TOKEN or not hmac.compare_digest(h.headers.get("X-BR-Token") or "", BR_TOKEN):
+        return h.send(403, {"error": "forbidden"})
+    n = int(h.headers.get("Content-Length") or 0)
+    if not 0 < n < 300 * 2**20:
+        return h.send(413, {"error": "size"})
+    gz, new = os.path.join(DATA, "in.db.gz"), os.path.join(DATA, "in.db")
+    with open(gz, "wb") as f:
+        while n > 0:
+            b = h.rfile.read(min(n, 1 << 20))
+            if not b:
+                break
+            f.write(b)
+            n -= len(b)
+    with gzip.open(gz, "rb") as fi, open(new, "wb") as fo:
+        shutil.copyfileobj(fi, fo, 1 << 20)
+    os.remove(gz)
+    with sqlite3.connect(new) as c:
+        ok = c.execute("PRAGMA quick_check").fetchone()[0]
+        nr = c.execute("SELECT COUNT(*) FROM releases").fetchone()[0]
+        nf = c.execute("SELECT COUNT(*) FROM films").fetchone()[0]
+        ls = c.execute("SELECT v FROM state WHERE k='br_last_sync'").fetchone()
+    if ok != "ok" or nr < 1000:
+        os.remove(new)
+        return h.send(400, {"error": "bad db: %s, %d" % (ok, nr)})
+    with LOCK:
+        os.replace(new, DB_PATH)
+    load_concert_keys()
+    FV_CACHE.clear()
+    PERSON_CACHE.clear()
+    SEARCH_IDX.update(ts=0)
+    INDEX.update(ts=0)
+    STATUS.update(last_sync=float(ls[0]) if ls else time.time(), last_error=None)
+    log("Blackroom: принята база — раздач %d, фильмов %d" % (nr, nf))
+    return h.send(200, {"ok": True, "releases": nr, "films": nf})
+
+
+BR_GET = {"/", "/index.html", "/manifest.webmanifest", "/icon.png", "/apple-touch-icon.png",
+          "/api/films", "/api/sound", "/api/card", "/api/search", "/api/person", "/api/status"}
+
+
 # ---------------------------------------------------------------- Transmission
 SID = {"v": ""}
 
@@ -927,6 +1042,7 @@ def release_view(r):
         badges.append(["", "EN " + ("Atmos" if any(a["atmos"] for a in aud if not is_ru(a)) else "TrueHD 7.1")])
     vi = video_info(ff, r["size"])
     return {
+        **({"magnet": r["magnet"]} if BLACKROOM else {}),
         "hash": r["hash"], "title": r["title"], "size": human_size(r["size"]),
         "trackers": json.loads(r["trackers"] or "[]"), "url": r["url"], "sid": r["sid"],
         "created": r["created"], "score": r["score"], "why": json.loads(r["why"] or "[]"),
@@ -3997,6 +4113,20 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         self._t0 = time.time()
+        if BLACKROOM:
+            qs0 = dict(urllib.parse.parse_qsl(u.query))
+            if not (u.path in BR_GET or u.path.startswith("/poster/")) or \
+                    (u.path == "/api/films" and qs0.get("tab", "week") not in ("week", "month", "top")):
+                return self.send(404, {"error": "not found"})
+            if u.path in ("/", "/index.html"):
+                return self.send(200, PAGE_BR, "text/html; charset=utf-8")
+            if u.path == "/manifest.webmanifest":
+                return self.send(200, MANIFEST_BR, "application/manifest+json", "max-age=86400")
+            if u.path == "/api/status":
+                with db() as c:
+                    n = c.execute("SELECT COUNT(*) n FROM releases").fetchone()["n"]
+                return self.send(200, {"last_sync": STATUS["last_sync"], "syncing": False, "moving": "",
+                                       "last_error": None, "releases": n})
         if u.path in ("/transmission", "/transmission/", "/tr"):
             return self._redir("/transmission/web/")
         if u.path.startswith("/transmission/"):
@@ -4122,6 +4252,14 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
+        if BLACKROOM:
+            if u.path == "/br/ingest":
+                try:
+                    return br_ingest(self)
+                except Exception as e:
+                    log("Blackroom: приём не удался:", e)
+                    return self.send(500, {"error": str(e)})
+            return self.send(404, {"error": "not found"})
         if u.path.startswith("/transmission/"):
             n = int(self.headers.get("Content-Length") or 0)
             return self.tr_proxy("POST", self.rfile.read(n))
@@ -4399,9 +4537,10 @@ a{color:inherit}
 </div></div>
 <div id="toast"></div>
 <script>
+const BR=0;
 const S={tab:'week',kind:'movie',lvl:'4',srt:'rating',dl:'dl'};let pend=null;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-(()=>{const h=document.querySelector('header h1');let tm;h.style.webkitUserSelect=h.style.userSelect='none';
+(()=>{if(BR)return;const h=document.querySelector('header h1');let tm;h.style.webkitUserSelect=h.style.userSelect='none';
   const go=async()=>{const n=(await (await fetch('/api/hidden_count')).json()).n;
     if(!n){toast('Скрытого нет');return}
     if(!confirm('Вернуть всё скрытое ('+n+')? Отменить это нельзя.'))return;
@@ -4427,8 +4566,13 @@ function rel(f,r){
    ${audio(r.audio)}
    ${vid?`<div class="vid">${esc(vid)}</div>`:''}
    <div class="t">${esc(r.trackers.join(', '))} · ${ago(r.created)} · сидов ${r.sid}</div>
-   <div class="acts">${r.vs==='Это ваша копия'?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${r.hash}" ${f.col?`data-col="${esc(f.col)}"`:''} ${r.vs&&f.have&&f.have.length?`data-repl="${esc(f.have.join('; '))}"`:''}>${r.downloaded?'В загрузках ✓':r.vs&&f.have&&f.have.length?'Заменить':'Скачать'}</button>`}
-   <button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button></div></div>`}
+   <div class="acts">${BR?brActs(r):(r.vs==='Это ваша копия'?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${r.hash}" ${f.col?`data-col="${esc(f.col)}"`:''} ${r.vs&&f.have&&f.have.length?`data-repl="${esc(f.have.join('; '))}"`:''}>${r.downloaded?'В загрузках ✓':r.vs&&f.have&&f.have.length?'Заменить':'Скачать'}</button>`)+
+   `<button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button>`}</div></div>`}
+function brActs(r){return `<button class="btn dl" data-mag="${esc(r.magnet||'')}">Ссылка</button>`+
+  (r.url?`<a class="btn" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" style="display:block;text-align:center;text-decoration:none">Открыть раздачу</a>`:'')}
+async function copyText(x){try{await navigator.clipboard.writeText(x);return true}catch(e){}
+  const a=document.createElement('textarea');a.value=x;a.setAttribute('readonly','');a.style.cssText='position:fixed;top:0;left:0;opacity:0';
+  document.body.appendChild(a);a.focus();a.select();a.setSelectionRange(0,x.length);let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();return ok}
 function trailer(f){return f.trailer?'https://www.youtube.com/watch?v='+encodeURIComponent(f.trailer):
   'https://www.youtube.com/results?search_query='+encodeURIComponent([f.name,f.season||'',f.year||'','трейлер'].filter(Boolean).join(' '))}
 const ph=(p,cls)=>p.photo?`<img class="${cls||''}" loading="lazy" src="/poster/w185${esc(p.photo)}" alt="">`:`<div class="ini ${cls||''}">${esc((p.name||'?').split(' ').map(w=>w[0]).slice(0,2).join(''))}</div>`;
@@ -4594,6 +4738,8 @@ document.addEventListener('click',async e=>{
   if(pr&&!t.closest('.pcard')){const L=pvTop(),i=pr.dataset.row,box=L.el.querySelector(`[data-pc="${i}"]`);
     if(!box.innerHTML)box.innerHTML=card(L.rows[i].card);box.hidden=!box.hidden;return}
   if(t.dataset.more!==undefined){const x=t.nextElementSibling;t._l=t._l||t.textContent;x.classList.toggle('open');t.textContent=x.classList.contains('open')?'Свернуть':t._l;return}
+  if(t.dataset.mag!==undefined){const ok=t.dataset.mag&&await copyText(t.dataset.mag);
+    toast(ok?'Ссылка скопирована — вставьте её в торрент-программу':'Не получилось скопировать');return}
   if(t.dataset.dl){if(t.classList.contains('done'))return;const repl=t.dataset.repl;
     if(repl){let p;t.disabled=true;
       try{const r=await fetch('/api/replace_plan?hash='+encodeURIComponent(t.dataset.dl)+'&col='+encodeURIComponent(t.dataset.col||''));p=await r.json();if(!r.ok)throw new Error(p.error||r.status)}
@@ -4667,7 +4813,27 @@ def on_stop(sig, frame):
     os._exit(0)
 
 
+PAGE_BR = (PAGE.replace("const BR=0;", "const BR=1;", 1)
+           .replace("<title>Витрина</title>", "<title>Витрина Blackroom</title>", 1)
+           .replace('content="Витрина">', 'content="Blackroom">', 1)
+           .replace("<h1>Витрина</h1>", "<h1>Витрина Blackroom</h1>", 1)
+           .replace('<button data-v="dl">Загрузки</button>', "", 1)
+           .replace('<meta charset="utf-8">', '<meta charset="utf-8">\n<meta name="robots" content="noindex,nofollow">', 1))
+MANIFEST_BR = json.dumps(dict(json.loads(MANIFEST), name="Витрина Blackroom", short_name="Blackroom"))
+
+
+def main_blackroom():
+    init_db()
+    load_concert_keys()
+    log("Витрина Blackroom: только просмотр, данные присылает домашняя Витрина; TMDB %s" %
+        ("ключ есть" if OPT["tmdb_api_key"] else "БЕЗ КЛЮЧА"))
+    threading.Thread(target=fv_warm, daemon=True).start()
+    ThreadingHTTPServer((os.environ.get("VITRINA_HOST", "127.0.0.1"), PORT), H).serve_forever()
+
+
 def main():
+    if BLACKROOM:
+        return main_blackroom()
     import signal
     signal.signal(signal.SIGTERM, on_stop)
     init_db()
@@ -4678,6 +4844,7 @@ def main():
     threading.Thread(target=replace_worker, daemon=True).start()
     threading.Thread(target=tr_cache_worker, daemon=True).start()
     threading.Thread(target=fv_warm, daemon=True).start()
+    threading.Thread(target=br_push_worker, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
 
