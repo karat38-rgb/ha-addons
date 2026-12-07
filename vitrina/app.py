@@ -935,7 +935,7 @@ def br_push_worker():
             log("Blackroom: отправлено %.1f МБ за %.0f с — %s" % (len(data) / 2**20, time.time() - t0, res))
         except Exception as e:
             log("Blackroom: отправка не удалась:", e)
-        time.sleep(30 * 60)
+        time.sleep(60 * 60)       # раз в час (решение Димы 07.12)
 
 
 def br_ingest(h):
