@@ -56,6 +56,19 @@ def load_opts():
 OPT = load_opts()
 STATUS = {"last_sync": None, "last_error": None, "syncing": False, "pages": 0, "seen": 0, "kept": 0, "moving": ""}
 LOCK = threading.Lock()
+LIB_LOCK = threading.RLock()
+SID_LOCK = threading.Lock()
+FV_LOCK = threading.Lock()
+PLAY_LOCK = threading.Lock()
+
+
+class _ClosingConn(sqlite3.Connection):
+    """Автоматически закрывает соединение SQLite при выходе из блока `with db() as c:`."""
+    def __exit__(self, *a):
+        try:
+            return super().__exit__(*a)
+        finally:
+            self.close()
 
 
 def log(*a):
@@ -64,14 +77,18 @@ def log(*a):
 
 # ---------------------------------------------------------------- база
 def db():
-    c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
+    c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False, factory=_ClosingConn)
     c.row_factory = sqlite3.Row
     return c
 
 
 def init_db(path=None):
     os.makedirs(POSTERS, exist_ok=True)
-    with (sqlite3.connect(path) if path else db()) as c:
+    conn = sqlite3.connect(path, factory=_ClosingConn) if path else db()
+    with conn as c:
+        if not path:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS films(
           key TEXT PRIMARY KEY, kind TEXT, name TEXT, orig TEXT, year INT,
@@ -871,6 +888,8 @@ def worker():
             enrich_seasons()
             enrich_trailers()
             enrich_people()
+            with FV_LOCK:
+                FV_CACHE.clear()
         except Exception as e:
             STATUS.update(syncing=False, last_error="%s: %s" % (type(e).__name__, e))
             log("ошибка:", STATUS["last_error"])
@@ -1112,13 +1131,18 @@ SID = {"v": ""}
 def transmission(method, args):
     o = OPT
     auth = (o["transmission_user"], o["transmission_password"]) if o["transmission_password"] else None
-    for _ in range(2):
+    for _ in range(3):
+        with SID_LOCK:
+            sid = SID["v"]
         try:
             return http_json(o["transmission_url"], {"method": method, "arguments": args},
-                             headers={"X-Transmission-Session-Id": SID["v"]}, timeout=20, auth=auth)
+                             headers={"X-Transmission-Session-Id": sid}, timeout=20, auth=auth)
         except urllib.error.HTTPError as e:
             if e.code == 409:
-                SID["v"] = e.headers.get("X-Transmission-Session-Id", "")
+                new_sid = e.headers.get("X-Transmission-Session-Id", "")
+                with SID_LOCK:
+                    if new_sid and SID["v"] == sid:
+                        SID["v"] = new_sid
                 continue
             if e.code == 401:
                 raise RuntimeError("Transmission не принял логин или пароль")
@@ -1418,12 +1442,13 @@ def zidoo_playing():
 
 def pc_rate():
     """Потолок переноса. Во время фильма — из настройки play_copy_rate (МБ/с, подобрана замером), иначе 50 МБ/с."""
-    if not PLAY["on"]:
-        return PC_RATE_LIMIT
-    if time.time() - PLAY.get("rate_ts", 0) > 15:
-        PLAY["rate"] = float(state_get("play_copy_rate", "0") or 0) * 1e6 or PLAY_COPY_RATE
-        PLAY["rate_ts"] = time.time()
-    return PLAY.get("rate") or PLAY_COPY_RATE
+    with PLAY_LOCK:
+        if not PLAY["on"]:
+            return PC_RATE_LIMIT
+        if time.time() - PLAY.get("rate_ts", 0) > 15:
+            PLAY["rate"] = float(state_get("play_copy_rate", "0") or 0) * 1e6 or PLAY_COPY_RATE
+            PLAY["rate_ts"] = time.time()
+        return PLAY.get("rate") or PLAY_COPY_RATE
 
 
 def play_guard_tick():
@@ -1432,31 +1457,52 @@ def play_guard_tick():
         return
     PLAY["ts"] = now
     on, path = zidoo_playing()
+    missed = False
     if on:
         PLAY["last_seen"] = now
+        PLAY["missed"] = False
     elif PLAY["on"] and now - PLAY["last_seen"] < 120:
         on = True             # пропуск одного ответа или переключение фильма — лимиты не дёргаем
+        missed = True
+        PLAY["missed"] = True
     saved = state_get("tr_limit_saved", "")
     if on and not saved:
         s = (transmission("session-get", {}).get("arguments") or {})
-        if (s.get("speed-limit-down") or 0) <= PLAY_TR_DOWN:       # уже «фильмовые» (07.12 ставили руками) — обычные: 30/3 МБ/с
+        en_down = bool(s.get("speed-limit-down-enabled"))
+        if en_down and (s.get("speed-limit-down") or 0) <= PLAY_TR_DOWN:
             s.update({"speed-limit-down-enabled": True, "speed-limit-down": 30000, "speed-limit-up-enabled": True, "speed-limit-up": 3000})
-        state_set("tr_limit_saved", json.dumps({"en": s.get("speed-limit-down-enabled"), "down": s.get("speed-limit-down"),
-                                                "uen": s.get("speed-limit-up-enabled"), "up": s.get("speed-limit-up")}))
+        state_set("play_copy_rate", int(PLAY_COPY_RATE / 1e6))
+        with PLAY_LOCK:
+            PLAY["rate"] = PLAY_COPY_RATE
+            PLAY["rate_ts"] = now
         transmission("session-set", {"speed-limit-down-enabled": True, "speed-limit-down": PLAY_TR_DOWN,
-                                     "speed-limit-up-enabled": True, "speed-limit-up": PLAY_TR_UP})
-        log("Zidoo: идёт фильм (%s) — запас под него: перенос до 12 МБ/с, закачки до 3 МБ/с, отдача до 1 МБ/с" % path.rsplit("/", 1)[-1][:60])
+                                     "speed-limit-up-enabled": True, "speed-limit-up": PLAY_TR_UP,
+                                     "alt-speed-enabled": False})
+        state_set("tr_limit_saved", json.dumps({
+            "en": bool(s.get("speed-limit-down-enabled")), "down": int(s.get("speed-limit-down") or 30000),
+            "uen": bool(s.get("speed-limit-up-enabled", True)), "up": int(s.get("speed-limit-up") or 3000),
+            "alt_en": bool(s.get("alt-speed-enabled")),
+        }))
+        log("Zidoo: идёт фильм (%s) — запас под него: перенос до %d МБ/с, закачки до %d МБ/с, отдача до %d МБ/с"
+            % (path.rsplit("/", 1)[-1][:60], int(PLAY_COPY_RATE / 1e6), PLAY_TR_DOWN // 1000, PLAY_TR_UP // 1000))
     elif not on and saved:
         x = json.loads(saved)
         transmission("session-set", {"speed-limit-down-enabled": bool(x.get("en")), "speed-limit-down": int(x.get("down") or 30000),
-                                     "speed-limit-up-enabled": bool(x.get("uen", True)), "speed-limit-up": int(x.get("up") or 3000)})
+                                     "speed-limit-up-enabled": bool(x.get("uen", True)), "speed-limit-up": int(x.get("up") or 3000),
+                                     "alt-speed-enabled": bool(x.get("alt_en", False))})
         state_set("tr_limit_saved", "")
+        state_set("play_copy_rate", "")
+        with PLAY_LOCK:
+            PLAY["rate_ts"] = 0
         log("Zidoo: фильм выключили — обычные скорости (закачки до %s КБ/с, перенос до 50 МБ/с)" % x.get("down"))
-    PLAY["on"], PLAY["path"] = on, path
+    with PLAY_LOCK:
+        PLAY["on"], PLAY["path"] = on, path
     if on:
-        auto_tune(now)
+        if not missed:
+            auto_tune(now)
     else:
         PLAY.pop("tune", None)
+        PLAY["missed"] = False
 
 
 # Автоподбор скоростей во время фильма (Дима 07.12: «алгоритм шагами — в Витрину»).
@@ -1471,17 +1517,20 @@ TUNE_TR = (1000, 8000)
 
 
 def auto_tune(now):
+    copying = bool(REPLACE) or "переношу" in (STATUS.get("moving") or "")
     t = PLAY.setdefault("tune", {"ts": now, "bytes": PLAY.get("bytes", 0), "pos": PLAY.get("pos", 0),
-                                 "down": 0, "tr": PLAY_TR_DOWN})
+                                 "down": now, "up": now, "tr": PLAY_TR_DOWN, "copying": copying})
     dt = now - t["ts"]
     if dt < 60:
         return
     moved = (PLAY.get("bytes", 0) - t["bytes"]) / dt
     adv = (PLAY.get("pos", 0) - t["pos"]) / 1000.0
     cap = float(state_get("play_copy_rate", "0") or 0) or PLAY_COPY_RATE / 1e6
-    copying = bool(REPLACE) or "переношу" in (STATUS.get("moving") or "")
-    stutter = PLAY.get("st") == 1 and adv < dt * 0.9 and adv >= 0   # играет, но позиция отстаёт
-    short = copying and moved < cap * 1e6 * 0.85
+    st = PLAY.get("st")
+    # Рывки: фильм играет (st == 1) и отстаёт от часов, или буферизация (st не 0 и не 1) при отсутствии прогресса
+    stutter = (st == 1 and adv < dt * 0.9 and adv >= 0) or (st not in (None, 0, 1) and adv == 0)
+    # Не режем за неполное окно, если перенос стартовал уже после начала минутного интервала
+    short = copying and t.get("copying", True) and moved < cap * 1e6 * 0.85
     new_cap, new_tr, why = cap, t["tr"], ""
     if stutter:
         new_tr, new_cap, why = TUNE_TR[0], max(TUNE_COPY[0], cap - 6), "фильм идёт рывками"
@@ -1489,21 +1538,25 @@ def auto_tune(now):
         new_tr, why = TUNE_TR[0], "перенос не успевает — сначала закачки"
     elif short and moved < cap * 1e6 * 0.7:
         new_cap, why = max(TUNE_COPY[0], cap - 4), "перенос не успевает"
-    elif now - t["down"] > 300 and (not copying or moved >= cap * 1e6 * 0.95):
+    elif st == 1 and now - t["down"] > 300 and now - t.get("up", 0) > 300 and (not copying or moved >= cap * 1e6 * 0.95):
         if copying and cap < TUNE_COPY[1]:
             new_cap, why = min(TUNE_COPY[1], cap + 2), "всё в норме — перенос быстрее"
         elif t["tr"] < TUNE_TR[1]:
             new_tr, why = min(TUNE_TR[1], t["tr"] + 1000), "всё в норме — закачки быстрее"
     if new_tr != t["tr"]:
-        transmission("session-set", {"speed-limit-down-enabled": True, "speed-limit-down": int(new_tr)})
+        transmission("session-set", {"speed-limit-down-enabled": True, "speed-limit-down": int(new_tr), "alt-speed-enabled": False})
     if new_cap != cap:
         state_set("play_copy_rate", new_cap)
-        PLAY["rate_ts"] = 0
+        with PLAY_LOCK:
+            PLAY["rate"] = new_cap * 1e6
+            PLAY["rate_ts"] = now
     if why and (new_cap != cap or new_tr != t["tr"]):
         log("скорость при фильме: %s → перенос %g МБ/с, закачки %d МБ/с (перенос шёл %.1f МБ/с, фильм %.0f с за %.0f с)"
             % (why, new_cap, new_tr // 1000, moved / 1e6, adv, dt))
     down = now if (new_cap < cap or new_tr < t["tr"]) else t["down"]
-    PLAY["tune"] = {"ts": now, "bytes": PLAY.get("bytes", 0), "pos": PLAY.get("pos", 0), "down": down, "tr": new_tr}
+    up = now if (new_cap > cap or new_tr > t["tr"]) else t.get("up", t["down"])
+    PLAY["tune"] = {"ts": now, "bytes": PLAY.get("bytes", 0), "pos": PLAY.get("pos", 0),
+                    "down": down, "up": up, "tr": new_tr, "copying": copying}
 
 
 def torrents_status_now():
@@ -1667,26 +1720,28 @@ def smb(srv):
     import smbclient
     from smbclient import _pool
     from smbprotocol.connection import Connection, Dialects
-    smbclient.ClientConfig(require_secure_negotiate=False)
-    key = "%s:445" % srv
-    c = _pool._SMB_CONNECTIONS.get(key)
-    if not c or not c.transport.connected:
-        c = Connection(smbclient.ClientConfig().client_guid, srv, 445, require_signing=False)
-        c.connect(dialect=Dialects.SMB_3_0_2, timeout=15)
-        _pool._SMB_CONNECTIONS[key] = c
-    smbclient.register_session(srv, username="guest", password="", require_signing=False,
-                               auth_protocol="ntlm", encrypt=False, connection_timeout=15)
+    with SMB_LOCK:
+        smbclient.ClientConfig(require_secure_negotiate=False)
+        key = "%s:445" % srv
+        c = _pool._SMB_CONNECTIONS.get(key)
+        if not c or not c.transport.connected:
+            c = Connection(smbclient.ClientConfig().client_guid, srv, 445, require_signing=False)
+            c.connect(dialect=Dialects.SMB_3_0_2, timeout=15)
+            _pool._SMB_CONNECTIONS[key] = c
+        smbclient.register_session(srv, username="guest", password="", require_signing=False,
+                                   auth_protocol="ntlm", encrypt=False, connection_timeout=15)
     return smbclient
 
 
 def smb_drop(srv):
-    try:
-        from smbclient import _pool
-        c = _pool._SMB_CONNECTIONS.pop("%s:445" % srv, None)
-        if c:
-            c.disconnect(close=True)
-    except Exception:
-        pass
+    with SMB_LOCK:
+        try:
+            from smbclient import _pool
+            c = _pool._SMB_CONNECTIONS.pop("%s:445" % srv, None)
+            if c:
+                c.disconnect(close=True)
+        except Exception:
+            pass
 
 
 def unc(loc, rel):
@@ -1728,13 +1783,16 @@ def sidecars(loc, d, base):
 def move_small(src_loc, src_rel, dst_loc, dst_rel):
     """Переложить небольшой файл (постер, nfo): в той же папке — переименованием, иначе копией."""
     sc = smb(LOCS[src_loc][0])
-    smb(LOCS[dst_loc][0])
+    sc_dst = smb(LOCS[dst_loc][0])
     if src_loc == dst_loc:
         sc.rename(unc(src_loc, src_rel), unc(dst_loc, dst_rel))
         return
+    dst = unc(dst_loc, dst_rel)
+    if "/" in dst_rel:
+        sc_dst.makedirs(dst.rsplit("\\", 1)[0], exist_ok=True)
     with sc.open_file(unc(src_loc, src_rel), "rb") as f:
         data = f.read()
-    with sc.open_file(unc(dst_loc, dst_rel), "wb") as w:
+    with sc_dst.open_file(dst, "wb") as w:
         w.write(data)
     sc.remove(unc(src_loc, src_rel))
 
@@ -1791,7 +1849,7 @@ def tr_resume():
         transmission("torrent-start", {"ids": ids})
         state_set("paused_ids", "[]")
         log("Transmission: Витрина снимает паузу с %d раздач (%s) ids=%s" % (len(ids), _caller(), ids))
-    TR_WATCH["ours"] = set()
+        TR_WATCH["ours"] -= set(ids)
 
 
 TR_WATCH = {"prev": None, "ours": set()}
@@ -1812,6 +1870,7 @@ def tr_watch():
         if new:
             log("Transmission: остановлено НЕ Витриной %d раздач: %s" %
                 (len(new), "; ".join("%s «%s»" % (t["id"], t["name"][:40]) for t in new[:10])))
+        TR_WATCH["ours"] -= {t["id"] for t in ts if t["status"] == 0 or (t["status"] != 0 and prev.get(t["id"]) == 0)}
         back = [t for t in ts if t["status"] != 0 and prev.get(t["id"]) == 0]
         if len(back) >= 3:
             log("Transmission: запущено %d раздач (не обязательно Витриной)" % len(back))
@@ -1834,7 +1893,7 @@ def space_guard_tick():
     if not mine:
         return
     free = (transmission("free-space", {"path": mine[0]["downloadDir"]}).get("arguments") or {}).get("size-bytes")
-    if not free:
+    if free is None:
         return
     paused = json.loads(state_get("space_paused", "[]") or "[]")
     with db() as c:
@@ -1848,13 +1907,18 @@ def space_guard_tick():
     act = sorted([t for t in mine if t["status"] in (3, 4)], key=lambda t: t["queuePosition"])
     used, stop = 0, []
     for t in act:
-        if t["status"] == 4 or used + need(t) <= room:      # уже качающиеся не трогаем — их место учтено
+        if used + need(t) <= room:
             used += need(t)
         else:
             stop.append(t)
     if stop:
         transmission("torrent-stop", {"ids": [t["id"] for t in stop]})
-        paused += [t["hashString"].lower() for t in stop]
+        paused_set = set(paused)
+        for t in stop:
+            hx = t["hashString"].lower()
+            if hx not in paused_set:
+                paused.append(hx)
+                paused_set.add(hx)
         state_set("space_paused", json.dumps(paused))
         TR_WATCH["ours"] |= {t["id"] for t in stop}
         log("место на роутере: свободно %.0f ГБ, нужно ещё %.0f ГБ — пауза до освобождения места: %s" % (
@@ -1870,8 +1934,6 @@ def space_guard_tick():
             if used + need(t) <= room:
                 used += need(t)
                 start.append(t)
-            else:
-                break               # по порядку: следующий ждёт, пока не влезет этот
         started = {t["hashString"].lower() for t in start}
         keep = [h for h in paused if h in by and by[h]["status"] == 0 and h not in started]
         if start:
@@ -1885,12 +1947,12 @@ def copy_file(src, dst, size, h, done_before, total):
     """Копия роутер -> компьютер: чтение и запись параллельно, сначала во временный файл."""
     import queue
     sc = smb(LOCS["router:download"][0])
-    smb(PC_IP)
+    sc_dst = smb(PC_IP)
     part = dst + ".part"
     q = queue.Queue(4)
     err = []
     try:                    # прерванный перенос продолжаем с места обрыва (07.12: 35 из 96 ГБ не начинать заново)
-        off = sc.stat(part).st_size
+        off = sc_dst.stat(part).st_size
     except OSError:
         off = 0
     if not 0 < off < size:
@@ -1899,6 +1961,15 @@ def copy_file(src, dst, size, h, done_before, total):
         log("перенос: продолжаю %s с %.1f ГБ из %.1f" % (dst.rsplit("\\", 1)[-1][:60], off / 2**30, size / 2**30))
 
     stop = threading.Event()
+    to_pc = dst.startswith("\\\\" + PC_IP + "\\")
+
+    def _put_end():
+        while not stop.is_set():
+            try:
+                q.put(b"", timeout=1)
+                return
+            except queue.Full:
+                pass
 
     def reader():
         try:
@@ -1916,15 +1987,17 @@ def copy_file(src, dst, size, h, done_before, total):
                         return
         except Exception as e:
             err.append(e)
-            q.put(b"")
+            _put_end()
     threading.Thread(target=reader, daemon=True).start()
     n = off
     ts0 = t0 = time.time()  # t0 — «виртуальные часы» переноса: когда закончится уже отправленное при допустимой скорости
-    gb = 0
+    gb = n // 2**30
     try:
-        with sc.open_file(part, "ab" if off else "wb", buffering=0) as w:
+        with sc_dst.open_file(part, "ab" if off else "wb", buffering=0) as w:
             while True:
-                b = q.get(timeout=300)
+                if to_pc and is_night():
+                    raise RuntimeError("наступила ночь (23:00) — продолжу утром")
+                b = q.get(timeout=90)
                 if not b:
                     break
                 mv = memoryview(b)
@@ -1932,8 +2005,9 @@ def copy_file(src, dst, size, h, done_before, total):
                     k = w.write(mv)
                     mv = mv[k:]
                 n += len(b)
-                PLAY["bytes"] = PLAY.get("bytes", 0) + len(b)
-                # не быстрее 50 МБ/с; пока на Zidoo идёт фильм — 30 МБ/с (запас под фильм, см. play_guard)
+                with PLAY_LOCK:
+                    PLAY["bytes"] = PLAY.get("bytes", 0) + len(b)
+                # не быстрее 50 МБ/с; пока на Zidoo идёт фильм — ограничение из play_copy_rate
                 t0 = max(t0, time.time() - 2) + len(b) / pc_rate()
                 if t0 > time.time():
                     time.sleep(t0 - time.time())
@@ -1945,10 +2019,12 @@ def copy_file(src, dst, size, h, done_before, total):
         stop.set()
     if err:
         raise err[0]
-    if sc.stat(part).st_size != size or n != size:
-        sc.remove(part)
+    st_sz = sc_dst.stat(part).st_size
+    if st_sz != size or n != size:
+        if st_sz > size or n > size:
+            sc_dst.remove(part)
         raise RuntimeError("размер копии не совпал")
-    sc.rename(part, dst)
+    sc_dst.rename(part, dst)
     if size - off >= 2**30 and not PLAY["on"]:   # реальная скорость — для расчёта «успеем ли до 23:00»
         sp = (size - off) / max(time.time() - ts0, 1)
         old = float(state_get("pc_speed", "0") or 0)
@@ -2071,6 +2147,9 @@ def replace_job(j, t, rel):
     if not ddir.endswith("/Transmision/download"):
         raise RuntimeError("раздача лежит не в папке загрузок роутера: " + ddir)
     files = [f for f in t["files"]]
+    if not files:
+        raise RuntimeError("у раздачи нет списка файлов")
+    EXTRA_EXT = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".mka", ".ac3", ".dts")
     vids = [f for f in files if f["name"].lower().endswith(VIDEO_EXT) and f["length"] >= 500 * 2**20]
     single = len(vids) == 1 and len(files) <= 6
     srv_r = LOCS["router:download"][0]
@@ -2084,24 +2163,45 @@ def replace_job(j, t, rel):
     old_dir = old_rel.rsplit("/", 1)[0] if "/" in old_rel else ""
     old_base = os.path.splitext(old_rel.rsplit("/", 1)[-1])[0]
 
+    def _free_alt(loc, ddir_, top_):
+        for k in range(1, 20):
+            suf = " (новая)" if k == 1 else " (новая %d)" % k
+            b, e = (os.path.splitext(top_) if single else (top_, ""))
+            cand = b + suf + e
+            try:
+                smb(PC_IP).stat(unc(loc, (ddir_ + "/" if ddir_ else "") + cand))
+            except OSError:
+                return cand
+        return ""
+
     if main["loc"].startswith("pc:"):
         # 1. перенос на компьютер, в папку старой копии
-        todo = [vids[0]] if single else files
+        extras = [f for f in files if f is not vids[0] and f["name"].lower().endswith(EXTRA_EXT)] if single else []
+        todo = ([vids[0]] + extras) if single else files
         total = sum(f["length"] for f in todo)
         sc_pc = smb(PC_IP)
         # куда: в папку старой копии; не влезает — на следующий диск по очереди (выбор запоминаем для повторов)
         top = (vids[0]["name"].rsplit("/", 1)[-1] if single else files[0]["name"].split("/")[0]) if (vids or files) else ""
+        copied_prev = min(total, int(float(state_get("copied:" + h, "0") or 0)))
         if j["dest"]:
             dest_loc, dest_dir, alt = (j["dest"].split("|") + ["", ""])[:3]
+            if disk_free(dest_loc) < max(0, total - copied_prev) + MARGIN:
+                dest_loc, dest_dir, alt = pick_disk(total), "", ""
+                try:
+                    sc_pc.stat(unc(dest_loc, top))
+                    alt = _free_alt(dest_loc, dest_dir, top)
+                except OSError:
+                    pass
+                with LOCK, db() as c:
+                    c.execute("UPDATE replace_jobs SET dest=? WHERE hash=?", (dest_loc + "|" + dest_dir + "|" + alt, h))
         else:
             dest_loc, dest_dir, alt = main["loc"], old_dir, ""
             if disk_free(dest_loc) < total + MARGIN:
                 dest_loc, dest_dir = pick_disk(total), ""
             # имя новой совпало с уже лежащим там файлом/папкой (например, со старой копией) — не затираем: «… (новая)»
             try:
-                smb(PC_IP).stat(unc(dest_loc, (dest_dir + "/" if dest_dir else "") + top))
-                b, e = (os.path.splitext(top) if single else (top, ""))
-                alt = b + " (новая)" + e
+                sc_pc.stat(unc(dest_loc, (dest_dir + "/" if dest_dir else "") + top))
+                alt = _free_alt(dest_loc, dest_dir, top)
             except OSError:
                 pass
             with LOCK, db() as c:
@@ -2109,8 +2209,16 @@ def replace_job(j, t, rel):
 
         def place(name):
             """Путь файла раздачи на компьютере (от папки назначения), с учётом замены имени при совпадении."""
-            if alt and (name == top or name.startswith(top + "/")):
-                name = alt + name[len(top):]
+            if alt:
+                if single and name == top:
+                    return alt
+                if single and "." in name:
+                    vb = os.path.splitext(top)[0]
+                    ab = os.path.splitext(alt)[0]
+                    if name.startswith(vb):
+                        return ab + name[len(vb):]
+                if not single and (name == top or name.startswith(top + "/")):
+                    return alt + name[len(top):]
             return name
         new_rels = []
         tr_pause_all()
@@ -2159,14 +2267,9 @@ def replace_job(j, t, rel):
     new_base = os.path.splitext(new_video.rsplit("/", 1)[-1])[0]
     if mode == "replace" and (main["loc"], old_dir, old_base) != (new_loc, new_dir, new_base):
         have_new = set(sidecars(new_loc, new_dir, new_base))
-        for nm in sidecars(main["loc"], old_dir, old_base):
-            src = (old_dir + "/" if old_dir else "") + nm
-            if have_new:            # у новой свои свежие — старые не нужны
-                try:
-                    smb(LOCS[main["loc"]][0]).remove(unc(main["loc"], src))
-                except OSError:
-                    pass
-            elif single:
+        if not have_new and single:
+            for nm in sidecars(main["loc"], old_dir, old_base):
+                src = (old_dir + "/" if old_dir else "") + nm
                 move_small(main["loc"], src, new_loc, (new_dir + "/" if new_dir else "") + new_base + nm[len(old_base):])
 
     # 3. старые копии не удаляем: при замене они уходят в «Корзину» на 30 дней (ниже, после медиатеки),
@@ -2177,28 +2280,30 @@ def replace_job(j, t, rel):
         router_leftovers(files)
 
     # 5. медиатека: старые копии долой, новая — на их место
-    lib = json.loads(state_get("library", "[]"))
-    gone = {(o["loc"], o["path"]) for o in olds}
-    same = {(o["loc"], o["path"]) for o in olds if (o["loc"], o["path"]) == (new_loc, new_video)}
-    now = time.time()
-    if mode == "replace":
-        lib = [x for x in lib if (x.get("loc"), x.get("path")) not in gone]
-    else:
-        for x in lib:
-            if (x.get("loc"), x.get("path")) in gone:
-                x.update(pair=h, pair_role="old", pair_ts=now, pair_why=why)
-    with db() as c:
-        f = c.execute("SELECT * FROM films WHERE key=?", (rel["film_key"],)).fetchone()
-    v, a = release_rank(rel)
-    lib.append({"tmdb": f["tmdb_id"] if f and f["tmdb_kind"] == "movie" else main.get("tmdb"),
-                "title": main.get("title") or (f["name"] if f else ""), "orig": main.get("orig") or (f["orig"] if f else ""),
-                "year": main.get("year") or (f["year"] if f else None), "v": v, "a": a, "label": release_label(rel),
-                "gb": round((rel["size"] or 0) / 2**30, 1), "path": new_video, "loc": new_loc,
-                # дорожки новой копии — это дорожки раздачи (для карточки «Коллекции»)
-                "ff": json.loads(rel["ffprobe"] or "[]"), "tsrc": "раздача", "trel": rel["title"],
-                **({"pair": h, "pair_role": "new", "pair_ts": now, "pair_why": why} if mode == "side" else {})})
-    lib = [x for x in lib if not ((x.get("loc"), x.get("path")) in same and x.get("pair_role") == "old")]
-    state_set("library", json.dumps(lib, ensure_ascii=False))
+    with LIB_LOCK:
+        lib = json.loads(state_get("library", "[]"))
+        gone = {(o["loc"], o["path"]) for o in olds}
+        same = {(o["loc"], o["path"]) for o in olds if (o["loc"], o["path"]) == (new_loc, new_video)}
+        now = time.time()
+        if mode == "replace":
+            lib = [x for x in lib if (x.get("loc"), x.get("path")) not in gone]
+        else:
+            for x in lib:
+                if (x.get("loc"), x.get("path")) in gone:
+                    x.update(pair=h, pair_role="old", pair_ts=now, pair_why=why)
+        with db() as c:
+            f = c.execute("SELECT * FROM films WHERE key=?", (rel["film_key"],)).fetchone()
+        v, a = release_rank(rel)
+        lib.append({"tmdb": f["tmdb_id"] if f and f["tmdb_kind"] == "movie" else main.get("tmdb"),
+                    "title": main.get("title") or (f["name"] if f else ""), "orig": main.get("orig") or (f["orig"] if f else ""),
+                    "year": main.get("year") or (f["year"] if f else None), "v": v, "a": a, "label": release_label(rel),
+                    "gb": round((rel["size"] or 0) / 2**30, 1), "path": new_video, "loc": new_loc,
+                    # дорожки новой копии — это дорожки раздачи (для карточки «Коллекции»)
+                    "ff": json.loads(rel["ffprobe"] or "[]"), "tsrc": "раздача", "trel": rel["title"],
+                    **({"pair": h, "pair_role": "new", "pair_ts": now, "pair_why": why} if mode == "side" else {})})
+        lib = [x for x in lib if not ((x.get("loc"), x.get("path")) in same and x.get("pair_role") == "old")]
+        state_set("library", json.dumps(lib, ensure_ascii=False))
+    state_set("copied:" + h, "")
     if mode == "replace":
         # старые копии — в «Корзину» на 30 дней (переносит trash_tick; «Вернуть старую» — там же, в «Коллекции»)
         with LOCK, db() as c:
@@ -2306,20 +2411,21 @@ def free_title(title, ext, cur, tid):
 
 def lib_rename(old, new, folder=False):
     """Медиатека Витрины: путь фильма на роутере после переименования (иначе «Коллекция» его не найдёт)."""
-    lib = json.loads(state_get("library", "[]"))
-    n = 0
-    for x in lib:
-        p = x.get("path") or ""
-        if x.get("loc") != "router:download":
-            continue
-        if not folder and p == old:
-            x["path"] = new
-            n += 1
-        elif folder and p.startswith(old + "/"):
-            x["path"] = new + p[len(old):]
-            n += 1
-    if n:
-        state_set("library", json.dumps(lib, ensure_ascii=False))
+    with LIB_LOCK:
+        lib = json.loads(state_get("library", "[]"))
+        n = 0
+        for x in lib:
+            p = x.get("path") or ""
+            if x.get("loc") != "router:download":
+                continue
+            if not folder and p == old:
+                x["path"] = new
+                n += 1
+            elif folder and p.startswith(old + "/"):
+                x["path"] = new + p[len(old):]
+                n += 1
+        if n:
+            state_set("library", json.dumps(lib, ensure_ascii=False))
 
 
 def name_one(t, rel, f):
@@ -2506,7 +2612,7 @@ def zidoo_push(path, data):
         else:
             raise RuntimeError("копия базы не загрузилась в Zidoo")
         n += 1
-    got = zadb("cat {0}.parts/* > {0} && rm -rf {0}.parts && md5sum {0}".format(path))
+    got = zadb("cat {0}.parts/* > {0} && rm -rf {0}.parts && md5sum {0}".format(path), wait=60)
     if not got or got.split()[0] != hashlib.md5(data).hexdigest():
         raise RuntimeError("копия базы в Zidoo повреждена")
 
@@ -2548,9 +2654,9 @@ def zidoo_fix_db(raw_db, moves, extra_sql=""):
                     if old:
                         break
             when = old[1] if old else int((m["done_ts"] or 0) * 1000)
-            if when and (when < new[1] or m.get("force")):
+            if when and (not new[1] or when < new[1] or m.get("force")):
                 z.execute("UPDATE VIDEO_INFO SET ADDED_TIME=? WHERE _id=?", (when, new[0]))
-            if old and old[2] > 0 and new[2] <= 0:       # где остановились при просмотре — тоже переносим
+            if old and (old[2] or 0) > 0 and (new[2] or 0) <= 0:       # где остановились при просмотре — тоже переносим
                 z.execute("UPDATE VIDEO_INFO SET LAST_WATCH_TIME=?, PLAY_POINT=? WHERE _id=?", (old[2], old[3], new[0]))
             done.append(m["id"])
         if extra_sql:
@@ -2580,7 +2686,10 @@ def zidoo_sync(moves, extra_sql=""):
     data = zidoo_fetch("/sdcard/" + src_name)
     zin = zipfile.ZipFile(io.BytesIO(data))
     stem = src_name[:-4]
-    dbn = [n for n in zin.namelist() if n.endswith("databases//theater.db") or n.endswith("databases/theater.db")][0]
+    dbns = [n for n in zin.namelist() if n.endswith("databases//theater.db") or n.endswith("databases/theater.db")]
+    if not dbns:
+        raise RuntimeError("в бэкапе Zidoo нет theater.db")
+    dbn = dbns[0]
     fixed, done = zidoo_fix_db(zin.read(dbn), moves, extra_sql)
     if not done:
         zadb("rm -f /sdcard/BACKUP-*.ztb; %s; echo ok" % zidoo_home())
@@ -2687,9 +2796,11 @@ def zidoo_tick():
     with db() as c:
         moves = [dict(r) for r in c.execute("SELECT * FROM zidoo_moves WHERE state='new' AND ts < ?",
                                             (time.time() - 300,)).fetchall()]
-    if not moves or not os.environ.get("SUPERVISOR_TOKEN") or not zidoo_idle():
+    if not moves or not os.environ.get("SUPERVISOR_TOKEN"):
         return
     ZD["last"] = time.time()
+    if not zidoo_idle():
+        return
     try:
         done = zidoo_sync(moves)
     except Exception:
@@ -2797,16 +2908,20 @@ def replace_tick():
             upd("done", msg)
             log("замена:", h[:8], msg)
         except Exception as e:
+            smb_drop(PC_IP)
+            smb_drop(LOCS["router:download"][0])
+            if "наступила ночь" in str(e):
+                upd("wait", "Скачано ✓ · наступила ночь (23:00) — продолжу перенос утром после 8:00")
+                continue
             fails = (j["fails"] or 0) + 1
             log("замена:", h[:8], "ошибка:", e)
             traceback.print_exc()
-            smb_drop(PC_IP)
-            smb_drop(LOCS["router:download"][0])
             if pc_lost("замена"):        # компьютер выключили — это не сбой замены, попытку не считаем
                 upd("wait", "Скачано ✓ · компьютер выключили во время переноса — включу снова и продолжу",
                     fails=j["fails"] or 0)
                 continue
             if fails >= 3:
+                state_set("copied:" + h, "")
                 upd("error", "Замена не удалась: %s. Старая копия не тронута" % e, fails=fails)
             else:
                 upd("wait", "Скачано ✓ · сбой переноса (%s) — повторю через минуту" % e, fails=fails)
@@ -2816,6 +2931,8 @@ def replace_tick():
 
 def router_leftovers(files):
     """После удаления раздачи с данными: её постер/описание и опустевшую папку — тоже."""
+    if not files:
+        return
     sc = smb(LOCS["router:download"][0])
     for sp in torrent_sidecars(files):
         try:
@@ -2831,13 +2948,20 @@ def router_leftovers(files):
 
 
 def offload_candidates(ts, now):
-    """Докачанное на роутере, старше 3 дней, не в работе у замены — от наименее востребованного."""
+    """Докачанное на роутере, старше 3 дней, не в работе у замены и не играющее сейчас на Zidoo."""
     with db() as c:
         busy = {r["hash"] for r in c.execute("SELECT hash FROM replace_jobs WHERE state NOT IN ('done','error')")}
+    playing_path = (PLAY.get("path") or "").replace("\\", "/") if PLAY.get("on") else ""
     out = []
     for t in ts:
         if (t.get("percentDone") or 0) < 1 or not t["downloadDir"].rstrip("/").endswith("/Transmision/download"):
             continue
+        if playing_path:
+            files = t.get("files") or []
+            if t.get("name") and ("/" + t["name"] in playing_path or playing_path.endswith("/" + t["name"])):
+                continue
+            if any(f.get("name") and playing_path.endswith("/" + f["name"].replace("\\", "/")) for f in files):
+                continue
         if t["hashString"].lower() in busy or now - (t.get("doneDate") or t.get("addedDate") or now) < 3 * 86400:
             continue
         days = max((now - (t.get("doneDate") or t.get("addedDate"))) / 86400, 1)
@@ -2850,18 +2974,60 @@ def offload_candidates(ts, now):
 def offload_one(t, upd_, lc):
     """Раздачу с роутера — на компьютер (диск по очереди), с постерами; сверка размера; потом с роутера долой."""
     h = t["hashString"].lower()
-    files = t["files"]
+    files = t.get("files") or []
+    if not files:
+        raise RuntimeError("у раздачи нет списка файлов")
     total = sum(f["length"] for f in files)
-    dest = pick_disk(total)
     sc = smb(PC_IP)
+    top = files[0]["name"].split("/")[0] if "/" in files[0]["name"] else files[0]["name"]
+    is_dir = "/" in files[0]["name"]
+    saved_dest = state_get("offload_dest:" + h, "")
+    copied_prev = min(total, int(float(state_get("copied:" + h, "0") or 0)))
+
+    def _offload_alt(loc, top_):
+        for k in range(1, 20):
+            suf = " (новая)" if k == 1 else " (новая %d)" % k
+            b, e = ((top_, "") if is_dir else os.path.splitext(top_))
+            cand = b + suf + e
+            try:
+                sc.stat(unc(loc, cand))
+            except OSError:
+                return cand
+        return ""
+
+    if saved_dest:
+        dest, alt = (saved_dest.split("|") + [""])[:2]
+        if disk_free(dest) < max(0, total - copied_prev) + MARGIN:
+            dest, alt = pick_disk(total), ""
+            try:
+                sc.stat(unc(dest, top))
+                alt = _offload_alt(dest, top)
+            except OSError:
+                pass
+            state_set("offload_dest:" + h, dest + "|" + alt)
+    else:
+        dest, alt = pick_disk(total), ""
+        try:
+            sc.stat(unc(dest, top))
+            alt = _offload_alt(dest, top)
+        except OSError:
+            pass
+        state_set("offload_dest:" + h, dest + "|" + alt)
+
+    def place(rel_name):
+        if alt and (rel_name == top or rel_name.startswith(top + "/")):
+            return alt + rel_name[len(top):]
+        return rel_name
+
     STATUS["moving"] = "переношу «%s» на компьютер" % t["name"][:40]
     STATUS["mv_hash"] = h
     tr_pause_all()
     try:
         done = 0
         for f in files:
-            dst = unc(dest, f["name"])
-            if "/" in f["name"]:
+            dst_rel = place(f["name"])
+            dst = unc(dest, dst_rel)
+            if "/" in dst_rel:
                 sc.makedirs(dst.rsplit("\\", 1)[0], exist_ok=True)
             try:
                 have = sc.stat(dst).st_size
@@ -2871,25 +3037,39 @@ def offload_one(t, upd_, lc):
                 REPLACE[h] = {"pct": 0}
                 copy_file(unc("router:download", f["name"]), dst, f["length"], h, done, total)
             done += f["length"]
+        # постер и описание главного видео — рядом с ним на компьютере
+        for sp in torrent_sidecars(files):
+            with smb(LOCS["router:download"][0]).open_file(unc("router:download", sp), "rb") as fr:
+                data = fr.read()
+            sp_rel = place(sp)
+            if alt and not is_dir:
+                rb = os.path.splitext(top)[0]
+                ab = os.path.splitext(alt)[0]
+                sn = sp.rsplit("/", 1)[-1]
+                if sn.startswith(rb):
+                    sp_rel = ab + sn[len(rb):]
+            with sc.open_file(unc(dest, sp_rel), "wb") as w:
+                w.write(data)
+        with LIB_LOCK:
+            lib = json.loads(state_get("library", "[]"))
+            for x in lib:
+                xp = x.get("path") or ""
+                if x.get("loc") == "router:download" and (xp == t["name"] or xp.startswith(t["name"] + "/")):
+                    x["loc"] = dest
+                    if alt:
+                        x["path"] = place(xp)
+            state_set("library", json.dumps(lib, ensure_ascii=False))
+        transmission("torrent-remove", {"ids": [t["id"]], "delete-local-data": True})
+        for f in files:
+            zidoo_note("router:download", f["name"], dest, place(f["name"]), t.get("doneDate"))
+        router_leftovers(files)
+        state_set("offload_dest:" + h, "")
+        state_set("copied:" + h, "")
     finally:
         tr_resume()
         REPLACE.pop(h, None)
         STATUS["mv_hash"] = ""
-    # постер и описание главного видео — рядом с ним на компьютере
-    for sp in torrent_sidecars(files):
-        with smb(LOCS["router:download"][0]).open_file(unc("router:download", sp), "rb") as fr:
-            data = fr.read()
-        with sc.open_file(unc(dest, sp), "wb") as w:
-            w.write(data)
-    transmission("torrent-remove", {"ids": [t["id"]], "delete-local-data": True})
-    for f in files:
-        zidoo_note("router:download", f["name"], dest, f["name"], t.get("doneDate"))
-    router_leftovers(files)
-    lib = json.loads(state_get("library", "[]"))
-    for x in lib:
-        if x.get("loc") == "router:download" and (x.get("path") == t["name"] or (x.get("path") or "").startswith(t["name"] + "/")):
-            x["loc"] = dest
-    state_set("library", json.dumps(lib, ensure_ascii=False))
+        STATUS["moving"] = ""
     with LOCK, db() as c:
         c.execute("INSERT INTO offload_log(ts,name,gb,dest,up_per_day,leechers,result) VALUES(?,?,?,?,?,?,?)",
                   (time.time(), t["name"], round(total / 2**30, 1), LOCS[dest][1], round(upd_ / 2**30, 1), lc, "ok"))
@@ -2901,9 +3081,14 @@ def offload_tick():
     """На SSD роутера меньше 200 ГБ — переносим на компьютер наименее востребованное, пока не станет 300 ГБ."""
     if is_night():
         return
-    free = disk_free("router:download")
+    try:
+        free = disk_free("router:download")
+    except Exception:
+        smb_drop(LOCS["router:download"][0])
+        raise
     if free >= OFFLOAD_LOW:
-        STATUS["moving"] = ""
+        if not REPLACE:
+            STATUS["moving"] = ""
         return
     now = time.time()
     res = transmission("torrent-get", {"fields": ["id", "hashString", "name", "downloadDir", "files", "percentDone",
@@ -2912,7 +3097,13 @@ def offload_tick():
     if not cands:
         STATUS["moving"] = "на роутере мало места, а переносить нечего"
         return
-    cands = [c for c in cands if pc_fits(sum(f["length"] for f in c[2].get("files") or []))]
+
+    def _rem(tor):
+        hx = tor["hashString"].lower()
+        tot = sum(f["length"] for f in tor.get("files") or [])
+        return max(0, tot - min(tot, int(float(state_get("copied:" + hx, "0") or 0))))
+
+    cands = [c for c in cands if pc_fits(_rem(c[2]))]
     if not cands:
         STATUS["moving"] = "на роутере мало места — перенос на компьютер утром (до 23:00 не успеть)"
         return
@@ -2923,13 +3114,16 @@ def offload_tick():
         if now - float(state_get("offload_woke", "0")) > 600:
             STATUS["moving"] = "на роутере мало места — включаю компьютер, чтобы перенести фильмы"
             state_set("offload_woke", now)
-            wake_pc()
+            try:
+                wake_pc()
+            except Exception as e:
+                log("уборка роутера: не включить компьютер:", e)
         return
     for upd_, lc, t in cands:
         if free >= OFFLOAD_TARGET:
             break
-        if not pc_fits(sum(f["length"] for f in t.get("files") or [])):
-            break
+        if is_night() or not pc_fits(_rem(t)):
+            continue
         try:
             free += offload_one(t, upd_, lc)
         except Exception as e:
@@ -3316,58 +3510,60 @@ def collection_view():
 def col_delete(key, hide=True, days=None, note=None):
     """Убрать фильм из коллекции: из медиатеки сразу, файлы — в корзину (делает trash_tick).
     hide=False — фильм в лентах не скрываем (выбор между двумя копиями: сам фильм нужен)."""
-    lib = json.loads(state_get("library", "[]"))
-    x = next((x for x in lib if col_key(x) == key), None)
-    if not x:
-        raise LookupError("фильм не найден в коллекции")
-    if x.get("loc") not in LOCS:
-        raise LookupError("не знаю, где лежит этот фильм — нужна новая опись медиатеки")
-    hid = []
-    item = dict(x, **(note or {}))
-    for k in ("pair", "pair_role", "pair_ts", "pair_why"):
-        item.pop(k, None)
-    with LOCK, db() as c:
-        if hide and x.get("tmdb"):
-            hid = [r["key"] for r in c.execute("SELECT key FROM films WHERE kind='movie' AND tmdb_kind='movie' "
-                                               "AND tmdb_id=? AND hidden=0", (x["tmdb"],))]
-            c.execute("UPDATE films SET hidden=1 WHERE kind='movie' AND tmdb_kind='movie' AND tmdb_id=?", (x["tmdb"],))
-        c.execute("INSERT INTO trash(ts,state,loc,path,item,unhide,moves,msg,moved,days) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                  (time.time(), "pending", x["loc"], x["path"], json.dumps(item, ensure_ascii=False),
-                   json.dumps(hid), "[]", "", 0, days))
-        tid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
-    lib = [y for y in lib if col_key(y) != key]
-    state_set("library", json.dumps(lib, ensure_ascii=False))
+    with LIB_LOCK:
+        lib = json.loads(state_get("library", "[]"))
+        x = next((x for x in lib if col_key(x) == key), None)
+        if not x:
+            raise LookupError("фильм не найден в коллекции")
+        if x.get("loc") not in LOCS:
+            raise LookupError("не знаю, где лежит этот фильм — нужна новая опись медиатеки")
+        hid = []
+        item = dict(x, **(note or {}))
+        for k in ("pair", "pair_role", "pair_ts", "pair_why"):
+            item.pop(k, None)
+        with LOCK, db() as c:
+            if hide and x.get("tmdb"):
+                hid = [r["key"] for r in c.execute("SELECT key FROM films WHERE kind='movie' AND tmdb_kind='movie' "
+                                                   "AND tmdb_id=? AND hidden=0", (x["tmdb"],))]
+                c.execute("UPDATE films SET hidden=1 WHERE kind='movie' AND tmdb_kind='movie' AND tmdb_id=?", (x["tmdb"],))
+            c.execute("INSERT INTO trash(ts,state,loc,path,item,unhide,moves,msg,moved,days) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                      (time.time(), "pending", x["loc"], x["path"], json.dumps(item, ensure_ascii=False),
+                       json.dumps(hid), "[]", "", 0, days))
+            tid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        lib = [y for y in lib if col_key(y) != key]
+        state_set("library", json.dumps(lib, ensure_ascii=False))
     log("коллекция: «%s» (%s ГБ, %s) — в корзину, №%d" % (x.get("title"), x.get("gb"), x.get("loc"), tid))
     return tid
 
 
 def col_pair(pair, keep):
     """Выбор Димы между двумя копиями одного фильма: keep = new | old | both."""
-    lib = json.loads(state_get("library", "[]"))
-    grp = [x for x in lib if x.get("pair") == pair]
-    if not grp:
-        raise LookupError("выбор уже сделан")
-    if keep not in ("new", "old", "both"):
-        raise LookupError("непонятный выбор")
-    drop = [] if keep == "both" else [x for x in grp if x.get("pair_role") != keep]
-    if keep != "both" and len(drop) == len(grp):
-        raise LookupError("нет такой копии")
-    if keep == "both":
-        for x in lib:
-            if x.get("pair") == pair:
-                for k in ("pair", "pair_role", "pair_ts", "pair_why"):
-                    x.pop(k, None)
-        state_set("library", json.dumps(lib, ensure_ascii=False))
-    else:
-        for x in drop:
-            col_delete(col_key(x), hide=False, days=REPLACE_TRASH_DAYS,
-                       note={"replaced": 1} if x.get("pair_role") == "old" else {"dropped_new": 1})
+    with LIB_LOCK:
         lib = json.loads(state_get("library", "[]"))
-        for x in lib:
-            if x.get("pair") == pair:
-                for k in ("pair", "pair_role", "pair_ts", "pair_why"):
-                    x.pop(k, None)
-        state_set("library", json.dumps(lib, ensure_ascii=False))
+        grp = [x for x in lib if x.get("pair") == pair]
+        if not grp:
+            raise LookupError("выбор уже сделан")
+        if keep not in ("new", "old", "both"):
+            raise LookupError("непонятный выбор")
+        drop = [] if keep == "both" else [x for x in grp if x.get("pair_role") != keep]
+        if keep != "both" and len(drop) == len(grp):
+            raise LookupError("нет такой копии")
+        if keep == "both":
+            for x in lib:
+                if x.get("pair") == pair:
+                    for k in ("pair", "pair_role", "pair_ts", "pair_why"):
+                        x.pop(k, None)
+            state_set("library", json.dumps(lib, ensure_ascii=False))
+        else:
+            for x in drop:
+                col_delete(col_key(x), hide=False, days=REPLACE_TRASH_DAYS,
+                           note={"replaced": 1} if x.get("pair_role") == "old" else {"dropped_new": 1})
+            lib = json.loads(state_get("library", "[]"))
+            for x in lib:
+                if x.get("pair") == pair:
+                    for k in ("pair", "pair_role", "pair_ts", "pair_why"):
+                        x.pop(k, None)
+            state_set("library", json.dumps(lib, ensure_ascii=False))
     COL_BEST["ts"] = 0
     log("коллекция: две копии (%s) — оставить %s" % (pair[:8], {"new": "новую", "old": "старую", "both": "обе"}[keep]))
     return len(drop)
@@ -3410,13 +3606,14 @@ def col_purge_all():
 
 
 def trash_back_to_library(t):
-    lib = json.loads(state_get("library", "[]"))
-    x = json.loads(t["item"])
-    for k in ("replaced", "dropped_new", "pair", "pair_role", "pair_ts", "pair_why"):
-        x.pop(k, None)
-    if not any(col_key(y) == col_key(x) for y in lib):
-        lib.append(x)
-        state_set("library", json.dumps(lib, ensure_ascii=False))
+    with LIB_LOCK:
+        lib = json.loads(state_get("library", "[]"))
+        x = json.loads(t["item"])
+        for k in ("replaced", "dropped_new", "pair", "pair_role", "pair_ts", "pair_why"):
+            x.pop(k, None)
+        if not any(col_key(y) == col_key(x) for y in lib):
+            lib.append(x)
+            state_set("library", json.dumps(lib, ensure_ascii=False))
     keys = json.loads(t["unhide"] or "[]")
     if keys:
         with LOCK, db() as c:
@@ -3424,30 +3621,42 @@ def trash_back_to_library(t):
 
 
 def trash_units(loc, path, lib):
-    """Что переносить в корзину: папку фильма целиком (если в ней нет других фильмов коллекции),
+    """Что переносить в корзину: папку фильма целиком (если в ней нет других фильмов и посторонних файлов),
     иначе — сам фильм (файл или папку Blu-ray) и его постер/описание рядом."""
     others = [y["path"].replace("\\", "/") for y in lib if y.get("loc") == loc and y.get("path") and y["path"] != path]
     urel, is_dir = unit_of(path)
+    d = urel.rsplit("/", 1)[0] if "/" in urel else ""
+    base = urel.rsplit("/", 1)[-1]
+    base_noext = os.path.splitext(base)[0] if not is_dir else base
     if loc == "router:download":
         cand = path.split("/")[0] if "/" in path else ""
     else:
-        cand = urel.rsplit("/", 1)[0] if "/" in urel else ""
+        cand = d
     if cand and not any((o + "/").startswith(cand + "/") for o in others):
-        # в папке нет ли чужих больших видео (не из описи: демо-ролики и т. п.) — тогда папку целиком не трогаем
         sc = smb(LOCS[loc][0])
-        own = unc(loc, urel)
+        own_prefix = unc(loc, urel)
+        allowed_side = set(sidecars(loc, d, base_noext)) if not is_dir else set()
+        allowed_side |= {"poster.jpg", "fanart.jpg", "banner.jpg", "logo.png", "clearart.png", "disc.png",
+                         base_noext + ".nfo", "movie.nfo"}
         try:
-            alien = [1 for r_, _, fs in sc.walk(unc(loc, cand)) for f in fs
-                     if f.lower().endswith(TRASH_VIDEO) and not (r_ + "\\" + f + "\\").startswith(own + "\\")
-                     and sc.stat(r_ + "\\" + f).st_size >= 500 * 2**20]
+            alien = []
+            cand_unc = unc(loc, cand)
+            for r_, _, fs in sc.walk(cand_unc):
+                for f in fs:
+                    fp = r_ + "\\" + f
+                    if (fp + "\\").startswith(own_prefix + "\\"):
+                        continue
+                    if r_ == unc(loc, d) and f in allowed_side:
+                        continue
+                    alien.append(fp)
+                    break
+                if alien:
+                    break
         except OSError:
             alien = [1]
         if not alien:
             return [cand]
-    d = urel.rsplit("/", 1)[0] if "/" in urel else ""
-    base = urel.rsplit("/", 1)[-1]
-    base = os.path.splitext(base)[0] if not is_dir else base
-    return [urel] + [(d + "/" if d else "") + nm for nm in sidecars(loc, d, base)]
+    return [urel] + [(d + "/" if d else "") + nm for nm in sidecars(loc, d, base_noext)]
 
 
 def trash_move(t):
@@ -3464,7 +3673,7 @@ def trash_move(t):
                 transmission("torrent-remove", {"ids": [tt["id"]], "delete-local-data": False})
                 log("коллекция: раздача «%s» убрана из Transmission" % tt["name"])
         time.sleep(2)
-    box = "%d %s" % (t["id"], safe_name(json.loads(t["item"]).get("title") or "фильм"))[:80]
+    box = ("%d %s" % (t["id"], safe_name(json.loads(t["item"]).get("title") or "фильм")))[:80].rstrip(" .")
     sc.makedirs(trash_unc(loc, box), exist_ok=True)
     moves = []
     for u in units:
@@ -3550,7 +3759,9 @@ def trash_tick():
                 box = trash_move(t)
                 purge = t["id"] <= int(state_get("purge_upto", "0") or 0)     # просили удалить сразу
                 with LOCK, db() as c:
-                    c.execute("UPDATE trash SET state='trash', moved=?, msg=? WHERE id=?", (1 if purge else now, box, t["id"]))
+                    cur_s = c.execute("SELECT state FROM trash WHERE id=?", (t["id"],)).fetchone()
+                    if cur_s and cur_s["state"] == "pending":
+                        c.execute("UPDATE trash SET state='trash', moved=?, msg=? WHERE id=?", (1 if purge else now, box, t["id"]))
                 log("коллекция: №%d «%s» — в корзине (%s)" % (t["id"], json.loads(t["item"]).get("title"), loc))
             elif t["state"] == "restore":
                 trash_restore_files(t)
@@ -3573,7 +3784,7 @@ def trash_tick():
             log("коллекция: №%d ошибка: %s" % (t["id"], e))
             traceback.print_exc()
             smb_drop(LOCS[loc][0])
-            if t["state"] == "pending":
+            if t["state"] in ("pending", "restore"):
                 with LOCK, db() as c:
                     c.execute("UPDATE trash SET state='error', msg=? WHERE id=?", (str(e)[:200], t["id"]))
 
@@ -3584,8 +3795,9 @@ def replace_status(h):
         j = c.execute("SELECT * FROM replace_jobs WHERE hash=?", (h,)).fetchone()
     if not j:
         return None
-    if j["state"] == "copy" and h in REPLACE:
-        return "Скачано ✓ · переношу на компьютер · %d%%" % REPLACE[h]["pct"], False, False
+    rinfo = REPLACE.get(h)
+    if j["state"] == "copy" and rinfo is not None:
+        return "Скачано ✓ · переношу на компьютер · %d%%" % rinfo["pct"], False, False
     if j["state"] == "done":
         return j["msg"], False, True
     if j["state"] == "error":
@@ -3661,7 +3873,7 @@ def downloads_view():
             state, problem, done = rs_
             with db() as c:
                 jj = c.execute("SELECT state, updated FROM replace_jobs WHERE hash=?", (r["hash"],)).fetchone()
-            if jj["state"] in ("done", "error") and now - (jj["updated"] or now) > 3 * 86400:
+            if jj and jj["state"] in ("done", "error") and now - (jj["updated"] or now) > 3 * 86400:
                 continue
         else:
             with db() as c:
@@ -3713,16 +3925,18 @@ FV_BUSY = set()
 def fv_build(ck):
     t0 = time.time()
     data = json.dumps(films_view(*ck), ensure_ascii=False).encode()
-    FV_CACHE[ck] = (time.time(), data)
+    with FV_LOCK:
+        FV_CACHE[ck] = (time.time(), data)
     if time.time() - t0 > 0.7:
         log("медленно: лента %s/%s собрана за %.1f с (%d КБ)" % (ck[0], ck[1], time.time() - t0, len(data) // 1024))
     return data
 
 
 def fv_refresh(ck):
-    if ck in FV_BUSY:
-        return
-    FV_BUSY.add(ck)
+    with FV_LOCK:
+        if ck in FV_BUSY:
+            return
+        FV_BUSY.add(ck)
 
     def run():
         try:
@@ -3730,7 +3944,8 @@ def fv_refresh(ck):
         except Exception:
             log("лента:", traceback.format_exc())
         finally:
-            FV_BUSY.discard(ck)
+            with FV_LOCK:
+                FV_BUSY.discard(ck)
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -3739,8 +3954,9 @@ def fv_warm():
     time.sleep(60)
     while True:
         for ck in (("top", "movie"), ("week", "movie"), ("month", "movie"), ("top", "serial"), ("week", "serial")):
-            hit = FV_CACHE.get(ck)
-            if not hit or time.time() - hit[0] > 240:
+            with FV_LOCK:
+                hit = FV_CACHE.get(ck)
+            if not hit or time.time() - hit[0] > 1800:
                 try:
                     fv_build(ck)
                 except Exception:
@@ -3812,7 +4028,7 @@ def films_view(tab, kind):
             continue
         groups.setdefault((fk, sig), []).append(r)
     lib = library()
-    out = []
+    cands = []
     for (key, sig), rs in groups.items():
         f = films[key]
         if film_rejected(f, kind):
@@ -3829,6 +4045,7 @@ def films_view(tab, kind):
             if set(sig or (0,)) <= dl_seasons.get(key, set()):
                 continue           # этот сезон уже скачан
         have = (owned(f, lib) + dl_have.get(key, [])) if kind == "movie" else []
+        hv = ha = 0
         if have:
             # раздача того же размера, что ваш файл, — это он и есть
             sizes = [x["gb"] * 2**30 for x in have if x.get("gb")]
@@ -3844,6 +4061,16 @@ def films_view(tab, kind):
         best = rs[0]
         if quality_key(fresh[0]) == quality_key(best):
             best = fresh[0]          # свежая не хуже лучшей — её и показываем первой
+        total = (f["film_score"] or 0) + best["score"]
+        if total < OPT["min_score"] and tab != "month":
+            continue
+        newest = max(r["created"] for r in fresh)
+        skey = (-total, -(f["rating"] or 0)) if tab == "top" else (-newest,)
+        cands.append((skey, key, sig, f, rs, fresh, best, total, newest, have, hv, ha))
+
+    cands.sort(key=lambda x: x[0])
+    out = []
+    for _, key, sig, f, rs, fresh, best, total, newest, have, hv, ha in cands[:150]:
         best_is_fresh = best["created"] >= since
         snd = max(rs, key=lambda r: (release_rank(r)[1], release_rank(r)[0], r["sid"] or 0))
         snd = snd if release_rank(snd)[1] > release_rank(best)[1] else None
@@ -3855,9 +4082,6 @@ def films_view(tab, kind):
                 continue
             seen.update((r["hash"], sz))
             uniq.append(r)
-        total = (f["film_score"] or 0) + best["score"]
-        if total < OPT["min_score"] and tab != "month":
-            continue
         season = list(sig)
         tv = tvs.get((f["tmdb_id"], season[0])) if len(season) == 1 and f["tmdb_id"] else None
         views = []
@@ -3899,14 +4123,10 @@ def films_view(tab, kind):
             "people": json.loads(f["people"] or "[]"),
             "score": total, "why": json.loads(f["why"] or "[]") + json.loads(best["why"] or "[]"),
             "have": [have_label(x, dates) for x in have][:3],
-            "newest": max(r["created"] for r in fresh),
+            "newest": newest,
             "releases": views,
         })
-    if tab == "top":
-        out.sort(key=lambda x: (-x["score"], -(x["rating"] or 0)))
-    else:
-        out.sort(key=lambda x: (-x["newest"]))
-    return out[:150]
+    return out
 
 
 # ---------------------------------------------------------------- самопроверка
@@ -4270,9 +4490,10 @@ def poster(path):
         req = urllib.request.Request("%s/%s/%s" % (TMDB_IMG, m[1], m[2]), headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=20) as r:
             data = r.read()
-        with open(fn + ".tmp", "wb") as f:
+        tmp = "%s.%d.tmp" % (fn, threading.get_ident())
+        with open(tmp, "wb") as f:
             f.write(data)
-        os.replace(fn + ".tmp", fn)
+        os.replace(tmp, fn)
     with open(fn, "rb") as f:
         return f.read()
 
@@ -4310,6 +4531,8 @@ MANIFEST = json.dumps({"name": "Витрина", "short_name": "Витрина",
 
 
 class H(BaseHTTPRequestHandler):
+    timeout = 60
+
     def log_message(self, *a):
         pass
 
@@ -4322,15 +4545,18 @@ class H(BaseHTTPRequestHandler):
             (ctype.startswith("application/json") or ctype.startswith("text/"))
         if gz:
             body = gzip.compress(body, 5)
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        if gz:
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", cache or "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            if gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", cache or "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
         dt = time.time() - getattr(self, "_t0", time.time())
         if dt > 1.5 and not self.path.startswith("/poster/"):
             log("медленно: %s — %.1f с, %d КБ" % (self.path.split("?")[0], dt, len(body) // 1024))
@@ -4358,7 +4584,7 @@ class H(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as e:
             code, data, rh = e.code, e.read(), e.headers
         except Exception as e:
-            code, data, rh = 502, ("Transmission не отвечает: %s" % e).encode(), {}
+            code, data, rh = 502, ("Transmission не отвечает: %s" % e).encode(), {"Content-Type": "text/plain; charset=utf-8"}
         if code == 200 and "text/html" in (rh.get("Content-Type") or "") and b"</body>" in data:
             data = data.replace(b"</body>", TR_BACK.encode() + b"</body>", 1)
         self.send_response(code)
@@ -4402,7 +4628,8 @@ class H(BaseHTTPRequestHandler):
                 if qs.get("tab") == "dl":
                     return self.send(200, downloads_view())
                 ck = (qs.get("tab", "week"), qs.get("kind", "movie"))
-                hit = FV_CACHE.get(ck)
+                with FV_LOCK:
+                    hit = FV_CACHE.get(ck)
                 if hit:
                     if time.time() - hit[0] > 90:
                         fv_refresh(ck)              # отдаём сразу, свежую собираем в фоне
@@ -4491,8 +4718,10 @@ class H(BaseHTTPRequestHandler):
                     n = c.execute("SELECT COUNT(*) n FROM releases").fetchone()["n"]
                     nf = c.execute("SELECT COUNT(*) n FROM films").fetchone()["n"]
                 st = dict(STATUS)
-                if st.get("mv_hash") in REPLACE:
-                    st["moving"] += " · %d%%" % REPLACE[st["mv_hash"]]["pct"]
+                mv_h = st.get("mv_hash")
+                rinfo = REPLACE.get(mv_h) if mv_h else None
+                if rinfo is not None:
+                    st["moving"] += " · %d%%" % rinfo["pct"]
                 ts_ = torrents_status() or {}
                 act = sum(1 for t in (ts_.values() if isinstance(ts_, dict) else ts_)
                           if isinstance(t, dict) and (t.get("percentDone") or 0) < 1)
@@ -4523,31 +4752,43 @@ class H(BaseHTTPRequestHandler):
                     return self.send(500, {"error": str(e)})
             return self.send(404, {"error": "not found"})
         if u.path.startswith("/transmission/"):
-            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                n = max(0, int(self.headers.get("Content-Length") or 0))
+            except ValueError:
+                return self.send(400, {"error": "bad Content-Length"})
             return self.tr_proxy("POST", self.rfile.read(n))
-        FV_CACHE.clear()          # что-то скрыли/скачали — ленты собрать заново
         try:
-            n = int(self.headers.get("Content-Length") or 0)
+            n = max(0, int(self.headers.get("Content-Length") or 0))
             body = json.loads(self.rfile.read(n) or b"{}")
+            if u.path != "/api/play_rate":
+                with FV_LOCK:
+                    FV_CACHE.clear()      # что-то скрыли/скачали — ленты собрать заново
             if u.path == "/api/download":
+                h = body.get("hash")
                 with db() as c:
-                    r = c.execute("SELECT magnet FROM releases WHERE hash=?", (body.get("hash"),)).fetchone()
+                    r = c.execute("SELECT magnet FROM releases WHERE hash=?", (h,)).fetchone()
                 if not r:
                     return self.send(404, {"error": "раздача не найдена"})
                 job = None
                 if body.get("replace"):
                     with db() as c:
-                        rr = c.execute("SELECT * FROM releases WHERE hash=?", (body["hash"],)).fetchone()
+                        rr = c.execute("SELECT * FROM releases WHERE hash=?", (h,)).fetchone()
+                        if not rr:
+                            return self.send(404, {"error": "раздача не найдена"})
+                        active = c.execute("SELECT state FROM replace_jobs WHERE hash=? AND state IN ('new','wait','copy')",
+                                           (h,)).fetchone()
+                        if active:
+                            return self.send(409, {"error": "замена этой раздачи уже в работе"})
                         f = c.execute("SELECT * FROM films WHERE key=?", (rr["film_key"],)).fetchone()
                     olds = owned(f, library()) if f else []
                     if body.get("col"):     # из «Коллекции»: заменяем именно эту копию
-                        olds = [y for y in json.loads(state_get("library", "[]")) if col_key(y) == body["col"]] or olds
+                        olds = [y for y in library() if col_key(y) == body["col"]] or olds
                     if not olds:
                         return self.send(400, {"error": "не нашёл вашу копию этого фильма"})
                     if any(o.get("loc") not in LOCS or not o.get("path") for o in olds):
                         return self.send(400, {"error": "не знаю, где лежит ваша копия — нужна новая опись медиатеки"})
                     mode, why = replace_plan(olds, rr)
-                    job = (body["hash"], rr["film_key"], json.dumps(olds, ensure_ascii=False), mode, why)
+                    job = (h, rr["film_key"], json.dumps(olds, ensure_ascii=False), mode, why)
                 res = transmission("torrent-add", {"filename": r["magnet"]})
                 if res.get("result") != "success":
                     return self.send(502, {"error": res.get("result")})
@@ -4559,7 +4800,7 @@ class H(BaseHTTPRequestHandler):
                 threading.Thread(target=lambda: TR_CACHE.update(ts=time.time(), data=torrents_status_now() or TR_CACHE["data"]),
                                  daemon=True).start()
                 with LOCK, db() as c:
-                    c.execute("UPDATE releases SET downloaded=1, downloaded_at=? WHERE hash=?", (time.time(), body["hash"]))
+                    c.execute("UPDATE releases SET downloaded=1, downloaded_at=? WHERE hash=?", (time.time(), h))
                 return self.send(200, {"ok": True, "duplicate": "torrent-duplicate" in args})
             if u.path == "/api/col_delete":
                 try:
@@ -4572,8 +4813,13 @@ class H(BaseHTTPRequestHandler):
                 except LookupError as e:
                     return self.send(404, {"error": str(e)})
             if u.path == "/api/play_rate":       # скорость переноса во время фильма на Zidoo, МБ/с (5–50)
-                mb = max(5, min(50, float(body.get("mb") or 0)))
+                try:
+                    mb = max(5, min(50, float(body.get("mb") or 0)))
+                except (ValueError, TypeError):
+                    return self.send(400, {"error": "некорректная скорость"})
                 state_set("play_copy_rate", mb)
+                with PLAY_LOCK:
+                    PLAY["rate_ts"] = 0
                 log("перенос во время фильма: до %g МБ/с" % mb)
                 return self.send(200, {"ok": True, "mb": mb})
             if u.path == "/api/col_purge_all":
@@ -4601,21 +4847,27 @@ class H(BaseHTTPRequestHandler):
                     return self.send(404, {"error": "раздача не найдена"})
                 if jj and jj["state"] in ("copy", "done"):
                     return self.send(409, {"error": "замена уже идёт или сделана — отменять поздно"})
-                ts = torrents_status_now() or {}     # для отмены — только свежие сведения
+                ts = torrents_status_now()     # для отмены — только свежие сведения
+                if ts is None:
+                    return self.send(502, {"error": "Transmission недоступен — попробуйте позже"})
                 t = ts.get(h)
                 if t and (t.get("percentDone") or 0) >= 1:
                     return self.send(409, {"error": "уже скачано — отмена удалила бы готовый фильм"})
                 if t:
-                    transmission("torrent-remove", {"ids": [h], "delete-local-data": True})
+                    res = transmission("torrent-remove", {"ids": [h], "delete-local-data": True})
+                    if res.get("result") != "success":
+                        return self.send(502, {"error": res.get("result") or "не удалось удалить раздачу в Transmission"})
                 with LOCK, db() as c:
                     c.execute("UPDATE releases SET downloaded=0, downloaded_at=NULL WHERE hash=?", (h,))
                     c.execute("DELETE FROM replace_jobs WHERE hash=?", (h,))
+                    c.execute("DELETE FROM state WHERE key=?", ("copied:" + h,))
                 EPISODES.pop(h, None)
                 log("загрузка отменена:", h[:10], "(была в Transmission)" if t else "(в Transmission не было)")
                 return self.send(200, {"ok": True})
             if u.path == "/api/library":
                 items = [x for x in body.get("items", []) if isinstance(x, dict) and "v" in x and "a" in x]
-                state_set("library", json.dumps(items, ensure_ascii=False))
+                with LIB_LOCK:
+                    state_set("library", json.dumps(items, ensure_ascii=False))
                 return self.send(200, {"ok": True, "items": len(items)})
             if u.path == "/api/unhide_all":
                 with LOCK, db() as c:
