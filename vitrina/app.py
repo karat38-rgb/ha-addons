@@ -4351,7 +4351,10 @@ class H(BaseHTTPRequestHandler):
                 st = dict(STATUS)
                 if st.get("mv_hash") in REPLACE:
                     st["moving"] += " · %d%%" % REPLACE[st["mv_hash"]]["pct"]
-                return self.send(200, dict(st, releases=n, films=nf, tmdb=bool(OPT["tmdb_api_key"])))
+                ts_ = torrents_status() or {}
+                act = sum(1 for t in (ts_.values() if isinstance(ts_, dict) else ts_)
+                          if isinstance(t, dict) and (t.get("percentDone") or 0) < 1)
+                return self.send(200, dict(st, releases=n, films=nf, tmdb=bool(OPT["tmdb_api_key"]), dl_active=act))
             if u.path.startswith("/poster/"):
                 data = poster(u.path)
                 if data is None:
@@ -4539,7 +4542,17 @@ h1{font-size:22px;margin:0;letter-spacing:-.02em}
 .seg button.on{background:#3a3f4a;color:var(--text)}
 .row{display:flex;gap:8px;margin-top:8px}
 .row .seg{flex:1}
-main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
+main{padding:12px 12px calc(env(safe-area-inset-bottom) + 96px)}
+#bnav{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;justify-content:space-around;
+  background:rgba(18,20,25,.94);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-top:1px solid var(--line);
+  padding:6px 4px calc(env(safe-area-inset-bottom) + 6px)}
+#bnav button{flex:1;border:0;background:none;color:var(--muted);font:500 11px/1.2 inherit;padding:2px 0;position:relative}
+#bnav button i{display:block;font-style:normal;font-size:22px;line-height:28px;filter:grayscale(1);opacity:.7}
+#bnav button.on{color:#0a84ff}#bnav button.on i{filter:none;opacity:1}
+#dlcnt{position:absolute;top:0;left:calc(50% + 6px);background:#ff453a;color:#fff;border-radius:9px;font-size:10px;line-height:16px;min-width:16px;padding:0 4px}
+#dlcnt:empty{display:none}
+#kbtn{flex:none;border:0;background:#22252d;color:var(--text);font:600 13px/1 inherit;padding:0 12px;border-radius:10px;white-space:nowrap}
+#st{max-width:190px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .empty{color:var(--muted);text-align:center;padding:48px 16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;margin-bottom:14px;overflow:hidden}
 .head{display:flex;gap:12px;padding:12px}
@@ -4604,7 +4617,7 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 40px)}
 .sheet .box{width:100%;background:#1f232b;border-radius:16px 16px 0 0;padding:12px 12px calc(env(safe-area-inset-bottom) + 12px)}
 .sheet button{display:block;width:100%;margin:6px 0;padding:15px;border:0;border-radius:12px;background:#2d323c;color:var(--text);font:600 16px/1 inherit}
 .sheet .cancel{background:none;color:var(--muted)}
-#toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 20px);transform:translateX(-50%);
+#toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 80px);transform:translateX(-50%);
   background:#2d323c;color:var(--text);padding:10px 16px;border-radius:12px;font-size:14px;opacity:0;transition:opacity .2s;z-index:30;max-width:90%}
 #toast.on{opacity:1}
 a{color:inherit}
@@ -4640,13 +4653,13 @@ a{color:inherit}
 <body>
 <header>
   <div class="top"><h1>Витрина</h1><div class="tr"><div id="st"></div><button id="sbtn" aria-label="Поиск"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg></button></div></div>
-  <div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button><button data-v="snd">Звук</button><button data-v="dl">Загрузки</button></div>
-  <div class="row" id="kindrow"><div class="seg" id="kinds"><button data-v="movie" class="on">Фильмы</button><button data-v="serial">Сериалы</button></div>
-    <div class="seg" id="srt" style="flex:.6;display:none"><button data-v="rating" class="on">★</button><button data-v="year">Год</button></div></div>
-  <div class="row" id="dlrow" style="display:none"><div class="seg" id="dls"><button data-v="dl" class="on">Загрузки</button><button data-v="col">Коллекция</button><button data-v="trash">Корзина</button></div></div>
+  <div class="row" id="kindrow"><div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button></div>
+    <div class="seg" id="srt" style="display:none"><button data-v="rating" class="on">★</button><button data-v="year">Год</button></div>
+    <button id="kbtn">Фильмы ▾</button></div>
   <div class="row" id="sndrow" style="display:none"><div class="seg" id="lvl"><button data-v="4" class="on">Atmos HD / DTS:X</button><button data-v="a">Любой Atmos</button><button data-v="3">Без потерь+</button></div></div>
 </header>
 <main id="list"><div class="empty">Загрузка…</div></main>
+<nav id="bnav"><button data-nav="new" class="on"><i>✨</i>Новинки</button><button data-nav="snd"><i>🔊</i>Звук</button><button data-nav="dl"><i>⬇️</i><b id="dlcnt"></b>Загрузки</button><button data-nav="col"><i>🎞</i>Коллекция</button><button data-nav="trash"><i>🗑</i>Корзина</button></nav>
 <div class="sheet" id="sheet"><div class="box">
   <button id="hideFilm">Скрыть фильм совсем</button>
   <button id="hideRel">Скрыть только эту раздачу</button>
@@ -4668,8 +4681,17 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 function toast(t){const e=document.getElementById('toast');e.textContent=t;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2600)}
 function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
-seg('tabs','tab');seg('kinds','kind');seg('lvl','lvl');seg('srt','srt');seg('dls','dl');
-if(location.hash==='#dl'){S.tab='dl';document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x.dataset.v==='dl'));history.replaceState(null,'','/')}
+seg('tabs','tab');seg('lvl','lvl');seg('srt','srt');
+// нижнее меню: Новинки (Неделя/Месяц/Топ) · Звук · Загрузки · Коллекция · Корзина
+let NEWTAB='week';
+const NAV=()=>S.tab==='snd'?'snd':S.tab==='dl'?(S.dl==='dl'?'dl':S.dl):'new';
+const TITLES={new:'Новинки',snd:'Звук',dl:'Загрузки',col:'Коллекция',trash:'Корзина'};
+function go(n){if(n==='new')S.tab=NEWTAB;else if(n==='snd')S.tab='snd';else{S.tab='dl';S.dl=n}
+  document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x.dataset.v===S.tab));load()}
+document.querySelectorAll('#bnav button').forEach(b=>b.onclick=()=>{if(NAV()===b.dataset.nav){window.scrollTo({top:0,behavior:'smooth'});return}go(b.dataset.nav)});
+document.getElementById('kbtn').onclick=()=>{S.kind=S.kind==='movie'?'serial':'movie';load()};
+document.getElementById('st').onclick=e=>{const t=e.currentTarget.title;if(t)toast(t)};
+if(location.hash==='#dl'){S.tab='dl';S.dl='dl';history.replaceState(null,'','/')}
 function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d<60?d+' дн. назад':d<730?Math.round(d/30.4)+' мес. назад':Math.floor(d/365)+' г. назад'}
 function audio(a){if(!a.length)return '<div class="aud"><div class="other">дорожки ещё не известны</div></div>';
   return '<div class="aud">'+a.slice(0,7).map(x=>`<div class="${x.ru?'ru':'other'}"><span class="l">${esc((x.lang||'?').slice(0,3).toUpperCase())}</span><span>${esc(x.codec)} ${esc(x.ch)}${x.kbps?' · '+x.kbps+' кбит/с':''}${x.nice?' — <b>'+esc(x.nice)+'</b>':''}${x.title&&x.title!==x.nice?(x.nice?' <span class="raw">('+esc(x.title)+')</span>':' — '+esc(x.title)):''}</span></div>`).join('')+(a.length>7?`<div class="other"><span class="l"></span><span>ещё ${a.length-7}…</span></div>`:'')+'</div>'}
@@ -4819,10 +4841,14 @@ async function load(){
 async function load1(L){
   if(curTK)savePos();
   const tk=TK(),first=curTK!==tk;curTK=tk;
+  if(S.tab!=='snd'&&S.tab!=='dl')NEWTAB=S.tab;
   document.getElementById('kindrow').style.display=S.tab==='dl'?'none':'';
   document.getElementById('sndrow').style.display=S.tab==='snd'?'':'none';
-  document.getElementById('dlrow').style.display=S.tab==='dl'?'':'none';
+  document.getElementById('tabs').style.display=S.tab==='snd'?'none':'';
   document.getElementById('srt').style.display=S.tab==='snd'?'':'none';
+  document.getElementById('kbtn').textContent=(S.kind==='serial'?'Сериалы':'Фильмы')+' ▾';
+  if(!BR)document.querySelector('header h1').textContent=TITLES[NAV()];
+  document.querySelectorAll('#bnav button').forEach(x=>x.classList.toggle('on',x.dataset.nav===NAV()));
   const html=COL()?colHTML:S.tab==='snd'?sndHTML:filmsHTML;
   if(first){if(DATA[tk]){L.innerHTML=html(DATA[tk].d);restorePos()}else{L.innerHTML='<div class="empty">Загрузка…</div>';window.scrollTo(0,0)}}
   const ac=new AbortController(),tmo=setTimeout(()=>ac.abort(),45000);
@@ -4835,8 +4861,11 @@ async function load1(L){
   }catch(e){clearTimeout(tmo);if(!DATA[tk]&&curTK===tk)L.innerHTML='<div class="empty">'+(e.name==='AbortError'?'Витрина долго не отвечает — повторю через 20 секунд':'Нет связи с витриной')+'</div>'}
   status()}
 async function status(){try{const s=await (await fetch('/api/status')).json();
-  document.getElementById('st').innerHTML=(s.syncing?'обновляю…':s.last_sync?('обновлено '+new Date(s.last_sync*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})):'')+
-  (s.moving?'<br>'+esc(s.moving):'')+(s.last_error?'<br><span style="color:#e06c6c">'+esc(s.last_error)+'</span>':'')}catch(e){}}
+  const up=s.syncing?'обновляю…':s.last_sync?('обновлено '+new Date(s.last_sync*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})):'';
+  const el=document.getElementById('st');   // одна короткая строка; нажатие — подробно
+  el.innerHTML=s.last_error?'<span style="color:#e06c6c">⚠ ошибка</span>':s.moving?'⇄ '+esc(/на компьютер/.test(s.moving)?'переношу на ПК':s.moving):esc(up);
+  el.title=[up,s.moving,s.last_error].filter(Boolean).join(' · ');
+  const dc=document.getElementById('dlcnt');if(dc&&s.dl_active!==undefined)dc.textContent=s.dl_active||''}catch(e){}}
 document.addEventListener('click',async e=>{
   const t=e.target;
   const pb=t.closest&&t.closest('[data-person]');
@@ -4934,7 +4963,7 @@ PAGE_BR = (PAGE.replace("const BR=0;", "const BR=1;", 1)
            .replace("<title>Витрина</title>", "<title>Витрина Blackroom</title>", 1)
            .replace('content="Витрина">', 'content="Blackroom">', 1)
            .replace("<h1>Витрина</h1>", "<h1>Витрина Blackroom</h1>", 1)
-           .replace('<button data-v="dl">Загрузки</button>', "", 1)
+           .replace('<button data-nav="dl"><i>⬇️</i><b id="dlcnt"></b>Загрузки</button><button data-nav="col"><i>🎞</i>Коллекция</button><button data-nav="trash"><i>🗑</i>Корзина</button>', "", 1)
            .replace('<meta charset="utf-8">', '<meta charset="utf-8">\n<meta name="robots" content="noindex,nofollow">', 1))
 MANIFEST_BR = json.dumps(dict(json.loads(MANIFEST), name="Витрина Blackroom", short_name="Blackroom"))
 
