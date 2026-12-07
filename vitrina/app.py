@@ -1398,7 +1398,7 @@ def tr_cache_worker():
 # (вместо его обычного лимита; обычный запоминается и возвращается, когда фильм выключили).
 # Признак — HTTP-ответ самого Zidoo (:9529 getPlayStatus): HA-сущность Zidoo врёт (07.12 «пауза» при идущем фильме).
 PLAY = {"on": False, "ts": 0, "path": "", "last_seen": 0}
-PLAY_COPY_RATE, PLAY_TR_DOWN = 30e6, 8000          # байт/с; КБ/с для Transmission
+PLAY_COPY_RATE, PLAY_TR_DOWN, PLAY_TR_UP = 12e6, 3000, 1000    # байт/с; КБ/с для Transmission (07.12: при 50+8 фильм с SSD роутера тормозил — iowait 66%)
 
 
 def zidoo_playing():
@@ -1432,13 +1432,17 @@ def play_guard_tick():
     saved = state_get("tr_limit_saved", "")
     if on and not saved:
         s = (transmission("session-get", {}).get("arguments") or {})
-        state_set("tr_limit_saved", json.dumps({"en": s.get("speed-limit-down-enabled"), "down": s.get("speed-limit-down")}))
-        if not s.get("speed-limit-down-enabled") or (s.get("speed-limit-down") or 0) > PLAY_TR_DOWN:
-            transmission("session-set", {"speed-limit-down-enabled": True, "speed-limit-down": PLAY_TR_DOWN})
-        log("Zidoo: идёт фильм (%s) — запас под него: перенос до 30 МБ/с, закачки до 8 МБ/с" % path.rsplit("/", 1)[-1][:60])
+        if (s.get("speed-limit-down") or 0) <= PLAY_TR_DOWN:       # уже «фильмовые» (07.12 ставили руками) — обычные: 30/3 МБ/с
+            s.update({"speed-limit-down-enabled": True, "speed-limit-down": 30000, "speed-limit-up-enabled": True, "speed-limit-up": 3000})
+        state_set("tr_limit_saved", json.dumps({"en": s.get("speed-limit-down-enabled"), "down": s.get("speed-limit-down"),
+                                                "uen": s.get("speed-limit-up-enabled"), "up": s.get("speed-limit-up")}))
+        transmission("session-set", {"speed-limit-down-enabled": True, "speed-limit-down": PLAY_TR_DOWN,
+                                     "speed-limit-up-enabled": True, "speed-limit-up": PLAY_TR_UP})
+        log("Zidoo: идёт фильм (%s) — запас под него: перенос до 12 МБ/с, закачки до 3 МБ/с, отдача до 1 МБ/с" % path.rsplit("/", 1)[-1][:60])
     elif not on and saved:
         x = json.loads(saved)
-        transmission("session-set", {"speed-limit-down-enabled": bool(x.get("en")), "speed-limit-down": int(x.get("down") or 30000)})
+        transmission("session-set", {"speed-limit-down-enabled": bool(x.get("en")), "speed-limit-down": int(x.get("down") or 30000),
+                                     "speed-limit-up-enabled": bool(x.get("uen", True)), "speed-limit-up": int(x.get("up") or 3000)})
         state_set("tr_limit_saved", "")
         log("Zidoo: фильм выключили — обычные скорости (закачки до %s КБ/с, перенос до 50 МБ/с)" % x.get("down"))
     PLAY["on"], PLAY["path"] = on, path
