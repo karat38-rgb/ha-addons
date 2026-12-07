@@ -1275,7 +1275,13 @@ def pc_may_wake(now=None):
 
 
 def pc_lost(what):
-    """Сбой посреди работы с компьютером: если он пропал из сети — значит, его выключили. Запоминаем."""
+    """Сбой посреди работы с компьютером: если он пропал из сети и полторы минуты не появился — его выключили.
+    Запоминаем. Если он сам перезагрузился (07.12 12:40 — аварийное выключение и перезагрузка) или его включил
+    человек — снова в сети, отметка снимается в pc_online()."""
+    for _ in range(9):
+        if pc_online():
+            return False
+        time.sleep(10)
     if not pc_online():
         state_set("pc_user_off", time.time())
         log("компьютер пропал из сети во время «%s» — похоже, его выключили; сегодня больше не бужу" % what)
@@ -1287,9 +1293,13 @@ def pc_online():
     import socket
     try:
         socket.create_connection((PC_IP, 445), 2).close()
-        return True
     except OSError:
         return False
+    off = float(state_get("pc_user_off", "0") or 0)
+    if off and time.time() - off > 300:     # снова в сети: включили или перезагрузился сам — выключения больше нет
+        state_set("pc_user_off", "0")
+        log("компьютер снова в сети — отметку «выключили» снимаю")
+    return True
 
 
 def wake_pc():
@@ -2262,6 +2272,17 @@ def fix_predator_trash():
     log("коллекция: №7 «PREDATOR» — в корзине (перенесено вручную)")
 
 
+def purge_trash_once():
+    """Разово (07.12 ~20:20, Дима: «удалите всё из корзины, освободите SSD»): всё, что в корзине или ещё
+    переносится в неё (№ ≤ 11), — удалить навсегда сразу, не ждать срока."""
+    if state_get("purge_upto"):
+        return
+    with LOCK, db() as c:
+        c.execute("UPDATE trash SET moved=1 WHERE state='trash' AND id<=11")
+    state_set("purge_upto", "11")
+    log("коллекция: по просьбе — всё из корзины (№ ≤ 11) удаляю навсегда")
+
+
 def zidoo_fix_old_replacements():
     """Разово: замены, сделанные до 0.1.30, — новой копии дата старой (Звёздные войны 4 и 6, Дюна 2)."""
     if state_get("zidoo_replace_fix1"):
@@ -2382,7 +2403,7 @@ def replace_tick():
                 continue
             if not pc_online():
                 if not pc_may_wake():
-                    upd("wait", "Скачано ✓ · компьютер сегодня выключили — перенесу завтра после 8:00")
+                    upd("wait", "Скачано ✓ · компьютер выключили — перенесу, как только его включат (сама не бужу до 8:00 завтра)")
                     continue
                 if now - (j["woke"] or 0) > 600:
                     try:
@@ -2408,7 +2429,7 @@ def replace_tick():
             smb_drop(PC_IP)
             smb_drop(LOCS["router:download"][0])
             if pc_lost("замена"):        # компьютер выключили — это не сбой замены, попытку не считаем
-                upd("wait", "Скачано ✓ · компьютер выключили во время переноса — перенесу завтра после 8:00",
+                upd("wait", "Скачано ✓ · компьютер выключили во время переноса — перенесу, как только его включат (сама не бужу до 8:00 завтра)",
                     fails=j["fails"] or 0)
                 continue
             if fails >= 3:
@@ -2570,6 +2591,7 @@ def replace_worker():
             log("замена:", e)
         try:
             fix_predator_trash()
+            purge_trash_once()
             trash_tick()
         except Exception as e:
             log("коллекция:", e)
@@ -3002,6 +3024,16 @@ def col_purge(tid):
     log("коллекция: №%d «%s» — удалить навсегда сейчас" % (tid, json.loads(t["item"]).get("title")))
 
 
+def col_purge_all():
+    """Кнопка «Удалить всё навсегда» в «Корзине»: и то, что уже в корзине, и то, что ещё туда переносится."""
+    with LOCK, db() as c:
+        n = c.execute("SELECT COUNT(*) n, COALESCE(MAX(id),0) m FROM trash WHERE state IN ('trash','pending')").fetchone()
+        c.execute("UPDATE trash SET moved=1 WHERE state='trash'")
+    state_set("purge_upto", str(max(int(state_get("purge_upto", "0") or 0), n["m"])))
+    log("коллекция: «Удалить всё навсегда» — %d" % n["n"])
+    return n["n"]
+
+
 def trash_back_to_library(t):
     lib = json.loads(state_get("library", "[]"))
     x = json.loads(t["item"])
@@ -3141,8 +3173,9 @@ def trash_tick():
         try:
             if t["state"] == "pending":
                 box = trash_move(t)
+                purge = t["id"] <= int(state_get("purge_upto", "0") or 0)     # просили удалить сразу
                 with LOCK, db() as c:
-                    c.execute("UPDATE trash SET state='trash', moved=?, msg=? WHERE id=?", (now, box, t["id"]))
+                    c.execute("UPDATE trash SET state='trash', moved=?, msg=? WHERE id=?", (1 if purge else now, box, t["id"]))
                 log("коллекция: №%d «%s» — в корзине (%s)" % (t["id"], json.loads(t["item"]).get("title"), loc))
             elif t["state"] == "restore":
                 trash_restore_files(t)
@@ -4138,6 +4171,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, {"ok": True, "n": col_pair(body.get("pair") or "", body.get("keep") or "")})
                 except LookupError as e:
                     return self.send(404, {"error": str(e)})
+            if u.path == "/api/col_purge_all":
+                return self.send(200, {"ok": True, "n": col_purge_all()})
             if u.path == "/api/col_purge":
                 try:
                     col_purge(int(body.get("id") or 0))
@@ -4353,7 +4388,7 @@ a{color:inherit}
   <div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button><button data-v="snd">Звук</button><button data-v="dl">Загрузки</button></div>
   <div class="row" id="kindrow"><div class="seg" id="kinds"><button data-v="movie" class="on">Фильмы</button><button data-v="serial">Сериалы</button></div>
     <div class="seg" id="srt" style="flex:.6;display:none"><button data-v="rating" class="on">★</button><button data-v="year">Год</button></div></div>
-  <div class="row" id="dlrow" style="display:none"><div class="seg" id="dls"><button data-v="dl" class="on">Загрузки</button><button data-v="col">Коллекция</button></div></div>
+  <div class="row" id="dlrow" style="display:none"><div class="seg" id="dls"><button data-v="dl" class="on">Загрузки</button><button data-v="col">Коллекция</button><button data-v="trash">Корзина</button></div></div>
   <div class="row" id="sndrow" style="display:none"><div class="seg" id="lvl"><button data-v="4" class="on">Atmos HD / DTS:X</button><button data-v="a">Любой Atmos</button><button data-v="3">Без потерь+</button></div></div>
 </header>
 <main id="list"><div class="empty">Загрузка…</div></main>
@@ -4482,8 +4517,8 @@ function card(f){
    ${rest.length?`<button class="more" data-more>Ещё ${rest.length} ${rest.length==1?'раздача':rest.length<5?'раздачи':'раздач'}</button><div class="extra">${rest.map(r=>rel(f,r)).join('')}</div>`:''}
   </article>`}
 // место на каждой вкладке: какая карточка была вверху экрана (переживает и перезапуск приложения)
-const COL=()=>S.tab==='dl'&&S.dl==='col';
-const TK=()=>COL()?'col':S.tab+'|'+S.kind+(S.tab==='snd'?'|'+S.lvl+'|'+S.srt:'');
+const COL=()=>S.tab==='dl'&&(S.dl==='col'||S.dl==='trash');
+const TK=()=>COL()?S.dl:S.tab+'|'+S.kind+(S.tab==='snd'?'|'+S.lvl+'|'+S.srt:'');
 let POS={};try{POS=JSON.parse(localStorage.getItem('pos')||'{}')}catch(e){}
 const DATA={};let curTK=null,restoring=false,spt;
 const hdrB=()=>{const h=document.querySelector('header');return h?Math.max(0,h.getBoundingClientRect().bottom):0};
@@ -4506,9 +4541,13 @@ function filmsHTML(d){const tr=S.tab==='dl'?'<a class="trl" href="/transmission/
   return tr+(d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>'))}
 const gbs=g=>g>=1000?(g/1024).toFixed(1).replace('.',',')+' ТБ':Math.round(g)+' ГБ';
 function colHTML(d){
-  const tr=d.trash.length?'<div class="colh">Корзина</div><div class="sub" style="padding:0 4px 8px">Удалённое лежит здесь на том же диске 7 дней (старые копии после замены — 30), потом удаляется навсегда. Пока не удалилось — можно вернуть.</div>'+
-    d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">${t.replaced?'Вернуть старую':'Вернуть'}</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить сейчас</button>`:''}</div></div>`).join(''):'';
-  return tr+`<div class="colh">Мои фильмы · ${d.items.length} · ${gbs(d.total_gb)}</div>`+
+  if(S.dl==='trash'){const g=d.trash.reduce((a,t)=>a+(+t.gb||0),0);
+    return d.trash.length?`<div class="colh">Корзина · ${d.trash.length} · ${gbs(g)}</div><div class="sub" style="padding:0 4px 8px">Удалённое лежит здесь на том же диске 7 дней (старые копии после замены — 30), потом удаляется навсегда. Пока не удалилось — можно вернуть.</div><div class="pb" style="padding:0 4px 10px"><button class="btn del" data-cpall="1" data-cg="${gbs(g)}" data-cn="${d.trash.length}">Удалить всё навсегда</button></div>`+trashHTML(d):'<div class="empty">Корзина пуста.</div>'}
+  return colItems(d)}
+function trashHTML(d){return ''+
+    d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">${t.replaced?'Вернуть старую':'Вернуть'}</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить сейчас</button>`:''}</div></div>`).join('')}
+function colItems(d){
+  return `<div class="colh">Мои фильмы · ${d.items.length} · ${gbs(d.total_gb)}</div>`+
     (d.items.length?d.items.map(x=>`${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом, старая не тронута: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · скачан '+x.dl:''}</div>${x.pair?`<div class="pw">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''}${x.after?' · вышла после вашей загрузки':''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`).join(''):'<div class="empty">Медиатека пуста — нужна опись.</div>')}
 let LOADING=0;
 async function load(){
@@ -4579,6 +4618,11 @@ document.addEventListener('click',async e=>{
     try{const r=await fetch('/api/col_pair',{method:'POST',body:JSON.stringify({pair:t.dataset.cpair,keep:k})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);toast(k==='both'?'Оставлены обе':'Готово, ненужная — в «Корзине»');load()}
     catch(err){t.disabled=false;toast('Не получилось: '+err.message)}return}
+  if(t.dataset.cpall){if(!confirm('Удалить навсегда всё из корзины ('+t.dataset.cn+', '+t.dataset.cg+')?\n\nФайлы сотрутся с дисков. Вернуть будет нельзя.'))return;
+    t.disabled=true;t.textContent='Удаляю…';
+    try{const r=await fetch('/api/col_purge_all',{method:'POST',body:'{}'});const d=await r.json();
+      if(!r.ok)throw new Error(d.error||r.status);toast('Удаляю навсегда — несколько минут');load()}
+    catch(err){t.disabled=false;t.textContent='Удалить всё навсегда';toast('Не получилось: '+err.message)}return}
   if(t.dataset.cpurge){if(!confirm('Удалить «'+t.dataset.ct+'» навсегда?\n\n'+t.dataset.cg+' ГБ · '+t.dataset.cw+'\n\nФайлы сотрутся с диска сразу. Вернуть будет нельзя.'))return;
     t.disabled=true;t.textContent='Удаляю…';
     try{const r=await fetch('/api/col_purge',{method:'POST',body:JSON.stringify({id:t.dataset.cpurge})});const d=await r.json();
