@@ -1385,7 +1385,63 @@ def tr_cache_worker():
         d = torrents_status_now()
         if d is not None:
             TR_CACHE.update(ts=time.time(), data=d)
+        try:
+            play_guard_tick()
+        except Exception as e:
+            log("Zidoo-запас:", e)
         time.sleep(10)
+
+
+# ---------- Запас под фильм на Zidoo (решение Димы 07.12) ----------
+# Пока на Zidoo идёт фильм (играет или на паузе) — фильму оставляем полосу: UHD Blu-ray до 128 Мбит/с ≈ 16 МБ/с.
+# Перенос на компьютер важнее закачек: перенос — до 30 МБ/с (вместо 50), Transmission — до 8 МБ/с на приём
+# (вместо его обычного лимита; обычный запоминается и возвращается, когда фильм выключили).
+# Признак — HTTP-ответ самого Zidoo (:9529 getPlayStatus): HA-сущность Zidoo врёт (07.12 «пауза» при идущем фильме).
+PLAY = {"on": False, "ts": 0, "path": "", "last_seen": 0}
+PLAY_COPY_RATE, PLAY_TR_DOWN = 30e6, 8000          # байт/с; КБ/с для Transmission
+
+
+def zidoo_playing():
+    """Фильм на Zidoo открыт (играет или пауза)? Zidoo в режиме ожидания не отвечает — значит, нет."""
+    try:
+        req = urllib.request.Request(ZIDOO_API.replace("ZidooPoster/", "ZidooVideoPlay/getPlayStatus"))
+        with urllib.request.urlopen(req, timeout=3) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return False, ""
+    v = d.get("video") if isinstance(d, dict) else None
+    if isinstance(v, dict) and v.get("path") and (v.get("duration") or 0) > 0:
+        return True, v.get("path")
+    return False, ""
+
+
+def pc_rate():
+    return PLAY_COPY_RATE if PLAY["on"] else PC_RATE_LIMIT
+
+
+def play_guard_tick():
+    now = time.time()
+    if now - PLAY["ts"] < 20:
+        return
+    PLAY["ts"] = now
+    on, path = zidoo_playing()
+    if on:
+        PLAY["last_seen"] = now
+    elif PLAY["on"] and now - PLAY["last_seen"] < 120:
+        on = True             # пропуск одного ответа или переключение фильма — лимиты не дёргаем
+    saved = state_get("tr_limit_saved", "")
+    if on and not saved:
+        s = (transmission("session-get", {}).get("arguments") or {})
+        state_set("tr_limit_saved", json.dumps({"en": s.get("speed-limit-down-enabled"), "down": s.get("speed-limit-down")}))
+        if not s.get("speed-limit-down-enabled") or (s.get("speed-limit-down") or 0) > PLAY_TR_DOWN:
+            transmission("session-set", {"speed-limit-down-enabled": True, "speed-limit-down": PLAY_TR_DOWN})
+        log("Zidoo: идёт фильм (%s) — запас под него: перенос до 30 МБ/с, закачки до 8 МБ/с" % path.rsplit("/", 1)[-1][:60])
+    elif not on and saved:
+        x = json.loads(saved)
+        transmission("session-set", {"speed-limit-down-enabled": bool(x.get("en")), "speed-limit-down": int(x.get("down") or 30000)})
+        state_set("tr_limit_saved", "")
+        log("Zidoo: фильм выключили — обычные скорости (закачки до %s КБ/с, перенос до 50 МБ/с)" % x.get("down"))
+    PLAY["on"], PLAY["path"] = on, path
 
 
 def torrents_status_now():
@@ -1497,7 +1553,7 @@ def pc_time_left(now=None):
 
 def pc_need(nbytes):
     """Сколько секунд займёт работа с компьютером: перенос nbytes по реальной скорости + 10 минут запаса."""
-    sp = min(float(state_get("pc_speed", "0") or 0) or PC_SPEED_DEFAULT, PC_RATE_LIMIT)
+    sp = min(float(state_get("pc_speed", "0") or 0) or PC_SPEED_DEFAULT, pc_rate())
     return nbytes / sp + PC_MARGIN
 
 
@@ -1792,7 +1848,7 @@ def copy_file(src, dst, size, h, done_before, total):
             q.put(b"")
     threading.Thread(target=reader, daemon=True).start()
     n = 0
-    t0 = time.time()
+    t0 = time.time()        # «виртуальные часы» переноса: когда закончится уже отправленное при допустимой скорости
     try:
         with sc.open_file(part, "wb", buffering=0) as w:
             while True:
@@ -1804,9 +1860,10 @@ def copy_file(src, dst, size, h, done_before, total):
                     k = w.write(mv)
                     mv = mv[k:]
                 n += len(b)
-                ahead = n / PC_RATE_LIMIT - (time.time() - t0)     # не быстрее 50 МБ/с
-                if ahead > 0:
-                    time.sleep(ahead)
+                # не быстрее 50 МБ/с; пока на Zidoo идёт фильм — 30 МБ/с (запас под фильм, см. play_guard)
+                t0 = max(t0, time.time() - 2) + len(b) / pc_rate()
+                if t0 > time.time():
+                    time.sleep(t0 - time.time())
                 REPLACE[h] = {"pct": int((done_before + n) * 100 / max(total, 1))}
     finally:
         stop.set()
