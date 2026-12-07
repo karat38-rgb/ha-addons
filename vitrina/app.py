@@ -1416,7 +1416,13 @@ def zidoo_playing():
 
 
 def pc_rate():
-    return PLAY_COPY_RATE if PLAY["on"] else PC_RATE_LIMIT
+    """Потолок переноса. Во время фильма — из настройки play_copy_rate (МБ/с, подобрана замером), иначе 50 МБ/с."""
+    if not PLAY["on"]:
+        return PC_RATE_LIMIT
+    if time.time() - PLAY.get("rate_ts", 0) > 15:
+        PLAY["rate"] = float(state_get("play_copy_rate", "0") or 0) * 1e6 or PLAY_COPY_RATE
+        PLAY["rate_ts"] = time.time()
+    return PLAY.get("rate") or PLAY_COPY_RATE
 
 
 def play_guard_tick():
@@ -4512,6 +4518,11 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, {"ok": True, "n": col_pair(body.get("pair") or "", body.get("keep") or "")})
                 except LookupError as e:
                     return self.send(404, {"error": str(e)})
+            if u.path == "/api/play_rate":       # скорость переноса во время фильма на Zidoo, МБ/с (5–50)
+                mb = max(5, min(50, float(body.get("mb") or 0)))
+                state_set("play_copy_rate", mb)
+                log("перенос во время фильма: до %g МБ/с" % mb)
+                return self.send(200, {"ok": True, "mb": mb})
             if u.path == "/api/col_purge_all":
                 return self.send(200, {"ok": True, "n": col_purge_all()})
             if u.path == "/api/col_purge":
