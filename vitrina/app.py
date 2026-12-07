@@ -1831,12 +1831,21 @@ def copy_file(src, dst, size, h, done_before, total):
     part = dst + ".part"
     q = queue.Queue(4)
     err = []
+    try:                    # прерванный перенос продолжаем с места обрыва (07.12: 35 из 96 ГБ не начинать заново)
+        off = sc.stat(part).st_size
+    except OSError:
+        off = 0
+    if not 0 < off < size:
+        off = 0
+    elif off:
+        log("перенос: продолжаю %s с %.1f ГБ из %.1f" % (dst.rsplit("\\", 1)[-1][:60], off / 2**30, size / 2**30))
 
     stop = threading.Event()
 
     def reader():
         try:
             with sc.open_file(src, "rb", buffering=0) as f:
+                f.seek(off)
                 while not stop.is_set():
                     b = f.read(8 * 2**20)
                     while not stop.is_set():
@@ -1851,10 +1860,11 @@ def copy_file(src, dst, size, h, done_before, total):
             err.append(e)
             q.put(b"")
     threading.Thread(target=reader, daemon=True).start()
-    n = 0
-    t0 = time.time()        # «виртуальные часы» переноса: когда закончится уже отправленное при допустимой скорости
+    n = off
+    ts0 = t0 = time.time()  # t0 — «виртуальные часы» переноса: когда закончится уже отправленное при допустимой скорости
+    gb = 0
     try:
-        with sc.open_file(part, "wb", buffering=0) as w:
+        with sc.open_file(part, "ab" if off else "wb", buffering=0) as w:
             while True:
                 b = q.get(timeout=300)
                 if not b:
@@ -1869,6 +1879,9 @@ def copy_file(src, dst, size, h, done_before, total):
                 if t0 > time.time():
                     time.sleep(t0 - time.time())
                 REPLACE[h] = {"pct": int((done_before + n) * 100 / max(total, 1))}
+                if n // 2**30 != gb:
+                    gb = n // 2**30
+                    state_set("copied:" + h, done_before + n)      # для расчёта «успеем ли до 23:00»
     finally:
         stop.set()
     if err:
@@ -1877,8 +1890,8 @@ def copy_file(src, dst, size, h, done_before, total):
         sc.remove(part)
         raise RuntimeError("размер копии не совпал")
     sc.rename(part, dst)
-    if size >= 2**30:               # реальная скорость — для расчёта «успеем ли до 23:00»
-        sp = size / max(time.time() - t0, 1)
+    if size - off >= 2**30 and not PLAY["on"]:   # реальная скорость — для расчёта «успеем ли до 23:00»
+        sp = (size - off) / max(time.time() - ts0, 1)
         old = float(state_get("pc_speed", "0") or 0)
         state_set("pc_speed", round(sp if not old else old * 0.5 + sp * 0.5))
 
@@ -2577,6 +2590,13 @@ def purge_trash_once():
     log("коллекция: по просьбе — всё из корзины (№ ≤ 11) удаляю навсегда")
 
 
+def seed_opp_copied():
+    """Разово (07.12 21:08): перенос «Оппенгеймера» прервала выкатка на ~36 ГБ — учесть их в «успеем ли до 23:00»."""
+    k = "copied:f81a22449431963302bb72a9bc1a438aea30ba42"
+    if not state_get(k):
+        state_set(k, 36e9)
+
+
 def zidoo_fix_old_replacements():
     """Разово: замены, сделанные до 0.1.30, — новой копии дата старой (Звёздные войны 4 и 6, Дюна 2)."""
     if state_get("zidoo_replace_fix1"):
@@ -2691,6 +2711,7 @@ def replace_tick():
                 upd("wait", "Скачано ✓ · перенос утром после 8:00 (ночью компьютер не включаю)")
                 continue
             nbytes = sum(f["length"] for f in t.get("files") or [])
+            nbytes -= min(nbytes, int(float(state_get("copied:" + h, "0") or 0)))   # часть уже перенесена до обрыва
             if not pc_fits(nbytes):
                 upd("wait", "Скачано ✓ · до 23:00 не успеть перенести (~%d мин) — перенесу утром после 8:00"
                     % (pc_need(nbytes) // 60))
@@ -2886,6 +2907,7 @@ def replace_worker():
         try:
             fix_predator_trash()
             purge_trash_once()
+            seed_opp_copied()
             trash_tick()
         except Exception as e:
             log("коллекция:", e)
