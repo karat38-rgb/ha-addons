@@ -1507,24 +1507,21 @@ def pc_fits(nbytes, now=None):
 
 
 def pc_may_wake(now=None):
-    """Компьютер выключил человек после того, как его разбудила Витрина, — до конца дня больше не будим."""
-    n = now or datetime.now(MSK)
-    off = float(state_get("pc_user_off", "0") or 0)
-    day_start = n.replace(hour=8, minute=0, second=0, microsecond=0).timestamp()
-    return off < day_start
+    """С 8:00 до 23:00 компьютер можно будить всегда, когда нужно (решение Димы 07.12: правило
+    «выключили — до завтра не будить» убрано). Экран гасит задача «VitrinaScreenAuto» на самом компьютере,
+    если за ним никого нет; выключать и усыплять компьютер Витрина не умеет и не будет."""
+    return True
 
 
 def pc_lost(what):
-    """Сбой посреди работы с компьютером: если он пропал из сети и полторы минуты не появился — его выключили.
-    Запоминаем. Если он сам перезагрузился (07.12 12:40 — аварийное выключение и перезагрузка) или его включил
-    человек — снова в сети, отметка снимается в pc_online()."""
+    """Сбой посреди работы с компьютером: если он пропал из сети и полторы минуты не появился — его выключили
+    (или он сам перезагрузился). Попытку не считаем, через 10 минут Витрина разбудит его снова."""
     for _ in range(9):
         if pc_online():
             return False
         time.sleep(10)
     if not pc_online():
-        state_set("pc_user_off", time.time())
-        log("компьютер пропал из сети во время «%s» — похоже, его выключили; сегодня больше не бужу" % what)
+        log("компьютер пропал из сети во время «%s» — разбужу снова через 10 минут" % what)
         return True
     return False
 
@@ -1533,13 +1530,9 @@ def pc_online():
     import socket
     try:
         socket.create_connection((PC_IP, 445), 2).close()
+        return True
     except OSError:
         return False
-    off = float(state_get("pc_user_off", "0") or 0)
-    if off and time.time() - off > 300:     # снова в сети: включили или перезагрузился сам — выключения больше нет
-        state_set("pc_user_off", "0")
-        log("компьютер снова в сети — отметку «выключили» снимаю")
-    return True
 
 
 def wake_pc():
@@ -2643,7 +2636,7 @@ def replace_tick():
                 continue
             if not pc_online():
                 if not pc_may_wake():
-                    upd("wait", "Скачано ✓ · компьютер выключили — перенесу, как только его включат (сама не бужу до 8:00 завтра)")
+                    upd("wait", "Скачано ✓ · жду компьютер")
                     continue
                 if now - (j["woke"] or 0) > 600:
                     try:
@@ -2669,7 +2662,7 @@ def replace_tick():
             smb_drop(PC_IP)
             smb_drop(LOCS["router:download"][0])
             if pc_lost("замена"):        # компьютер выключили — это не сбой замены, попытку не считаем
-                upd("wait", "Скачано ✓ · компьютер выключили во время переноса — перенесу, как только его включат (сама не бужу до 8:00 завтра)",
+                upd("wait", "Скачано ✓ · компьютер выключили во время переноса — включу снова и продолжу",
                     fails=j["fails"] or 0)
                 continue
             if fails >= 3:
@@ -2784,7 +2777,7 @@ def offload_tick():
         return
     if not pc_online():
         if not pc_may_wake():
-            STATUS["moving"] = "на роутере мало места — компьютер сегодня выключили, перенос завтра после 8:00"
+            STATUS["moving"] = "на роутере мало места — жду компьютер"
             return
         if now - float(state_get("offload_woke", "0")) > 600:
             STATUS["moving"] = "на роутере мало места — включаю компьютер, чтобы перенести фильмы"
