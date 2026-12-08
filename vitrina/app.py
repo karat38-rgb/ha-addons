@@ -2319,7 +2319,7 @@ def replace_job(j, t, rel):
         zidoo_note(o["loc"], o["path"], new_loc, new_video, 0)
     where = "на компьютере" if new_loc.startswith("pc:") else "на роутере"
     if mode == "replace":
-        return "Заменено ✓ · %s · старая копия в «Корзине» 30 дней, её можно вернуть в «Коллекции»" % where
+        return "Заменено ✓ · %s · старая копия в «Корзине» 30 дней, её можно вернуть в «Корзине»" % where
     return "Скачано рядом ✓ · %s · %s. В «Коллекции» выберите, какую оставить" % (where, why)
 
 
@@ -3605,6 +3605,11 @@ def col_pair(pair, keep):
                     for k in ("pair", "pair_role", "pair_ts", "pair_why"):
                         x.pop(k, None)
             state_set("library", json.dumps(lib, ensure_ascii=False))
+    with LOCK, db() as c:
+        msg_done = {"new": "Заменено ✓ · оставили новую копию",
+                    "old": "Оставили старую копию ✓ · новая убрана",
+                    "both": "Скачано ✓ · оставили обе копии"}[keep]
+        c.execute("UPDATE replace_jobs SET msg=? WHERE hash=? AND state='done'", (msg_done, pair))
     COL_BEST["ts"] = 0
     log("коллекция: две копии (%s) — оставить %s" % (pair[:8], {"new": "новую", "old": "старую", "both": "обе"}[keep]))
     return len(drop)
@@ -3830,7 +3835,7 @@ def trash_tick():
                     c.execute("UPDATE trash SET state='error', msg=? WHERE id=?", (str(e)[:200], t["id"]))
 
 
-def replace_status(h):
+def replace_status(h, active_pairs=None, trash_active=None):
     """Строка для «Загрузок»: (текст, проблема, готово) или None, если это обычная загрузка."""
     with db() as c:
         j = c.execute("SELECT * FROM replace_jobs WHERE hash=?", (h,)).fetchone()
@@ -3840,7 +3845,15 @@ def replace_status(h):
     if j["state"] == "copy" and rinfo is not None:
         return "Скачано ✓ · переношу на компьютер · %d%%" % rinfo["pct"], False, False
     if j["state"] == "done":
-        return j["msg"], False, True
+        msg = j["msg"] or ""
+        where = "на компьютере" if "на компьютере" in msg else "на роутере"
+        if active_pairs is not None and "В «Коллекции» выберите, какую оставить" in msg and h not in active_pairs:
+            return "Заменено ✓ · %s · выбор сделан" % where, False, True
+        if trash_active is not None and "в «Корзине»" in msg:
+            olds = json.loads(j["old"] or "[]")
+            if not any((o.get("loc"), o.get("path")) in trash_active for o in olds):
+                return "Заменено ✓ · %s, старая копия удалена" % where, False, True
+        return msg, False, True
     if j["state"] == "error":
         return j["msg"], True, False
     if j["state"] in ("wait", "copy"):
@@ -3892,10 +3905,17 @@ def downloads_view():
                               f.kind fkind, f.tmdb_id ftmdb, f.trailer ftrailer, f.hidden fhidden FROM releases r JOIN films f ON f.key=r.film_key
                             WHERE r.downloaded=1""").fetchall()
         tvs = {(x["tmdb_id"], x["season"]): x for x in c.execute("SELECT * FROM tv_seasons")}
+        trash_active = {(x["loc"], x["path"]) for x in c.execute(
+            "SELECT loc, path FROM trash WHERE state IN ('pending','trash','restore','error')").fetchall()}
     ts = torrents_status()
     now = time.time()
     out = []
     space_wait = set(json.loads(state_get("space_paused", "[]") or "[]"))
+    pc = {}
+    for x in json.loads(state_get("library", "[]")):
+        if x.get("pair"):
+            pc[x["pair"]] = pc.get(x["pair"], 0) + 1
+    active_pairs = {p for p, n in pc.items() if n >= 2}
     for r in rows:
         t = ts.get(r["hash"]) if ts is not None else None
         if t is None and ts is not None and r["fhidden"]:
@@ -3909,7 +3929,7 @@ def downloads_view():
             state, problem, done = "Ждёт места на роутере — продолжится сама, когда готовое унесу на компьютер", False, False
         else:
             state, problem, done = dl_state(t)
-        rs_ = replace_status(r["hash"])
+        rs_ = replace_status(r["hash"], active_pairs, trash_active)
         if rs_ is not None:
             state, problem, done = rs_
             with db() as c:
