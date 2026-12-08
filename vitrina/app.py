@@ -2790,7 +2790,7 @@ def zidoo_fix_old_replacements():
 
 def zidoo_tick():
     """Раз в 20 минут: есть переносы — и Zidoo в заставке — правим даты одним заходом."""
-    if time.time() - ZD["last"] < 1200 or time.time() < ZD.get("next", 0) or state_get("zidoo_tick_off"):
+    if time.time() - ZD["last"] < 1200 or state_get("zidoo_tick_off"):
         return
     zidoo_fix_old_replacements()
     with db() as c:
@@ -2798,6 +2798,8 @@ def zidoo_tick():
                                             (time.time() - 300,)).fetchall()]
     if not moves or not os.environ.get("SUPERVISOR_TOKEN"):
         return
+    if time.time() < ZD.get("next", 0) and not any(m["ts"] > ZD["last"] for m in moves):
+        return                              # пауза 6 ч, но новый перенос — повод зайти сразу
     ZD["last"] = time.time()
     if not zidoo_idle():
         return
