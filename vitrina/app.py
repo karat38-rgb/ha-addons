@@ -2790,7 +2790,7 @@ def zidoo_fix_old_replacements():
 
 def zidoo_tick():
     """Раз в 20 минут: есть переносы — и Zidoo в заставке — правим даты одним заходом."""
-    if time.time() - ZD["last"] < 1200 or state_get("zidoo_tick_off"):    # аварийный выключатель
+    if time.time() - ZD["last"] < 1200 or time.time() < ZD.get("next", 0) or state_get("zidoo_tick_off"):
         return
     zidoo_fix_old_replacements()
     with db() as c:
@@ -2815,7 +2815,9 @@ def zidoo_tick():
     with LOCK, db() as c:
         c.executemany("UPDATE zidoo_moves SET state='done' WHERE id=?", [(i,) for i in done])
         # Zidoo так и не нашёл файл за 10 заходов — не мучаем
-        c.execute("UPDATE zidoo_moves SET state='gave_up' WHERE state='new' AND tries>=10")
+        c.execute("UPDATE zidoo_moves SET state='gave_up' WHERE state='new' AND tries>=4")
+    # заход виден на экране — если ничего не поправили (Zidoo ещё не нашёл файл), не мельтешим каждые 20 минут
+    ZD["next"] = 0 if done else time.time() + 6 * 3600
     log("Zidoo: дата добавления сохранена у %d перенесённых файлов" % len(done))
 
 
