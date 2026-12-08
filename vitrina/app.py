@@ -2947,6 +2947,22 @@ def router_leftovers(files):
             pass
 
 
+def torrent_unregistered(t):
+    """Раздача снята с трекера (Torrent not registered) и отдаваться больше не может."""
+    if (t.get("error") or 0) != 2:
+        return False
+    err = (t.get("errorString") or "").lower()
+    if "not registered" not in err and "unregistered" not in err:
+        return False
+    stats = t.get("trackerStats") or []
+    if not stats:
+        return True
+    results = [(s.get("lastAnnounceResult") or "").strip().lower() for s in stats]
+    if any(r == "success" for r in results):
+        return False
+    return any("not registered" in r or "unregistered" in r for r in results)
+
+
 def offload_candidates(ts, now):
     """Докачанное на роутере, старше 3 дней, не в работе у замены и не играющее сейчас на Zidoo."""
     with db() as c:
@@ -2966,9 +2982,10 @@ def offload_candidates(ts, now):
             continue
         days = max((now - (t.get("doneDate") or t.get("addedDate"))) / 86400, 1)
         lc = max([s.get("leecherCount", -1) for s in t.get("trackerStats") or []] or [-1])
-        out.append(((t.get("uploadedEver") or 0) / days, max(lc, 0), t))
-    out.sort(key=lambda x: (x[0], x[1]))
-    return out
+        dead = torrent_unregistered(t)
+        out.append(((t.get("uploadedEver") or 0) / days, max(lc, 0), dead, t))
+    out.sort(key=lambda x: (0 if x[2] else 1, x[0], x[1]))
+    return [(upd_, lc, t) for upd_, lc, _, t in out]
 
 
 def offload_one(t, upd_, lc):
@@ -3034,7 +3051,7 @@ def offload_one(t, upd_, lc):
             except OSError:
                 have = -1
             if have != f["length"]:
-                REPLACE[h] = {"pct": 0}
+                REPLACE[h] = {"pct": int(done * 100 / max(total, 1))}
                 copy_file(unc("router:download", f["name"]), dst, f["length"], h, done, total)
             done += f["length"]
         # постер и описание главного видео — рядом с ним на компьютере
@@ -3070,15 +3087,17 @@ def offload_one(t, upd_, lc):
         REPLACE.pop(h, None)
         STATUS["mv_hash"] = ""
         STATUS["moving"] = ""
+    res_note = "снята с трекера" if torrent_unregistered(t) else "ok"
     with LOCK, db() as c:
         c.execute("INSERT INTO offload_log(ts,name,gb,dest,up_per_day,leechers,result) VALUES(?,?,?,?,?,?,?)",
-                  (time.time(), t["name"], round(total / 2**30, 1), LOCS[dest][1], round(upd_ / 2**30, 1), lc, "ok"))
-    log("уборка роутера: «%s» (%.0f ГБ, отдавала %.1f ГБ/день) -> %s" % (t["name"], total / 2**30, upd_ / 2**30, LOCS[dest][1]))
+                  (time.time(), t["name"], round(total / 2**30, 1), LOCS[dest][1], round(upd_ / 2**30, 1), lc, res_note))
+    log("уборка роутера: «%s» (%.0f ГБ, отдавала %.1f ГБ/день%s) -> %s" % (
+        t["name"], total / 2**30, upd_ / 2**30, ", снята с трекера" if res_note != "ok" else "", LOCS[dest][1]))
     return total
 
 
 def offload_tick():
-    """На SSD роутера меньше 200 ГБ — переносим на компьютер наименее востребованное, пока не станет 300 ГБ."""
+    """На SSD роутера < 200 ГБ — переносим на ПК до 300 ГБ; раздачи со статусом 'Torrent not registered' (>3 дн.) убираем сразу."""
     if is_night():
         return
     try:
@@ -3086,15 +3105,19 @@ def offload_tick():
     except Exception:
         smb_drop(LOCS["router:download"][0])
         raise
-    if free >= OFFLOAD_LOW:
-        if not REPLACE:
-            STATUS["moving"] = ""
-        return
+    need_space = free < OFFLOAD_LOW
     now = time.time()
     res = transmission("torrent-get", {"fields": ["id", "hashString", "name", "downloadDir", "files", "percentDone",
-                                                  "doneDate", "addedDate", "uploadedEver", "trackerStats", "status"]})
+                                                  "doneDate", "addedDate", "uploadedEver", "trackerStats", "status",
+                                                  "error", "errorString"]})
     cands = offload_candidates((res.get("arguments") or {}).get("torrents") or [], now)
-    if not cands:
+    if not need_space:
+        cands = [c for c in cands if torrent_unregistered(c[2])]
+        if not cands:
+            if not REPLACE:
+                STATUS["moving"] = ""
+            return
+    elif not cands:
         STATUS["moving"] = "на роутере мало места, а переносить нечего"
         return
 
@@ -3105,14 +3128,17 @@ def offload_tick():
 
     cands = [c for c in cands if pc_fits(_rem(c[2]))]
     if not cands:
-        STATUS["moving"] = "на роутере мало места — перенос на компьютер утром (до 23:00 не успеть)"
+        if need_space:
+            STATUS["moving"] = "на роутере мало места — перенос на компьютер утром (до 23:00 не успеть)"
         return
     if not pc_online():
         if not pc_may_wake():
-            STATUS["moving"] = "на роутере мало места — жду компьютер"
+            if need_space:
+                STATUS["moving"] = "на роутере мало места — жду компьютер"
             return
         if now - float(state_get("offload_woke", "0")) > 600:
-            STATUS["moving"] = "на роутере мало места — включаю компьютер, чтобы перенести фильмы"
+            if need_space:
+                STATUS["moving"] = "на роутере мало места — включаю компьютер, чтобы перенести фильмы"
             state_set("offload_woke", now)
             try:
                 wake_pc()
@@ -3120,7 +3146,8 @@ def offload_tick():
                 log("уборка роутера: не включить компьютер:", e)
         return
     for upd_, lc, t in cands:
-        if free >= OFFLOAD_TARGET:
+        dead = torrent_unregistered(t)
+        if free >= OFFLOAD_TARGET and not dead:
             break
         if is_night() or not pc_fits(_rem(t)):
             continue
