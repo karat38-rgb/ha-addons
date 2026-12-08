@@ -2856,75 +2856,85 @@ def replace_tick():
     res = transmission("torrent-get", {"fields": ["id", "hashString", "percentDone", "downloadDir", "files", "status",
                                                   "doneDate"]})
     ts = {t["hashString"].lower(): t for t in (res.get("arguments") or {}).get("torrents") or []}
+
+    def _upd(hx, ts_now, state=None, msg=None, **kw):
+        sets = {"updated": ts_now}
+        if state:
+            sets["state"] = state
+        if msg is not None:
+            sets["msg"] = msg
+        sets.update(kw)
+        with LOCK, db() as c:
+            c.execute("UPDATE replace_jobs SET %s WHERE hash=?" % ",".join(k + "=?" for k in sets),
+                      list(sets.values()) + [hx])
+
+    ready = []
     for j in jobs:
         h, now = j["hash"], time.time()
-
-        def upd(state=None, msg=None, **kw):
-            sets = {"updated": now}
-            if state:
-                sets["state"] = state
-            if msg is not None:
-                sets["msg"] = msg
-            sets.update(kw)
-            with LOCK, db() as c:
-                c.execute("UPDATE replace_jobs SET %s WHERE hash=?" % ",".join(k + "=?" for k in sets),
-                          list(sets.values()) + [h])
         t = ts.get(h)
         if t is None:
-            upd("error", "Раздача пропала из Transmission — замена отменена, старая копия не тронута")
+            _upd(h, now, "error", "Раздача пропала из Transmission — замена отменена, старая копия не тронута")
             continue
         if (t.get("percentDone") or 0) < 1:
             continue
         olds = json.loads(j["old"])
         if any(o["loc"].startswith("pc:") for o in olds):
             if is_night():
-                upd("wait", "Скачано ✓ · перенос утром после 8:00 (ночью компьютер не включаю)")
+                _upd(h, now, "wait", "Скачано ✓ · перенос утром после 8:00 (ночью компьютер не включаю)")
                 continue
             nbytes = sum(f["length"] for f in t.get("files") or [])
             nbytes -= min(nbytes, int(float(state_get("copied:" + h, "0") or 0)))   # часть уже перенесена до обрыва
             if not pc_fits(nbytes):
-                upd("wait", "Скачано ✓ · до 23:00 не успеть перенести (~%d мин) — перенесу утром после 8:00"
-                    % (pc_need(nbytes) // 60))
+                _upd(h, now, "wait", "Скачано ✓ · до 23:00 не успеть перенести (~%d мин) — перенесу утром после 8:00"
+                     % (pc_need(nbytes) // 60))
                 continue
             if not pc_online():
                 if not pc_may_wake():
-                    upd("wait", "Скачано ✓ · жду компьютер")
+                    _upd(h, now, "wait", "Скачано ✓ · жду компьютер")
                     continue
                 if now - (j["woke"] or 0) > 600:
                     try:
                         wake_pc()
-                        upd("wait", "Скачано ✓ · включаю компьютер…", woke=now, tries=(j["tries"] or 0) + 1)
+                        _upd(h, now, "wait", "Скачано ✓ · включаю компьютер…", woke=now, tries=(j["tries"] or 0) + 1)
                     except Exception as e:
-                        upd("wait", "Скачано ✓ · не получилось включить компьютер: %s" % e, woke=now)
+                        _upd(h, now, "wait", "Скачано ✓ · не получилось включить компьютер: %s" % e, woke=now)
                 elif (j["tries"] or 0) >= 3:
-                    upd("wait", "Скачано ✓ · компьютер не включается — попробую ещё через 10 минут")
+                    _upd(h, now, "wait", "Скачано ✓ · компьютер не включается — попробую ещё через 10 минут")
                 continue
+        ready.append((j, t))
+
+    now = time.time()
+    for j, _ in ready[1:]:
+        _upd(j["hash"], now, "wait", "Скачано ✓ · компьютер включён, жду очереди переноса…")
+
+    for j, t in ready:
+        h, now = j["hash"], time.time()
         with db() as c:
             rel = c.execute("SELECT * FROM releases WHERE hash=?", (h,)).fetchone()
-        upd("copy", "Скачано ✓ · переношу на место старой копии…")
+        _upd(h, now, "copy", "Скачано ✓ · переношу на место старой копии…")
         REPLACE[h] = {"pct": 0}
         try:
             msg = replace_job(j, t, rel)
-            upd("done", msg)
+            _upd(h, time.time(), "done", msg)
             log("замена:", h[:8], msg)
         except Exception as e:
             smb_drop(PC_IP)
             smb_drop(LOCS["router:download"][0])
             if "наступила ночь" in str(e):
-                upd("wait", "Скачано ✓ · наступила ночь (23:00) — продолжу перенос утром после 8:00")
+                _upd(h, time.time(), "wait", "Скачано ✓ · наступила ночь (23:00) — продолжу перенос утром после 8:00")
                 continue
             fails = (j["fails"] or 0) + 1
             log("замена:", h[:8], "ошибка:", e)
             traceback.print_exc()
             if pc_lost("замена"):        # компьютер выключили — это не сбой замены, попытку не считаем
-                upd("wait", "Скачано ✓ · компьютер выключили во время переноса — включу снова и продолжу",
-                    fails=j["fails"] or 0)
+                _upd(h, time.time(), "wait", "Скачано ✓ · компьютер выключили во время переноса — включу снова и продолжу",
+                     fails=j["fails"] or 0)
                 continue
             if fails >= 3:
                 state_set("copied:" + h, "")
-                upd("error", "Замена не удалась: %s. Старая копия не тронута" % e, fails=fails)
+                _upd(h, time.time(), "error", "Замена не удалась: %s. Старая копия не тронута" % e, fails=fails)
             else:
-                upd("wait", "Скачано ✓ · сбой переноса (%s) — повторю через минуту" % e, fails=fails)
+                _upd(h, time.time(), "wait", "Скачано ✓ · сбой переноса (%s) — повторю через минуту" % e, fails=fails)
         finally:
             REPLACE.pop(h, None)
 
