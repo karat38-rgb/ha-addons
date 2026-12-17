@@ -4501,6 +4501,13 @@ def jacred_search_pull(q, nq):
     if not rows:
         return False
     store(rows)
+    with LOCK, db() as c:
+        for key, kind, t, ff, h, created, sc, why in rows:
+            yr = t.get("relased") or 0
+            if yr:
+                c.execute("""UPDATE releases SET film_key=? WHERE hash=? AND film_key<>? AND EXISTS(
+                               SELECT 1 FROM films f WHERE f.key=releases.film_key AND f.year>0 AND abs(f.year-?)>1)""",
+                          (key, h, key, yr))
     SEARCH_IDX.update(ts=0)
     with FV_LOCK:
         FV_CACHE.clear()
