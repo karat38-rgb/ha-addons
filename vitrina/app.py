@@ -4434,6 +4434,80 @@ def sound_view(level, sort, kind):
 
 
 SEARCH_IDX = {"ts": 0, "rows": []}
+JR_SEARCH = {"lock": threading.Lock(), "ts": {}}
+
+
+def _enrich_keys(keys):
+    if not keys or not OPT.get("tmdb_api_key"):
+        return
+    try:
+        with db() as c:
+            todo = c.execute("SELECT * FROM films WHERE tmdb_done=0 AND hidden=0 AND key IN (%s)" %
+                             ",".join("?" * len(keys)), list(keys)).fetchall()
+        if todo:
+            enrich_batch(todo)
+            SEARCH_IDX.update(ts=0)
+    except Exception as e:
+        log("поиск JacRed TMDB:", e)
+
+
+def jacred_search_pull(q, nq):
+    """Дозагружает подходящие Remux/4K-раздачи из JacRed при неполном поиске (кэш 10 мин)."""
+    if BLACKROOM or len(nq) < 3 or not OPT.get("jacred_url"):
+        return False
+    now = time.time()
+    with JR_SEARCH["lock"]:
+        if now - JR_SEARCH["ts"].get(nq, 0) < 600:
+            return False
+        if len(JR_SEARCH["ts"]) > 200:
+            JR_SEARCH["ts"] = {k: v for k, v in JR_SEARCH["ts"].items() if now - v < 600}
+        JR_SEARCH["ts"][nq] = now
+    try:
+        items = http_json("%s/api/v1.0/torrents?search=%s" % (OPT["jacred_url"], urllib.parse.quote(q)), timeout=5)
+    except Exception as e:
+        log("поиск JacRed:", e)
+        return False
+    if not isinstance(items, list) or not items:
+        return False
+    with db() as c:
+        existing = {r["key"]: (r["year"] or 0) for r in c.execute("SELECT key, year FROM films")}
+    rows = []
+    for t in items:
+        if not t.get("title") or not t.get("magnet"):
+            continue
+        created = parse_dt(t.get("createTime"))
+        types = set(t.get("types") or [])
+        kind = "serial" if types & SERIAL_TYPES else "movie"
+        if is_concert(t):
+            t["concert"], kind = True, "concert"
+        ff = t.get("ffprobe") or []
+        f = classify(t, ff)
+        if not wanted(t, f, kind):
+            continue
+        h = btih(t["magnet"])
+        if not h:
+            continue
+        bn, bo = norm_title(t.get("name") or ""), norm_title(t.get("originalname") or "")
+        base = "%s:%s" % (bn, bo) if (bn or bo) else norm_title(t["title"])[:40]
+        yr = t.get("relased") or 0
+        eyr = existing.get(base)
+        if eyr is not None and eyr and yr and abs(eyr - yr) > 1:
+            key = "%s:%d" % (base, yr)
+        else:
+            key = base
+            existing.setdefault(base, yr)
+        sc, why = release_score(t, f)
+        rows.append((key, kind, t, ff, h, created, sc, why))
+    if not rows:
+        return False
+    store(rows)
+    SEARCH_IDX.update(ts=0)
+    with FV_LOCK:
+        FV_CACHE.clear()
+    keys = list({r[0] for r in rows})
+    threading.Thread(target=_enrich_keys, args=(keys,), daemon=True).start()
+    log("поиск JacRed «%s»: добавлено раздач %d" % (q, len(rows)))
+    return True
 
 
 SEARCH_GROUPS = {}
@@ -4495,15 +4569,20 @@ def search_view(q):
         return []
     if time.time() - SEARCH_IDX["ts"] > 300:
         SEARCH_IDX.update(rows=_search_index(), ts=time.time())
-    hits = []
-    for g in SEARCH_IDX["rows"]:
-        if any(nq in x for x in g["norms"]):
-            f = g["f"]
-            exact = nq in g["norms"]
-            prefix = any(x.startswith(nq) for x in g["norms"])
-            hits.append(((exact, prefix, bool(g["year"]), (f["votes"] or 0) >= 50, f["rating"] or 0, g["n"]), g))
-    hits.sort(key=lambda h: h[0], reverse=True)
-    hits = [h[1] for h in hits[:40]]
+    def _find_hits():
+        res = []
+        for g in SEARCH_IDX["rows"]:
+            if any(nq in x for x in g["norms"]):
+                f = g["f"]
+                exact = nq in g["norms"]
+                prefix = any(x.startswith(nq) for x in g["norms"])
+                res.append(((exact, prefix, bool(g["year"]), (f["votes"] or 0) >= 50, f["rating"] or 0, g["n"]), g))
+        res.sort(key=lambda h: h[0], reverse=True)
+        return [h[1] for h in res[:40]]
+    hits = _find_hits()
+    if not BLACKROOM and len(nq) >= 3 and len(hits) < 5 and jacred_search_pull(q, nq):
+        SEARCH_IDX.update(rows=_search_index(), ts=time.time())
+        hits = _find_hits()
     if not hits:
         return []
     keys = [k for g in hits for k in g["keys"]]
