@@ -4628,19 +4628,42 @@ def film_card(key, full=False):
     return person_card(keys, f["kind"], f["year"] or 0, x, have, full)
 
 
+POSTER_SEM = threading.Semaphore(4)
+
+
 def poster(path):
     m = re.fullmatch(r"/poster/(w\d+|original)/([A-Za-z0-9_\-]+\.(?:jpg|png))", path)
     if not m:
         return None
     fn = os.path.join(POSTERS, m[1] + "_" + m[2])
     if not os.path.exists(fn):
-        req = urllib.request.Request("%s/%s/%s" % (TMDB_IMG, m[1], m[2]), headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = r.read()
-        tmp = "%s.%d.tmp" % (fn, threading.get_ident())
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, fn)
+        url = "%s/%s/%s" % (TMDB_IMG, m[1], m[2])
+        last_err = None
+        with POSTER_SEM:
+            if not os.path.exists(fn):
+                for attempt in range(3):
+                    try:
+                        req = urllib.request.Request(url, headers={"User-Agent": UA})
+                        with urllib.request.urlopen(req, timeout=15) as r:
+                            data = r.read()
+                        if not data:
+                            raise ValueError("empty poster response")
+                        tmp = "%s.%d.tmp" % (fn, threading.get_ident())
+                        with open(tmp, "wb") as f:
+                            f.write(data)
+                        os.replace(tmp, fn)
+                        last_err = None
+                        break
+                    except urllib.error.HTTPError as e:
+                        if e.code == 404:
+                            return None
+                        last_err = e
+                    except Exception as e:
+                        last_err = e
+                    if attempt < 2:
+                        time.sleep(0.4 * (attempt + 1))
+                if last_err is not None and not os.path.exists(fn):
+                    raise last_err
     with open(fn, "rb") as f:
         return f.read()
 
@@ -5260,7 +5283,12 @@ async function copyText(x){try{await navigator.clipboard.writeText(x);return tru
   document.body.appendChild(a);a.focus();a.select();a.setSelectionRange(0,x.length);let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();return ok}
 function trailer(f){return f.trailer?'https://www.youtube.com/watch?v='+encodeURIComponent(f.trailer):
   'https://www.youtube.com/results?search_query='+encodeURIComponent([f.name,f.season||'',f.year||'','трейлер'].filter(Boolean).join(' '))}
-const ph=(p,cls)=>p.photo?`<img class="${cls||''}" loading="lazy" src="/poster/w185${esc(p.photo)}" alt="">`:`<div class="ini ${cls||''}">${esc((p.name||'?').split(' ').map(w=>w[0]).slice(0,2).join(''))}</div>`;
+function phErr(img,ini,cls){
+  if(!img.dataset.retried){img.dataset.retried='1';setTimeout(()=>{img.src=img.src.split('?')[0]+'?_r=1'},800);return}
+  const d=document.createElement('div');d.className='ini '+(cls||'');d.textContent=ini;img.replaceWith(d);
+}
+const ph=(p,cls)=>{const ini=(p.name||'?').split(' ').map(w=>w[0]).slice(0,2).join('');
+  return p.photo?`<img class="${cls||''}" loading="lazy" src="/poster/w185${esc(p.photo)}" alt="" onerror="phErr(this,'${esc(ini)}','${esc(cls||'')}')">`:`<div class="ini ${cls||''}">${esc(ini)}</div>`};
 function people(ps){if(!ps||!ps.length)return '';
   return '<div class="ppl">'+ps.map(p=>`<button class="pp" data-person="${p.id}" data-pname="${esc(p.name)}">${ph(p)}<div class="pn">${esc(p.name)}</div><div class="pr">${esc(p.role)}</div></button>`).join('')+'</div>'}
 // ---- страницы людей: стопка поверх ленты, «Назад» — на шаг, «✕» — сразу в ленту
