@@ -1189,12 +1189,25 @@ def release_view(r):
     if fl["en_atmos"]:
         badges.append(["", "EN " + ("Atmos" if any(a["atmos"] for a in aud if not is_ru(a)) else "TrueHD 7.1")])
     vi = video_info(ff, r["size"])
+    dl_flag = r["downloaded"]
+    if dl_flag and not BLACKROOM:
+        ts = torrents_status()
+        if ts is not None:
+            t = ts.get(r["hash"])
+            now = time.time()
+            added = (r["downloaded_at"] if "downloaded_at" in r.keys() else 0) or 0
+            if t is not None:
+                done_at = t.get("doneDate") or 0
+                if (t.get("percentDone") or 0) >= 1 and done_at and now - done_at > 3 * 86400:
+                    dl_flag = 0
+            elif now - added >= 120:
+                dl_flag = 0
     return {
         **({"magnet": r["magnet"]} if BLACKROOM else {}),
         "hash": r["hash"], "title": r["title"], "size": human_size(r["size"]),
         "trackers": json.loads(r["trackers"] or "[]"), "url": r["url"], "sid": r["sid"],
         "created": r["created"], "score": r["score"], "why": json.loads(r["why"] or "[]"),
-        "downloaded": r["downloaded"], "badges": badges, "video": vi,
+        "downloaded": dl_flag, "badges": badges, "video": vi,
         "audio": [{"ru": is_ru(a) and voice_ok(a), "codec": a["codec"], "ch": a["chl"], "kbps": a["kbps"],
                    "title": a["title"], "lang": a["lang"],
                    "nice": track_nice(a, rel_voice if is_ru(a) else "") if is_ru(a) else ""} for a in aud],
