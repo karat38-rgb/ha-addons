@@ -334,6 +334,57 @@ def run_all():
     check("18c. sound_view level=3 includes Blu-ray/Remux concert without ffprobe",
           any(x["key"] == "pf_pompeii:test" for x in sv_c3), f"got {[x['key'] for x in sv_c3]}")
 
+    # 19. Автосверка дисков: разбор NFO, разбор имени файла и защита от пустого диска
+    nfo = app._parse_nfo(
+        "<movie><title>13 часов: Тайные солдаты Бенгази</title>"
+        "<originaltitle>13 Hours: The Secret Soldiers of Benghazi</originaltitle>"
+        "<year>2016</year><tmdbid>300671</tmdbid></movie>"
+    )
+    check("19a. _parse_nfo extracts title/orig/year/tmdb",
+          nfo == {"title": "13 часов: Тайные солдаты Бенгази", "orig": "13 Hours: The Secret Soldiers of Benghazi",
+                  "year": 2016, "tmdb": 300671}, f"got {nfo}")
+    gm = app._guess_meta_from_name("Люди Икс - Дни минувшего будущего (2014) 4K HDR Remux.mkv")
+    check("19b. _guess_meta_from_name parses 4K HDR Remux + year",
+          gm["year"] == 2014 and gm["v"] == 32 and "4K HDR Remux" in gm["label"], f"got {gm}")
+    gm_at = app._guess_meta_from_name("13 часов - Тайные солдаты Бенгази (2016) 4K DV Remux Atmos.mkv")
+    check("19c. _guess_meta_from_name parses DV + Atmos",
+          gm_at["year"] == 2016 and gm_at["v"] == 33 and gm_at["a"] == 4, f"got {gm_at}")
+    # Защита от перезаписи при STATUS['moving']
+    prev_mv = app.STATUS.get("moving", "")
+    app.STATUS["moving"] = "test movie"
+    try:
+        res_mv = app.library_sync(force=True)
+    finally:
+        app.STATUS["moving"] = prev_mv
+    check("19d. library_sync skips when STATUS['moving'] is set", res_mv.get("skipped") == "moving", f"got {res_mv}")
+
+    # 20. Сборники (трилогии/квадрологии): точное сопоставление каждой части и однозначное имя файла для Zidoo
+    im_parts = [
+        {"id": 1726, "title": "Железный человек", "original_title": "Iron Man", "release_date": "2008-04-30"},
+        {"id": 10138, "title": "Железный человек 2", "original_title": "Iron Man 2", "release_date": "2010-04-28"},
+        {"id": 68721, "title": "Железный человек 3", "original_title": "Iron Man 3", "release_date": "2013-04-18"},
+    ]
+    mx_parts = [
+        {"id": 603, "title": "Матрица", "original_title": "The Matrix", "release_date": "1999-03-31"},
+        {"id": 604, "title": "Матрица: Перезагрузка", "original_title": "The Matrix Reloaded", "release_date": "2003-05-15"},
+        {"id": 605, "title": "Матрица: Революция", "original_title": "The Matrix Revolutions", "release_date": "2003-11-05"},
+        {"id": 624860, "title": "Матрица: Воскрешение", "original_title": "The Matrix Resurrections", "release_date": "2021-12-16"},
+    ]
+    check("20a. Iron Man 1 matches 1726",
+          app._match_pack_tmdb("Железный Человек 1.UHD.DV.BluRay.Remux.by 542.mkv", im_parts)["id"] == 1726)
+    check("20b. Iron Man 2 matches 10138 (NOT Part 1!)",
+          app._match_pack_tmdb("Железный Человек 2.UHD.DV.BluRay.Remux.by 542.mkv", im_parts)["id"] == 10138)
+    check("20c. Iron Man 3 matches 68721",
+          app._match_pack_tmdb("Железный Человек 3.UHD.DV.BluRay.Remux.by 542.mkv", im_parts)["id"] == 68721)
+    check("20d. Matrix 1-4 & Reloaded match exact parts",
+          app._match_pack_tmdb("Матрица 1.UHD.DV.BluRay.Remux.by 542.mkv", mx_parts)["id"] == 603
+          and app._match_pack_tmdb("Матрица 2.UHD.DV.BluRay.Remux.by 542.mkv", mx_parts)["id"] == 604
+          and app._match_pack_tmdb("Матрица 4.UHD.DV.BluRay.Remux.by 542.mkv", mx_parts)["id"] == 624860
+          and app._match_pack_tmdb("The Matrix- Reloaded.mkv", mx_parts)["id"] == 604)
+    check("20e. _pack_movie_name formats unambiguous Zidoo filename",
+          app._pack_movie_name({"title": "Железный человек 2", "release_date": "2010-04-28"}, "4K DV Remux", ".mkv")
+          == "Железный человек 2 (2010) 4K DV Remux.mkv")
+
     if failed:
         print(f"\nFAILED {len(failed)} check(s).")
         sys.exit(1)

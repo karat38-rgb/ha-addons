@@ -2699,12 +2699,224 @@ def lib_rename(old, new, folder=False):
             state_set("library", json.dumps(lib, ensure_ascii=False))
 
 
+def _extract_part_num(filename):
+    """Номер части из имени файла фильма в сборнике: 'Железный Человек 2.UHD...' -> 2, 'Iron Man 3' -> 3, 'Matrix IV' -> 4."""
+    stem = os.path.splitext(filename.rsplit("/", 1)[-1])[0]
+    stem = re.sub(r"\b(?:by\s*\d+|p[578]|x26[45]|h\.?26[45]|2160p|1080[pi]|720p|4k|uhd|dv|hdr10\+?|hdr|"
+                  r"remux|bdremux|bluray|blu-?ray|web-?dl|hevc|10-?bit)\b", " ", stem, flags=re.I)
+    stem = re.sub(r"\b(?:19|20)\d{2}\b", " ", stem)
+    stem = re.sub(r"[._\-]+", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip()
+    m = re.search(r"\b([1-9])\s*$", stem)
+    if m:
+        return int(m.group(1))
+    mr = re.search(r"\b(ii|iii|iv|v|vi)\s*$", stem, re.I)
+    if mr:
+        return {"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6}[mr.group(1).lower()]
+    return None
+
+
+def _match_pack_tmdb(filename, parts):
+    """Подбирает конкретный фильм из TMDB-коллекции для файла сборника (никогда не возвращает наугад 1-ю часть)."""
+    if not parts:
+        return None
+    stem = os.path.splitext(filename.rsplit("/", 1)[-1])[0]
+    stem_clean = re.sub(r"\b(?:by\s*\d+|p[578]|x26[45]|h\.?26[45]|2160p|1080[pi]|720p|4k|uhd|dv|hdr10\+?|hdr|"
+                        r"remux|bdremux|bluray|blu-?ray|web-?dl|hevc|10-?bit)\b", " ", stem, flags=re.I)
+    nstem = norm_title(stem_clean)
+    # 1) точное или подстрочное совпадение названия (предпочитаем самое длинное, чтобы «Iron Man 2» бил «Iron Man»)
+    best = None
+    for p in parts:
+        for nm in (p.get("title") or "", p.get("original_title") or ""):
+            nn = norm_title(nm)
+            if len(nn) >= 3 and nn in nstem:
+                score = (len(nn), p.get("release_date") or "")
+                if best is None or score > best[0]:
+                    best = (score, p)
+    if best:
+        # если в названии файла есть явный номер части, а совпало базовое имя 1-й части (без номера) — проверяем номер ниже
+        num = _extract_part_num(filename)
+        bn = norm_title(best[1].get("title") or "")
+        bo = norm_title(best[1].get("original_title") or "")
+        has_num_in_match = bool(re.search(r"\d", bn) or re.search(r"\d", bo))
+        if not (num and num > 1 and not has_num_in_match and num <= len(parts)):
+            return best[1]
+    # 2) явный номер части (1..len(parts))
+    num = _extract_part_num(filename)
+    if num and 1 <= num <= len(parts):
+        return parts[num - 1]
+    return None
+
+
+def _write_movie_sidecars(loc, video_rel, d, f_meta, overwrite_wrong_tmdb=False):
+    """Кладёт рядом с фильмом его собственный .nfo, -poster.jpg и -fanart.jpg.
+    Если overwrite_wrong_tmdb=True и в существующем .nfo другой <tmdbid>, перезаписывает все 3 файла."""
+    vdir = video_rel.rsplit("/", 1)[0] if "/" in video_rel else ""
+    nm_ = os.path.splitext(video_rel.rsplit("/", 1)[-1])[0]
+    base = (vdir + "/" if vdir else "") + nm_
+    sc = smb(LOCS[loc][0])
+    have = set(sidecars(loc, vdir, nm_))
+    force = False
+    if overwrite_wrong_tmdb and nm_ + ".nfo" in have:
+        try:
+            with sc.open_file(unc(loc, base + ".nfo"), "rb") as fr:
+                cur_tm = _parse_nfo(fr.read(16384).decode("utf-8", "ignore")).get("tmdb")
+            if cur_tm and int(cur_tm) != int(d["id"]):
+                force = True
+        except OSError:
+            pass
+    if force or nm_ + ".nfo" not in have:
+        with sc.open_file(unc(loc, base + ".nfo"), "w", encoding="utf-8") as w:
+            w.write(nfo_xml(d, f_meta))
+    for key, suf in (("poster_path", "-poster.jpg"), ("backdrop_path", "-fanart.jpg")):
+        if d.get(key) and (force or nm_ + suf not in have):
+            data = tmdb_image(d[key])
+            with sc.open_file(unc(loc, base + suf), "wb") as w:
+                w.write(data)
+    return force
+
+
+def _collection_parts(tmdb_id):
+    d0 = tmdb("/movie/%s" % tmdb_id)
+    bc = d0.get("belongs_to_collection") or {}
+    if not bc.get("id"):
+        return "", [d0]
+    coll = tmdb("/collection/%s" % bc["id"])
+    parts = sorted(coll.get("parts") or [], key=lambda p: p.get("release_date") or "9999")
+    return coll.get("name") or bc.get("name") or "", parts
+
+
+def _pack_movie_name(dp, q, ext):
+    p_title = dp.get("title") or dp.get("original_title") or ""
+    p_year = (dp.get("release_date") or "")[:4]
+    if p_year:
+        return safe_name("%s (%s) %s" % (p_title, p_year, q)) + ext
+    return safe_name("%s %s" % (p_title, q)) + ext
+
+
+def name_pack(t, rel, f, vids):
+    """Сборник из нескольких фильмов (трилогия/квадрология): каждый файл получает СВОЁ однозначное имя,
+    СВОЙ .nfo и СВОЮ обложку из TMDB-коллекции (никогда не вешаем обложку 1-й части на 2-ю)."""
+    q = release_label(rel).split(",")[0]
+    coll_name, parts = _collection_parts(f["tmdb_id"])
+    top = vids[0]["name"].split("/")[0]
+    folder_now = top
+    # Папку сборника НЕ переименовываем в «Железный человек (2008)»; если в имени нет признака сборника — ставим имя коллекции
+    if coll_name and not re.search(r"1[-–]\d|трилог|квадролог|коллекц|антолог|дилог|trilogy|quadrilogy|collection|saga", top, re.I):
+        cand = free_title(safe_name(coll_name), "", top, t["id"])
+        if cand != top:
+            transmission("torrent-rename-path", {"ids": [t["id"]], "path": top, "name": cand})
+            lib_rename(top, cand, folder=True)
+            for f_ in t["files"]:
+                zidoo_note("router:download", f_["name"], "router:download", cand + f_["name"][len(top):], t.get("doneDate"))
+            folder_now = cand
+    done = []
+    for vf in sorted(vids, key=lambda x: x["name"]):
+        cur_rel = folder_now + vf["name"][len(top):] if folder_now != top else vf["name"]
+        pt = _match_pack_tmdb(cur_rel, parts)
+        if not pt:
+            log("сборник для Zidoo: не удалось однозначно определить часть для «%s»" % cur_rel)
+            continue
+        dp = tmdb("/movie/%s" % pt["id"], append_to_response="credits,external_ids")
+        ext = os.path.splitext(cur_rel)[1]
+        new_fn = _pack_movie_name(dp, q, ext)
+        cur_dir = cur_rel.rsplit("/", 1)[0] if "/" in cur_rel else ""
+        cur_bn = cur_rel.rsplit("/", 1)[-1]
+        new_rel = (cur_dir + "/" if cur_dir else "") + new_fn
+        if cur_bn != new_fn:
+            try:
+                transmission("torrent-rename-path", {"ids": [t["id"]], "path": cur_rel, "name": new_fn})
+                lib_rename(cur_rel, new_rel)
+                zidoo_note("router:download", cur_rel, "router:download", new_rel, t.get("doneDate"))
+                # переименовать старые sidecar-файлы если были
+                old_base = os.path.splitext(cur_bn)[0]
+                for sn in sidecars("router:download", cur_dir, old_base):
+                    try:
+                        smb(LOCS["router:download"][0]).rename(
+                            unc("router:download", (cur_dir + "/" if cur_dir else "") + sn),
+                            unc("router:download", (cur_dir + "/" if cur_dir else "") + os.path.splitext(new_fn)[0] + sn[len(old_base):]),
+                        )
+                    except OSError:
+                        pass
+                cur_rel = new_rel
+            except Exception as e:
+                log("сборник для Zidoo: не переименовал «%s» -> «%s»: %s" % (cur_rel, new_fn, e))
+        f_meta = {"name": dp.get("title") or f["name"], "orig": dp.get("original_title") or "", "overview": dp.get("overview") or ""}
+        _write_movie_sidecars("router:download", cur_rel, dp, f_meta, overwrite_wrong_tmdb=True)
+        done.append(cur_rel.rsplit("/", 1)[-1])
+    return "коллекция (%d/%d): %s" % (len(done), len(vids), ", ".join(done))
+
+
+def repair_pack(loc, folder, tmdb_id, rename=False):
+    """Чинит обложки и .nfo (и при rename=True, когда Zidoo не играет, — имена .mkv) у существующей папки-сборника."""
+    if loc not in LOCS:
+        return {"ok": False, "error": "неизвестный диск"}
+    if loc.startswith("pc:") and not pc_online():
+        return {"ok": False, "error": "компьютер выключен"}
+    coll_name, parts = _collection_parts(tmdb_id)
+    sc = smb(LOCS[loc][0])
+    vids = []
+    for e in sc.scandir(unc(loc, folder)):
+        if not e.is_dir() and e.name.lower().endswith(VIDEO_EXT) and e.stat().st_size >= 5 * 2**30:
+            vids.append(e.name)
+    if not vids:
+        return {"ok": False, "error": "крупных видеофайлов не найдено"}
+    q_m = re.search(r"((?:4K|1080p)(?:\s+DV|\s+HDR)?(?:\s+Remux)?)", folder, re.I)
+    q = q_m.group(1) if q_m else "4K DV Remux"
+    fixed = []
+    for fn in sorted(vids):
+        pt = _match_pack_tmdb(fn, parts)
+        if not pt:
+            fixed.append({"file": fn, "status": "unmatched"})
+            continue
+        dp = tmdb("/movie/%s" % pt["id"], append_to_response="credits,external_ids")
+        rel_path = folder + "/" + fn
+        renamed_to = None
+        if rename and not PLAY.get("on"):
+            ext = os.path.splitext(fn)[1]
+            new_fn = _pack_movie_name(dp, q, ext)
+            if new_fn != fn:
+                new_rel = folder + "/" + new_fn
+                try:
+                    sc.rename(unc(loc, rel_path), unc(loc, new_rel))
+                    old_base = os.path.splitext(fn)[0]
+                    new_base = os.path.splitext(new_fn)[0]
+                    for sn in sidecars(loc, folder, old_base):
+                        try:
+                            sc.rename(unc(loc, folder + "/" + sn), unc(loc, folder + "/" + new_base + sn[len(old_base):]))
+                        except OSError:
+                            pass
+                    with LIB_LOCK:
+                        lib = json.loads(state_get("library", "[]"))
+                        for x in lib:
+                            if x.get("loc") == loc and x.get("path") == rel_path:
+                                x["path"] = new_rel
+                                x["tmdb"] = dp["id"]
+                                x["title"] = dp.get("title") or x.get("title")
+                                x["orig"] = dp.get("original_title") or x.get("orig")
+                                if (dp.get("release_date") or "")[:4].isdigit():
+                                    x["year"] = int(dp["release_date"][:4])
+                        state_set("library", json.dumps(lib, ensure_ascii=False))
+                    zidoo_note(loc, rel_path, loc, new_rel)
+                    rel_path, renamed_to = new_rel, new_fn
+                except OSError as e:
+                    log("repair_pack rename error:", e)
+        f_meta = {"name": dp.get("title") or "", "orig": dp.get("original_title") or "", "overview": dp.get("overview") or ""}
+        overwrote = _write_movie_sidecars(loc, rel_path, dp, f_meta, overwrite_wrong_tmdb=True)
+        fixed.append({"file": fn, "tmdb": dp["id"], "title": dp.get("title"), "year": (dp.get("release_date") or "")[:4],
+                      "overwrote": overwrote, **({"renamed_to": renamed_to} if renamed_to else {})})
+    return {"ok": True, "collection": coll_name, "fixed": fixed}
+
+
 def name_one(t, rel, f):
-    """Переименовать докачанный фильм и положить рядом описание, постер и фон."""
+    """Переименовать докачанный фильм (или каждый фильм в сборнике) и положить рядом правильные описание, постер и фон."""
     files = t["files"]
     mv = main_video(files)
     if not mv:
         return "нет видео"
+    vids = [x for x in files if x["name"].lower().endswith(VIDEO_EXT) and x["length"] >= 5 * 2**30]
+    if "/BDMV/" not in mv["name"] and len(vids) > 1:
+        return name_pack(t, rel, f, vids)
     q = release_label(rel).split(",")[0]
     title = safe_name("%s (%s) %s" % (f["name"] or f["orig"], f["year"] or "", q)) if f["year"] else safe_name("%s %s" % (f["name"], q))
     top = files[0]["name"].split("/")[0]
@@ -2737,19 +2949,7 @@ def name_one(t, rel, f):
     if "/BDMV/" in video:
         return "папка диска Blu-ray переименована"       # описание к диску Zidoo берёт по имени папки
     d = tmdb("/movie/%s" % f["tmdb_id"], append_to_response="credits,external_ids")
-    vdir = video.rsplit("/", 1)[0] if "/" in video else ""
-    base = (vdir + "/" if vdir else "") + os.path.splitext(video.rsplit("/", 1)[-1])[0]
-    sc = smb(LOCS["router:download"][0])
-    have = set(sidecars("router:download", vdir, base.rsplit("/", 1)[-1]))
-    nm_ = base.rsplit("/", 1)[-1]
-    if nm_ + ".nfo" not in have:            # описание от Zidoo богаче — его не трогаем
-        with sc.open_file(unc("router:download", base + ".nfo"), "w", encoding="utf-8") as w:
-            w.write(nfo_xml(d, f))
-    for key, suf in (("poster_path", "-poster.jpg"), ("backdrop_path", "-fanart.jpg")):
-        if d.get(key) and nm_ + suf not in have:
-            data = tmdb_image(d[key])
-            with sc.open_file(unc("router:download", base + suf), "wb") as w:
-                w.write(data)
+    _write_movie_sidecars("router:download", video, d, f, overwrite_wrong_tmdb=False)
     return video
 
 
@@ -3481,6 +3681,10 @@ def replace_worker():
         except Exception as e:
             log("место на роутере:", e)
         try:
+            library_sync()
+        except Exception as e:
+            log("сверка дисков:", e)
+        try:
             lib_dates_tick()
         except Exception as e:
             log("даты коллекции:", e)
@@ -3520,6 +3724,255 @@ def trash_unc(loc, name=""):
 
 def col_key(x):
     return "%s|%s" % (x.get("loc") or "", x.get("path") or "")
+
+
+LIB_SYNC_LOCK = threading.Lock()
+LIB_SYNC_TS = 0.0
+LIB_SKIP_DIRS = {TRASH_DIR, "Музыка", "Music", "System Volume Information", "$RECYCLE.BIN", "@eaDir"}
+LIB_MIN_BYTES = 1 * 2**30
+LIB_SERIAL_DIR_RE = re.compile(r"\bS\d{1,2}\b|сезон\s*\d|\bseason\s*\d", re.I)
+
+
+def _parse_nfo(xml_text):
+    """Извлекает title, orig, year, tmdb из Kodi NFO (без падения на кривом XML)."""
+    out = {}
+    if not xml_text:
+        return out
+    def tag(name):
+        m = re.search(r"<%s(?:\s[^>]*)?>([^<]+)</%s>" % (name, name), xml_text, re.I)
+        return m.group(1).strip() if m else ""
+    t = tag("title")
+    o = tag("originaltitle")
+    y = tag("year")
+    tm = tag("tmdbid") or (re.search(r'<uniqueid[^>]+type=["\']tmdb["\'][^>]*>(\d+)</uniqueid>', xml_text, re.I) or [None, ""])[1]
+    if t:
+        out["title"] = t
+    if o:
+        out["orig"] = o
+    if y.isdigit() and 1900 <= int(y) <= 2100:
+        out["year"] = int(y)
+    if str(tm).isdigit() and int(tm) > 0:
+        out["tmdb"] = int(tm)
+    return out
+
+
+def _guess_meta_from_name(rel_path):
+    """Грубый разбор (title, year, v, a, label) по имени файла/папки."""
+    base = os.path.splitext(rel_path.rsplit("/", 1)[-1])[0]
+    parent = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+    src = base if not re.fullmatch(r"\d{5}", base) else parent.split("/")[0]
+    low = (src + " " + parent).lower()
+    ym = re.search(r"[\(\.\[\s]((?:19|20)\d{2})[\)\.\]\s_]", " " + src + " ")
+    year = int(ym.group(1)) if ym else 0
+    clean = re.sub(r"[\(\[].*?[\)\]]", " ", src)
+    clean = re.sub(r"\b(?:2160p|1080[pi]|720p|4k|uhd|bdremux|blu-?ray|remux|hdr10\+?|hdr|dv|dovi|dolby|vision|"
+                   r"web-?dl|hevc|x265|x264|h\.?26[45]|rusatmos|atmos|truehd|dts-?hd|dts|ma|dd\+?|ac3|eac3|by\s+\S+)\b",
+                   " ", clean, flags=re.I)
+    if ym:
+        clean = clean.replace(ym.group(1), " ")
+    clean = re.sub(r"[._]+", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip(" -–—") or src
+    q = 2160 if re.search(r"\b(?:2160p|4k|uhd)\b", low) else 1080 if re.search(r"\b1080[pi]\b", low) else 720 if "720p" in low else 0
+    dv = bool(re.search(r"dolby\s*vision|\bdv\b|dovi", low))
+    hdr = bool(re.search(r"\bhdr\b", low))
+    remux = bool(re.search(r"remux|bdemux", low))
+    v = 10 * res_level(q) + (2 if dv else 1 if hdr else 0) + (1 if remux else 0)
+    if re.search(r"atmos|rusatmos|dts[:\- ]?x\b", low):
+        a, snd = 4, "Atmos/DTS:X"
+    elif re.search(r"truehd|dts-?hd|\bma\b|lpcm|flac", low):
+        a, snd = 3, "без потерь"
+    elif re.search(r"\b5\.1\b|\bdd\+?\b|\bac3\b|\bdts\b", low):
+        a, snd = 2, "5.1"
+    else:
+        a, snd = 0, "?"
+    vid = "%s%s%s" % ({3: "4K", 2: "1080p", 1: "720p"}.get(res_level(q), "HD"),
+                      " DV" if dv else " HDR" if hdr else "", " Remux" if remux else "")
+    return {"title": clean, "year": year, "v": v, "a": a, "label": "%s, RUS %s" % (vid, snd)}
+
+
+def _scan_loc_files(loc):
+    """Сканирует корень общей папки (глубина до 2 + крупнейший .m2ts в BDMV/STREAM). Возвращает {rel_path: size}."""
+    sc = smb(LOCS[loc][0])
+    root = unc(loc, "")
+    found = {}
+
+    def walk(sub, depth):
+        cur = unc(loc, sub) if sub else root
+        for ent in sc.scandir(cur):
+            nm = ent.name
+            if not nm or nm.startswith(".") or nm in LIB_SKIP_DIRS:
+                continue
+            rel = (sub + "/" + nm) if sub else nm
+            if ent.is_dir():
+                if LIB_SERIAL_DIR_RE.search(nm):
+                    continue
+                if depth == 0:
+                    try:
+                        stream_dir = unc(loc, rel + "/BDMV/STREAM")
+                        best = max(
+                            ((e.name, e.stat().st_size) for e in sc.scandir(stream_dir)
+                             if not e.is_dir() and e.name.lower().endswith(".m2ts")),
+                            key=lambda x: x[1], default=None,
+                        )
+                        if best and best[1] >= LIB_MIN_BYTES:
+                            found[rel + "/BDMV/STREAM/" + best[0]] = best[1]
+                            continue
+                    except OSError:
+                        pass
+                if depth < 2:
+                    try:
+                        walk(rel, depth + 1)
+                    except OSError:
+                        pass
+            else:
+                low = nm.lower()
+                if low.endswith((".part", ".tmp", ".deleted")) or not low.endswith(TRASH_VIDEO):
+                    continue
+                if re.search(r"\b(?:sample|trailer)\b", low):
+                    continue
+                sz = ent.stat().st_size
+                if sz >= LIB_MIN_BYTES:
+                    found[rel] = sz
+
+    walk("", 0)
+    return found
+
+
+def library_sync(force=False):
+    """Автосверка state['library'] с реальными файлами на SSD роутера и ПК (если ПК уже включён; не будим!)."""
+    global LIB_SYNC_TS
+    if STATUS.get("moving"):
+        return {"ok": False, "skipped": "moving"}
+    now = time.time()
+    if not force and now - LIB_SYNC_TS < 15 * 60:
+        return {"ok": False, "skipped": "cooldown"}
+    if not LIB_SYNC_LOCK.acquire(blocking=False):
+        return {"ok": False, "skipped": "busy"}
+    try:
+        LIB_SYNC_TS = now
+        active_dl = set()
+        if OPT.get("transmission_password"):
+            try:
+                res = transmission("torrent-get", {"fields": ["name", "percentDone"]})
+                for t in (res.get("arguments") or {}).get("torrents") or []:
+                    if (t.get("percentDone") or 0) < 1 and t.get("name"):
+                        active_dl.add(t["name"])
+            except Exception as e:
+                log("сверка дисков (Transmission):", e)
+
+        online = pc_online()
+        targets = ["router:download"] + (DISKS if online else [])
+        scanned, skipped = [], []
+        disk_map = {}
+        for loc in targets:
+            try:
+                disk_map[loc] = _scan_loc_files(loc)
+                scanned.append(loc)
+            except Exception as e:
+                skipped.append(loc)
+                log("сверка дисков (%s): %s" % (loc, e))
+        if not online:
+            skipped.extend(DISKS)
+
+        added = removed = kept = 0
+        with LIB_LOCK:
+            lib = json.loads(state_get("library", "[]"))
+            by_loc_cnt = {}
+            for x in lib:
+                l = x.get("loc") or ""
+                by_loc_cnt[l] = by_loc_cnt.get(l, 0) + 1
+
+            # Защита от временного отвала/пустого монтирования
+            safe_scanned = set()
+            for loc in scanned:
+                if len(disk_map[loc]) == 0 and by_loc_cnt.get(loc, 0) >= 5:
+                    skipped.append(loc)
+                    continue
+                safe_scanned.add(loc)
+
+            new_lib = []
+            seen_keys = set()
+            for x in lib:
+                loc, path = x.get("loc") or "", x.get("path") or ""
+                if loc in safe_scanned:
+                    if path in disk_map[loc]:
+                        if not x.get("gb"):
+                            x["gb"] = round(disk_map[loc][path] / 2**30, 1)
+                        new_lib.append(x)
+                        seen_keys.add((loc, path))
+                        kept += 1
+                    else:
+                        removed += 1
+                else:
+                    new_lib.append(x)
+                    seen_keys.add((loc, path))
+
+            # Новые файлы, найденные на дисках, но отсутствующие в описи
+            to_add = []
+            for loc in sorted(safe_scanned):
+                for path, sz in sorted(disk_map[loc].items()):
+                    if (loc, path) in seen_keys:
+                        continue
+                    if loc == "router:download" and any(path == dn or path.startswith(dn + "/") for dn in active_dl):
+                        continue
+                    to_add.append((loc, path, sz))
+
+            if to_add:
+                with db() as c:
+                    all_rels = c.execute(
+                        "SELECT r.film_key, r.title, r.size, r.rv, r.ra, r.ffprobe, r.voices, r.quality, r.videotype, "
+                        "f.tmdb_id, f.tmdb_kind, f.name, f.orig, f.year "
+                        "FROM releases r LEFT JOIN films f ON f.key=r.film_key WHERE r.size > 0"
+                    ).fetchall()
+                for loc, path, sz in to_add:
+                    meta = _guess_meta_from_name(path)
+                    # sidecar .nfo (если лежит рядом)
+                    try:
+                        sc = smb(LOCS[loc][0])
+                        nfo_rel = os.path.splitext(path)[0] + ".nfo"
+                        with sc.open_file(unc(loc, nfo_rel), "rb") as fr:
+                            meta.update(_parse_nfo(fr.read(16384).decode("utf-8", "ignore")))
+                    except OSError:
+                        pass
+                    # точное совпадение по размеру с раздачей в БД
+                    tol = max(0.15 * 2**30, sz * 0.003)
+                    matches = [r for r in all_rels if abs((r["size"] or 0) - sz) <= tol]
+                    entry = {
+                        "tmdb": meta.get("tmdb"), "title": meta.get("title") or path, "orig": meta.get("orig") or "",
+                        "year": meta.get("year") or None, "v": meta["v"], "a": meta["a"], "label": meta["label"],
+                        "gb": round(sz / 2**30, 1), "path": path, "loc": loc, "tsrc": "диск",
+                    }
+                    if matches:
+                        bm = max(matches, key=lambda r: (len(r["ffprobe"] or "") > 2, r["ra"] or 0, r["rv"] or 0))
+                        entry["v"] = max(entry["v"], bm["rv"] or 0)
+                        entry["a"] = bm["ra"] or entry["a"]
+                        entry["tsrc"] = "раздача"
+                        entry["trel"] = bm["title"]
+                        if not entry.get("tmdb") and bm["tmdb_id"] and bm["tmdb_kind"] == "movie":
+                            entry["tmdb"] = bm["tmdb_id"]
+                        if not entry.get("orig") and bm["orig"]:
+                            entry["orig"] = bm["orig"]
+                        if not entry.get("year") and bm["year"]:
+                            entry["year"] = bm["year"]
+                        if len(bm["ffprobe"] or "") > 2:
+                            entry["ff"] = json.loads(bm["ffprobe"])
+                            rl_ = release_label(bm)
+                            if "?" not in rl_:
+                                entry["label"] = rl_
+                    new_lib.append(entry)
+                    added += 1
+
+            if added or removed:
+                state_set("library", json.dumps(new_lib, ensure_ascii=False))
+                COL_BEST["ts"] = 0
+                with FV_LOCK:
+                    FV_CACHE.clear()
+                log("сверка дисков: +%d добавлено, -%d удалено, осталось %d (проверены: %s)" % (
+                    added, removed, len(new_lib), ", ".join(sorted(safe_scanned))))
+        return {"ok": True, "added": added, "removed": removed, "kept": kept,
+                "total": len(new_lib), "scanned": sorted(safe_scanned), "skipped": sorted(set(skipped))}
+    finally:
+        LIB_SYNC_LOCK.release()
 
 
 def lib_posters_tick():
@@ -5525,6 +5978,13 @@ class H(BaseHTTPRequestHandler):
                 with LIB_LOCK:
                     state_set("library", json.dumps(items, ensure_ascii=False))
                 return self.send(200, {"ok": True, "items": len(items)})
+            if u.path == "/api/library_sync":
+                return self.send(200, library_sync(force=True))
+            if u.path == "/api/repair_pack":
+                return self.send(200, repair_pack(
+                    body.get("loc") or "", body.get("folder") or "",
+                    int(body.get("tmdb_id") or 0), bool(body.get("rename")),
+                ))
             if u.path == "/api/unhide_all":
                 with LOCK, db() as c:
                     n = (c.execute("UPDATE films SET hidden=0 WHERE hidden=1").rowcount +
@@ -6071,8 +6531,13 @@ function colItems(d){
   const dupFilms=Object.values(cnt).filter(v=>v>1).length;
   const ups=d.items.filter(x=>x.vcls==='up');
   const filt=`<div class="cfilt"><input id="colq" value="${esc(COLQ)}" placeholder="Поиск по коллекции…" autocomplete="off"><div class="seg" style="flex:none"><button class="${COLF==='all'?'on':''}" data-colf="all">Все (${d.items.length})</button><button class="${COLF==='dup'?'on':''}" data-colf="dup">Дубли${dupFilms?' ('+dupFilms+')':''}</button><button class="${COLF==='up'?'on':''}" data-colf="up">Лучше звук${ups.length?' ('+ups.length+')':''}</button></div></div>`;
-  return `<div class="colh"><span>Мои фильмы · ${d.items.length} · <span class="tn">${gbs(d.total_gb)}</span></span></div>`+filt+`<div id="colitems">${colListHTML(d)}</div>`}
+  return `<div class="colh" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>Мои фильмы · ${d.items.length} · <span class="tn">${gbs(d.total_gb)}</span></span><button class="btn" id="colsync" style="padding:4px 10px;font-size:12px;flex:none">⟳ Сверить диски</button></div>`+filt+`<div id="colitems">${colListHTML(d)}</div>`}
 function wireCol(){const cq=document.getElementById('colq');if(cq)cq.oninput=e=>{COLQ=e.target.value;const ci=document.getElementById('colitems');if(ci&&DATA[curTK])ci.innerHTML=colListHTML(DATA[curTK].d)};
+  const cs=document.getElementById('colsync');if(cs)cs.onclick=async()=>{cs.disabled=true;cs.textContent='Сверяю…';
+    try{const r=await fetch('/api/library_sync',{method:'POST',body:'{}'});const d=await r.json();
+      if(!d.ok)toast(d.skipped==='moving'?'Идёт перенос — попробуйте позже':'Сверка пропущена: '+(d.skipped||''));
+      else{toast('Диски сверены: +'+d.added+' / −'+d.removed+' (всего '+d.total+')');if(d.added||d.removed)load(true)}}
+    catch(e){toast('Ошибка сверки: '+e.message)}finally{cs.disabled=false;cs.textContent='⟳ Сверить диски'}};
   const hc=document.getElementById('hidcnt');if(hc)refreshHidden(HID_OPEN)}
 async function refreshHidden(loadList){const hc=document.getElementById('hidcnt'),hl=document.getElementById('hidlist'),tg=document.getElementById('hidtog');if(!hc)return;
   try{const n=(await (await fetch('/api/hidden_count')).json()).n;hc.textContent=n?('Скрыто: '+n):'Скрытых позиций нет';
