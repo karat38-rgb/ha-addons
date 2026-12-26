@@ -197,7 +197,7 @@ SERIAL_TYPES = {"serial", "multserial", "docuserial", "tvshow", "anime"}
 
 
 def channels_label(ch):
-    return {8: "7.1", 7: "6.1", 6: "5.1", 2: "2.0", 1: "1.0"}.get(ch or 0, str(ch or "?"))
+    return {12: "7.1.4", 8: "7.1", 7: "6.1", 6: "5.1", 2: "2.0", 1: "1.0"}.get(ch or 0, str(ch or "?"))
 
 
 def audio_tracks(ff):
@@ -256,17 +256,19 @@ def is_ru(t):
     if lang and lang not in ("und", "unk", "mul", "zxx"):
         return False
     title = t.get("title") or ""
-    return bool(re.search(r"[а-яё]", title, re.I)) and not re.search(r"[іїєґ]", title, re.I) \
-        and not NOT_RU_WORDS.search(title)
+    if NOT_RU_WORDS.search(title):
+        return False
+    return (bool(re.search(r"[а-яё]", title, re.I)) and not re.search(r"[іїєґ]", title, re.I)) \
+        or bool(re.search(r"\b(?:rus|russian|rus\s?atmos)\b", title, re.I))
 
 
 # ---- тип перевода дорожки (решение Димы 06.12: одно-/двухголосые не учитываем нигде)
 AVO_RE = re.compile(r"\bavo\b|\bvo\b|авторск|одноголос|\bА\.?\s?П\b|\bЛ\.?\s?О\b", re.I)
-DVO_RE = re.compile(r"\bdvo\b|двухгол|\bП\.?\s?Д\b", re.I)
+DVO_RE = re.compile(r"\bdvo\b|двухгол|\bП\.?\s?Д\b|\bkvk\b|кубик\s+в\s+кубе|\btycoon\b|гланц\s*(?:и|&)\s*корол[её]в|\bsuperbit\b", re.I)
 DUB_RE = re.compile(r"dub|дубл|\bD\b|\bДБ\b", re.I)
 MVO_RE = re.compile(r"\bmvo\b|многогол|\bП\.?\s?М\b|\bM\b", re.I)
 AUTHOR_RE = re.compile(r"goblin|гоблин|пучков|гаврилов|сербин|живов|володарск|михал[её]в|яроцк|рукин|визгунов|"
-                       r"горчаков|карцев|дохалов", re.I)
+                       r"горчаков|карцев|дохалов|zavgorodniy|завгородн", re.I)
 VOICE_NAME = {"dub": "дубляж", "mvo": "проф. многоголосый", "dvo": "двухголосый", "avo": "одноголосый"}
 
 
@@ -290,8 +292,9 @@ STUDIO_JUNK = re.compile(
     r"[-+]?\d+(?:\.\d+)?\s*db\b|"
     r"\b(dub|dubbing(?! /)|mvo|dvo|avo|russian|rus|ru|original|custom|rusatmos(?:\.ru)?|atmos|atmosphera|truehd|true-hd|"
     r"dolby|dts(?:-hd)?|ma|hd|x|e-ac-3|eac3|ac3|dd\+?|lpcm|pcm|flac|audio|uncompressed|from|uhd|4k|by|il|"
-    r"bluray|blu-ray|bdremux|remux|web-dl|web|eur|usa|uk|itunes|улучшено|дубляж|дублированн\w*|русский|многоголосый|профессиональный|кбит/с|kbps|db|п\.?м|д|dvd|r5)\b|"
-    r"\d+(\.\d+)*|@|[\[\]\(\)\|,:+]|-(?=\s)|(?<=\s)-", re.I)
+    r"bluray|blu-ray|bdremux|remux|web-dl|web|eur|usa|uk|itunes|улучшено|дубляж|дублированн\w*|русский|многоголосый|профессиональный|кбит/с|kbps|db|п\.?м|д|dvd|r5|"
+    r"krat\d*|thd|core|ac|master|digital|lossless|bit|official|dublyazh|movie|ch|khz|а[са]+з)\b|"
+    r"№|\d+(\.\d+)*|@|[\[\]\(\)\|,:+]|-(?=\s)|(?<=\s)-", re.I)
 
 
 def track_studio(title, voice):
@@ -299,6 +302,11 @@ def track_studio(title, voice):
     t = title or ""
     if voice in ("avo", "dvo") or re.search(r"\.(?:mkv|remux|bluray)|-FGT|\.\d{4}\.", t, re.I):
         return ""
+    t = re.sub(r"\{[^}]*\}", " ", t)
+    t = t.replace("_", " ")
+    m_cmp = re.search(r"\s+-\s+(.+)$", t)
+    if m_cmp and len(m_cmp.group(1)) > 18 and " " in m_cmp.group(1):
+        t = t[:m_cmp.start()]
     t = re.sub(r"custom\s+by\s+\S+|\bby\s+\S+|\bil2003\b|\bULF\b|\bRussDub\b|\bRHS\b|\bkbps\b", " ", t, flags=re.I)
     s = STUDIO_JUNK.sub(" ", t)
     s = re.sub(r"\s*(/\s*)+", " / ", s)
@@ -330,7 +338,7 @@ def track_nice(a, fallback=""):
         return VOICE_NAME[v] + " — не учитывается"
     b = track_build(a.get("title"))
     st = track_studio(a.get("title"), v)
-    atm = a.get("atmos") or a.get("dtsx") or (a.get("raw") == "truehd" and (a.get("ch") or 0) >= 8)
+    atm = a.get("atmos") or a.get("dtsx")
     bs = "RusAtmos" if b == "RusAtmos" else ("Custom Atmos" if atm else "Custom-сборка") if b else ""
     return " · ".join(x for x in (VOICE_NAME[v] + (" " + st if st else ""), bs) if x)
 
@@ -340,6 +348,7 @@ CONCERT_RE = re.compile(r"концерт|\bin concert\b|\bconcert\b|\blive (?:in
 
 
 CONCERT_MOVIE_RE = re.compile(r"\bin concert\b|\blive (?:in|at|from|on)\b|\bunplugged\b|\bworld tour\b|концертн\w* (?:тур|фильм)", re.I)
+CONCERT_EXCLUDE_RE = re.compile(r"\b(?:we|you|they|to|i)\s+live\s+(?:in|at|from|on)\b", re.I)
 
 
 def is_concert(t):
@@ -348,7 +357,7 @@ def is_concert(t):
     types, title = set(t.get("types") or []), t.get("title") or ""
     if types & {"tvshow", "documovie", "docuserial"}:
         return bool(CONCERT_RE.search(title))
-    return "movie" in types and bool(CONCERT_MOVIE_RE.search(title))
+    return "movie" in types and bool(CONCERT_MOVIE_RE.search(title)) and not CONCERT_EXCLUDE_RE.search(title)
 
 
 def title_audio(title):
@@ -389,7 +398,7 @@ def classify(t, ff):
         "rip": bool(re.search(r"rip\b|bdrip|webrip|hdrip|dvdrip", title, re.I)) and not re.search(r"remux", title, re.I),
         "dv": bool(re.search(r"dolby vision|\bdv\b|dovi", title, re.I)),
         "hdr": (t.get("videotype") == "hdr") or bool(re.search(r"hdr", title, re.I)),
-        "ru_atmos": any(a["raw"] == "truehd" and (a["ch"] >= 8 or a["atmos"]) for a in ru) or any(a["dtsx"] for a in ru),
+        "ru_atmos": any((a["raw"] == "truehd" and a["atmos"]) or a["dtsx"] for a in ru),
         "ru_lossless": bool(ru_lossless),
         "ru_51": any(a["ch"] >= 6 for a in ru),
         "dub": ("Дубляж" in voices) or any(track_voice(a["title"]) == "dub" for a in ru)
@@ -1189,7 +1198,7 @@ def release_view(r):
         if cnm:
             badges.append(["accent" if ca >= 3 else "", cnm + ("" if ctr or not ca else " (по названию)")])
     if fl["ru_atmos"]:
-        top = [a for a in aud if is_ru(a) and voice_ok(a) and (a["dtsx"] or (a["raw"] == "truehd" and (a["atmos"] or a["ch"] >= 8)))]
+        top = [a for a in aud if is_ru(a) and voice_ok(a) and (a["dtsx"] or (a["raw"] == "truehd" and a["atmos"]))]
         sure = any(a["lang"].split("-")[0] in ("rus", "ru") for a in top)     # язык указан в файле, а не угадан по названию
         badges.append(["accent", ("RU " if sure or not top else "RU? ") +
                        ("Atmos" if any(a["atmos"] for a in top) else "DTS:X" if any(a["dtsx"] for a in top) else "TrueHD 7.1")
@@ -1213,6 +1222,8 @@ def release_view(r):
                 badges.append(["accent", "RU Lossless"])
             elif has_mvo_ll:
                 badges.append(["", "RU MVO Lossless"])
+            else:
+                badges.append(["", "RU Lossless"])
     if fl["en_atmos"]:
         badges.append(["", "EN " + ("Atmos" if any(a["atmos"] for a in aud if not is_ru(a)) else "TrueHD 7.1")])
     vi = video_info(ff, r["size"])
@@ -1252,7 +1263,7 @@ def res_level(h):
 def audio_rank(a):
     raw, title = a["raw"], a["title"]
     # Atmos поверх сжатого DD+ (веб-раздачи) — не TrueHD: считаем обычным многоканальным
-    if a["dtsx"] or (raw == "truehd" and (a["atmos"] or a["ch"] >= 8)):
+    if a["dtsx"] or (raw == "truehd" and a["atmos"]):
         return 4
     lossless = raw in ("truehd", "flac", "mlp") or raw.startswith("pcm") or \
         (raw == "dts" and (re.search(r"MA|HD|X", a.get("profile") or "") or re.search(r"\bMA\b|DTS-HD", title, re.I)
@@ -1296,7 +1307,7 @@ def track_name(a):
     raw = a["raw"]
     if a["dtsx"]:
         return "DTS:X"
-    if a["atmos"] or (raw == "truehd" and a["ch"] >= 8):
+    if a["atmos"]:
         return "TrueHD Atmos" if raw == "truehd" else a["codec"] + " Atmos" + (" (сжатый)" if raw == "eac3" else "")
     if raw == "dts" and audio_rank(a) == 3:
         return "DTS-HD MA " + a["chl"]
@@ -1403,8 +1414,8 @@ def quality_key(r):
 
 
 def rel_key(r):
-    """Чем лучше раздача: качество, затем оценка, живые сиды, размер."""
-    return quality_key(r) + (r["score"] or 0, 1 if (r["sid"] or 0) > 0 else 0, r["size"] or 0)
+    """Чем лучше раздача: качество, наличие реального ffprobe, оценка, живые сиды, размер."""
+    return quality_key(r) + (1 if len(r["ffprobe"] or "") > 2 else 0, r["score"] or 0, 1 if (r["sid"] or 0) > 0 else 0, r["size"] or 0)
 
 
 CONCERT_KEYS = set()      # картины-концерты: звук по лучшей дорожке любого языка, без «RUS»
@@ -4667,6 +4678,8 @@ def person_card(keys, kind, year, x, have, full=False):
     q = ",".join("?" * len(keys))
     with db() as c:
         rs = c.execute("SELECT * FROM releases WHERE hidden=0 AND film_key IN (%s)" % q, tuple(keys)).fetchall()
+        if full and not rs:
+            rs = c.execute("SELECT * FROM releases WHERE film_key IN (%s)" % q, tuple(keys)).fetchall()
         films = {f["key"]: f for f in c.execute("SELECT * FROM films WHERE key IN (%s)" % q, tuple(keys))}
     if kind == "movie" and year:
         rs = [r for r in rs if not r["year"] or abs(r["year"] - year) <= 1]
@@ -4681,7 +4694,7 @@ def person_card(keys, kind, year, x, have, full=False):
         if not rs:
             return None
     if full:
-        rs.sort(key=lambda r: quality_key(r) + (r["sid"] or 0, r["size"] or 0), reverse=True)
+        rs.sort(key=lambda r: quality_key(r) + (1 if len(r["ffprobe"] or "") > 2 else 0, r["sid"] or 0, r["size"] or 0), reverse=True)
     else:
         rs.sort(key=rel_key, reverse=True)
     # лучшая картинка и лучший звук могут быть в разных раздачах — покажем обе
@@ -4995,6 +5008,8 @@ def film_card(key, full=False):
     x = {"title": f["name"], "overview": f["overview"], "vote_average": f["rating"], "vote_count": f["votes"],
          "poster_path": f["poster"]}
     have = owned(f, library()) if f["kind"] in ("movie", "concert") else []
+    if full and not SEARCH_IDX["rows"]:
+        SEARCH_IDX.update(rows=_search_index(), ts=time.time())
     keys = SEARCH_GROUPS.get(key, {key}) if full else {key}
     return person_card(keys, f["kind"], f["year"] or 0, x, have, full)
 
@@ -6212,16 +6227,26 @@ MANIFEST_BR = json.dumps(dict(json.loads(MANIFEST), name="Витрина Blackro
 
 
 def recalc_rusatmos_ranks():
-    """Разовый пересчёт rv/ra/score/why для раздач с RUSATMOS и MVO/многоголосыми дорожками."""
-    if state_get("audio_recalc_v3"):
+    """Разовый пересчёт (v4): сброс ложных концертов (драмы/мелодрамы без «музыка») и пересчёт rv/ra/score/why
+    для всех раздач с ffprobe (TrueHD 7.1 без Atmos -> 3, новые фильтры DVO/AVO, латинские RUS-теги)."""
+    if state_get("audio_recalc_v4"):
         return
+    fixed_c = 0
+    with LOCK, db() as c:
+        bad_c = c.execute("SELECT key, genres FROM films WHERE kind='concert'").fetchall()
+        for f in bad_c:
+            gl = (f["genres"] or "").lower()
+            if gl and "музык" not in gl and any(g in gl for g in ("мелодрам", "драм", "комед", "триллер", "боевик")):
+                c.execute("UPDATE films SET kind='movie' WHERE key=?", (f["key"],))
+                fixed_c += 1
+    if fixed_c:
+        load_concert_keys()
+        log("исправление концертов (v4): переведено в фильмы %d" % fixed_c)
     n = 0
     with LOCK, db() as c:
         rows = c.execute(
             "SELECT hash, film_key, title, voices, quality, videotype, size, ffprobe, rv, ra, score, why "
-            "FROM releases WHERE length(ffprobe) > 2 AND ("
-            "lower(ffprobe) LIKE '%rusatmos%' OR lower(ffprobe) LIKE '%rus atmos%' OR "
-            "lower(ffprobe) LIKE '%mvo%' OR lower(ffprobe) LIKE '%многогол%' OR lower(ffprobe) LIKE '%пм%')"
+            "FROM releases WHERE length(ffprobe) > 2"
         ).fetchall()
         for r in rows:
             t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"),
@@ -6234,9 +6259,9 @@ def recalc_rusatmos_ranks():
             if v != (r["rv"] or 0) or a != (r["ra"] or 0) or sc != (r["score"] or 0) or why_j != (r["why"] or "[]"):
                 c.execute("UPDATE releases SET rv=?, ra=?, score=?, why=? WHERE hash=?", (v, a, sc, why_j, r["hash"]))
                 n += 1
-        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('audio_recalc_v3','1')")
-    if n:
-        log("пересчёт звука (v3): обновлено %d раздач" % n)
+        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('audio_recalc_v4','1')")
+    if n or fixed_c:
+        log("пересчёт звука (v4): обновлено %d раздач, концертов исправлено %d" % (n, fixed_c))
 
 
 def main_blackroom():
