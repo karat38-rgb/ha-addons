@@ -3586,6 +3586,20 @@ def col_best(lib, wait=False):
         x = by_key[k]
         hv, ha = x.get("v") or 0, x.get("a") or 0
         conc = any(fk in CONCERT_KEYS for fk in ks)
+        # Если ваш файл совпадает по размеру с одной из раздач — не предлагаем её же и берём её ранг (если в файле пустые теги)
+        sz = (x.get("gb") or 0) * 2**30
+        if sz:
+            tol = max(0.15 * 2**30, sz * 0.003)
+            same = [r for r in rs if abs((r["size"] or 0) - sz) <= tol]
+            if same:
+                hv = max(hv, max((r["rv"] or 0) for r in same))
+                ha = max(ha, max(((r["ra"] or ha) if conc else (r["ra"] or 0)) for r in same))
+                rs = [r for r in rs if abs((r["size"] or 0) - sz) > tol]
+                if not rs:
+                    out[k] = {"bkey": main, "vs": "У вас лучшая", "vcls": "ok", "nrel": len(same),
+                              "fresh": int((now - max(r["created"] or 0 for r in same)) // 86400),
+                              "keys": sorted(set(ks))}
+                    continue
         # у концертов звук в раздаче часто не указан — тогда сравниваем только видео
         rank_fn = (lambda r: (r["rv"] or 0, (r["ra"] or ha) if conc else (r["ra"] or 0)))
         # сначала — раздача лучше вашей и ни в чём не хуже; нет такой — лучше хоть в чём-то; иначе — лучшая вообще
