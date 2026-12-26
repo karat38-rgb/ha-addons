@@ -287,9 +287,10 @@ def track_voice(title):
 
 
 STUDIO_JUNK = re.compile(
+    r"[-+]?\d+(?:\.\d+)?\s*db\b|"
     r"\b(dub|dubbing(?! /)|mvo|dvo|avo|russian|rus|ru|original|custom|rusatmos(?:\.ru)?|atmos|atmosphera|truehd|true-hd|"
     r"dolby|dts(?:-hd)?|ma|hd|x|e-ac-3|eac3|ac3|dd\+?|lpcm|pcm|flac|audio|uncompressed|from|uhd|4k|by|il|"
-    r"bluray|blu-ray|bdremux|remux|web-dl|web|eur|usa|uk|itunes|улучшено|дубляж|русский|многоголосый|профессиональный|кбит/с|kbps|db|п\.?м|д|dvd|r5)\b|"
+    r"bluray|blu-ray|bdremux|remux|web-dl|web|eur|usa|uk|itunes|улучшено|дубляж|дублированн\w*|русский|многоголосый|профессиональный|кбит/с|kbps|db|п\.?м|д|dvd|r5)\b|"
     r"\d+(\.\d+)*|@|[\[\]\(\)\|,:+]|-(?=\s)|(?<=\s)-", re.I)
 
 
@@ -1206,8 +1207,8 @@ def release_view(r):
     if not fl["ru_atmos"]:
         ru_ll = [a for a in aud if is_ru(a) and voice_ok(a) and audio_rank(a) == 3]
         if ru_ll:
-            has_dub_ll = any(track_voice(a["title"]) == "dub" for a in ru_ll)
-            has_mvo_ll = any(track_voice(a["title"]) == "mvo" for a in ru_ll)
+            has_dub_ll = any((track_voice(a["title"]) or rel_voice) == "dub" for a in ru_ll)
+            has_mvo_ll = any((track_voice(a["title"]) or rel_voice) == "mvo" for a in ru_ll)
             if has_dub_ll:
                 badges.append(["accent", "RU Lossless"])
             elif has_mvo_ll:
@@ -1256,7 +1257,7 @@ def audio_rank(a):
     lossless = raw in ("truehd", "flac", "mlp") or raw.startswith("pcm") or \
         (raw == "dts" and (re.search(r"MA|HD|X", a.get("profile") or "") or re.search(r"\bMA\b|DTS-HD", title, re.I)
                           or (a["kbps"] or 0) >= 1600))
-    if lossless:
+    if lossless and a["ch"] >= 6:
         return 3
     return 2 if a["ch"] >= 6 else 1
 
@@ -1505,22 +1506,28 @@ def play_guard_tick():
         PLAY["missed"] = True
     saved = state_get("tr_limit_saved", "")
     if on and not saved:
-        s = (transmission("session-get", {}).get("arguments") or {})
-        en_down = bool(s.get("speed-limit-down-enabled"))
-        if en_down and (s.get("speed-limit-down") or 0) <= PLAY_TR_DOWN:
-            s.update({"speed-limit-down-enabled": True, "speed-limit-down": 30000, "speed-limit-up-enabled": True, "speed-limit-up": 3000})
+        tb = turbo_get()
+        if tb and tb.get("tr_saved"):
+            tr_save = dict(tb["tr_saved"])
+        else:
+            s = (transmission("session-get", {}).get("arguments") or {})
+            en_down = bool(s.get("speed-limit-down-enabled"))
+            if en_down and (s.get("speed-limit-down") or 0) <= PLAY_TR_DOWN:
+                s.update({"speed-limit-down-enabled": True, "speed-limit-down": 30000, "speed-limit-up-enabled": True, "speed-limit-up": 3000})
+            tr_save = {
+                "en": bool(s.get("speed-limit-down-enabled")), "down": int(s.get("speed-limit-down") or 30000),
+                "uen": bool(s.get("speed-limit-up-enabled", True)), "up": int(s.get("speed-limit-up") or 3000),
+                "alt_en": bool(s.get("alt-speed-enabled")),
+            }
         state_set("play_copy_rate", int(PLAY_COPY_RATE / 1e6))
         with PLAY_LOCK:
             PLAY["rate"] = PLAY_COPY_RATE
             PLAY["rate_ts"] = now
-        transmission("session-set", {"speed-limit-down-enabled": True, "speed-limit-down": PLAY_TR_DOWN,
-                                     "speed-limit-up-enabled": True, "speed-limit-up": PLAY_TR_UP,
-                                     "alt-speed-enabled": False})
-        state_set("tr_limit_saved", json.dumps({
-            "en": bool(s.get("speed-limit-down-enabled")), "down": int(s.get("speed-limit-down") or 30000),
-            "uen": bool(s.get("speed-limit-up-enabled", True)), "up": int(s.get("speed-limit-up") or 3000),
-            "alt_en": bool(s.get("alt-speed-enabled")),
-        }))
+        if not (tb and tb.get("force")):
+            transmission("session-set", {"speed-limit-down-enabled": True, "speed-limit-down": PLAY_TR_DOWN,
+                                         "speed-limit-up-enabled": True, "speed-limit-up": PLAY_TR_UP,
+                                         "alt-speed-enabled": False})
+        state_set("tr_limit_saved", json.dumps(tr_save))
         log("Zidoo: идёт фильм (%s) — запас под него: перенос до %d МБ/с, закачки до %d МБ/с, отдача до %d МБ/с"
             % (path.rsplit("/", 1)[-1][:60], int(PLAY_COPY_RATE / 1e6), PLAY_TR_DOWN // 1000, PLAY_TR_UP // 1000))
     elif not on and saved:
@@ -1581,6 +1588,9 @@ def auto_tune(now):
             new_cap, why = min(TUNE_COPY[1], cap + 2), "всё в норме — перенос быстрее"
         elif t["tr"] < TUNE_TR[1]:
             new_tr, why = min(TUNE_TR[1], t["tr"] + 1000), "всё в норме — закачки быстрее"
+    tb = turbo_get()
+    if tb and tb.get("force"):
+        new_tr = t["tr"]
     if new_tr != t["tr"]:
         transmission("session-set", {"speed-limit-down-enabled": True, "speed-limit-down": int(new_tr), "alt-speed-enabled": False})
     if new_cap != cap:
@@ -1613,6 +1623,9 @@ def torrents_status_now():
 # Временно ставит остальные активные закачки на паузу (отдельно от space_paused/paused_ids),
 # даёт выбранному максимальный приоритет и снимает лимит скорости. Для сериала mode="one"
 # качает строго 1 ближайшую недокачанную серию (todo[:1]) с проверкой каждые 10 с.
+TURBO_LOCK = threading.Lock()
+
+
 def turbo_get():
     raw = state_get("turbo_state", "")
     if not raw:
@@ -1624,7 +1637,7 @@ def turbo_get():
         return None
 
 
-def turbo_stop(reason="выключен"):
+def _turbo_stop_locked(reason="выключен"):
     st = turbo_get()
     if not st:
         return False
@@ -1657,14 +1670,22 @@ def turbo_stop(reason="выключен"):
             })
     except Exception as e:
         log("турбо: ошибка восстановления:", e)
+        return False
     state_set("turbo_state", "")
     log("турборежим: остановлен для %s (%s)" % (h[:8], reason))
-    try:
-        if OPT["transmission_password"]:
-            episodes_tick()
-    except Exception:
-        pass
     return True
+
+
+def turbo_stop(reason="выключен", run_ep=True):
+    with TURBO_LOCK:
+        ok = _turbo_stop_locked(reason)
+    if ok and run_ep:
+        try:
+            if OPT["transmission_password"]:
+                episodes_tick()
+        except Exception:
+            pass
+    return ok
 
 
 def turbo_start(h, mode="one", force=False):
@@ -1673,52 +1694,65 @@ def turbo_start(h, mode="one", force=False):
         raise ValueError("не указан торрент")
     if PLAY.get("on") and not force:
         return {"confirm_zidoo": True}
-    cur = turbo_get()
-    if cur and cur["hash"] != h:
-        turbo_stop("переключён на другую загрузку")
-    elif cur and cur["hash"] == h:
-        cur["mode"] = "one" if mode != "all" else "all"
-        cur["force"] = bool(force)
-        state_set("turbo_state", json.dumps(cur))
-        episodes_tick()
-        return {"ok": True, "active": True, "hash": h, "mode": cur["mode"]}
-    res = transmission("torrent-get", {"fields": ["id", "hashString", "status", "percentDone", "name"]})
-    ts = (res.get("arguments") or {}).get("torrents") or []
-    by = {t["hashString"].lower(): t for t in ts}
-    target = by.get(h)
-    if not target:
-        raise LookupError("раздача не найдена в Transmission")
-    if (target.get("percentDone") or 0) >= 1:
-        raise RuntimeError("уже скачано — турборежим не нужен")
-    other = [t for t in ts if t["hashString"].lower() != h and t["status"] in (3, 4)]
-    other_ids = [t["id"] for t in other]
-    other_hashes = [t["hashString"].lower() for t in other]
-    s = (transmission("session-get", {}).get("arguments") or {})
-    tr_saved = {
-        "en": bool(s.get("speed-limit-down-enabled")),
-        "down": int(s.get("speed-limit-down") or 30000),
-        "uen": bool(s.get("speed-limit-up-enabled", True)),
-        "up": int(s.get("speed-limit-up") or 3000),
-        "alt_en": bool(s.get("alt-speed-enabled")),
-    }
-    if other_ids:
-        transmission("torrent-stop", {"ids": other_ids})
-        TR_WATCH["ours"] |= set(other_ids)
-    transmission("queue-move-top", {"ids": [target["id"]]})
-    transmission("torrent-set", {"ids": [target["id"]], "bandwidthPriority": 1})
-    transmission("torrent-start", {"ids": [target["id"]]})
-    transmission("session-set", {"speed-limit-down-enabled": False, "alt-speed-enabled": False})
-    mode = "one" if mode != "all" else "all"
-    state_set("turbo_state", json.dumps({
-        "hash": h, "mode": mode, "force": bool(force), "paused": other_hashes,
-        "tr_saved": None if state_get("tr_limit_saved", "") else tr_saved, "ts": time.time(),
-    }))
-    log("турборежим: включён для «%s» (%s), на паузе других: %d" % (target["name"][:40], mode, len(other_hashes)))
-    try:
-        episodes_tick()
-    except Exception:
-        pass
-    return {"ok": True, "active": True, "hash": h, "mode": mode, "paused": len(other_hashes)}
+    with TURBO_LOCK:
+        cur = turbo_get()
+        if cur and cur["hash"] != h:
+            _turbo_stop_locked("переключён на другую загрузку")
+        elif cur and cur["hash"] == h:
+            cur["mode"] = "one" if mode != "all" else "all"
+            cur["force"] = bool(force)
+            state_set("turbo_state", json.dumps(cur))
+            out = {"ok": True, "active": True, "hash": h, "mode": cur["mode"]}
+            run_ep_after = True
+        else:
+            run_ep_after = False
+            out = None
+        if out is None:
+            res = transmission("torrent-get", {"fields": ["id", "hashString", "status", "percentDone", "name", "files"]})
+            ts = (res.get("arguments") or {}).get("torrents") or []
+            by = {t["hashString"].lower(): t for t in ts}
+            target = by.get(h)
+            if not target:
+                raise LookupError("раздача не найдена в Transmission")
+            ep_active = bool((EPISODES.get(h) or {}).get("active"))
+            if not ep_active and target.get("files"):
+                vfiles = [f for f in target["files"] if f["name"].lower().endswith(VIDEO_EXT)]
+                if len(vfiles) >= 2 and any((f.get("bytesCompleted") or 0) < (f.get("length") or 0) for f in vfiles):
+                    ep_active = True
+            if (target.get("percentDone") or 0) >= 1 and not ep_active:
+                raise RuntimeError("уже скачано — турборежим не нужен")
+            other = [t for t in ts if t["hashString"].lower() != h and t["status"] in (1, 2, 3, 4)]
+            other_ids = [t["id"] for t in other]
+            other_hashes = [t["hashString"].lower() for t in other]
+            s = (transmission("session-get", {}).get("arguments") or {})
+            tr_saved = {
+                "en": bool(s.get("speed-limit-down-enabled")),
+                "down": int(s.get("speed-limit-down") or 30000),
+                "uen": bool(s.get("speed-limit-up-enabled", True)),
+                "up": int(s.get("speed-limit-up") or 3000),
+                "alt_en": bool(s.get("alt-speed-enabled")),
+            }
+            if other_ids:
+                TR_WATCH["ours"] |= set(other_ids)
+                transmission("torrent-stop", {"ids": other_ids})
+            transmission("queue-move-top", {"ids": [target["id"]]})
+            transmission("torrent-set", {"ids": [target["id"]], "bandwidthPriority": 1})
+            transmission("torrent-start", {"ids": [target["id"]]})
+            transmission("session-set", {"speed-limit-down-enabled": False, "alt-speed-enabled": False})
+            mode = "one" if mode != "all" else "all"
+            state_set("turbo_state", json.dumps({
+                "hash": h, "mode": mode, "force": bool(force), "paused": other_hashes,
+                "tr_saved": None if state_get("tr_limit_saved", "") else tr_saved, "ts": time.time(),
+            }))
+            log("турборежим: включён для «%s» (%s), на паузе других: %d" % (target["name"][:40], mode, len(other_hashes)))
+            out = {"ok": True, "active": True, "hash": h, "mode": mode, "paused": len(other_hashes)}
+            run_ep_after = True
+    if run_ep_after:
+        try:
+            episodes_tick()
+        except Exception:
+            pass
+    return out
 
 
 # ---------------------------------------------------------------- серии по порядку
@@ -1740,16 +1774,21 @@ def episodes_tick():
     if not hashes:
         if turbo:
             ts_ = torrents_status_now()
-            tt = ts_.get(turbo["hash"]) if ts_ else None
-            if tt and (tt.get("percentDone") or 0) >= 1:
-                turbo_stop("готово 100%")
+            if ts_ is not None:
+                tt = ts_.get(turbo["hash"])
+                if not tt or ((tt.get("totalSize") or 0) > 0 and (tt.get("sizeWhenDone") or 0) >= (tt.get("totalSize") or 0) and (tt.get("percentDone") or 0) >= 1):
+                    turbo_stop("готово 100%" if tt else "раздача пропала", run_ep=False)
         return
-    res = transmission("torrent-get", {"fields": ["id", "hashString", "files", "fileStats", "percentDone"]})
+    res = transmission("torrent-get", {"fields": ["id", "hashString", "files", "fileStats", "percentDone", "totalSize", "sizeWhenDone"]})
     ts_list = (res.get("arguments") or {}).get("torrents") or []
-    if turbo:
+    if turbo and turbo["hash"] not in hashes:
         tt = next((x for x in ts_list if x["hashString"].lower() == turbo["hash"]), None)
-        if not tt or (tt.get("percentDone") or 0) >= 1:
-            turbo_stop("готово 100%" if tt else "раздача пропала")
+        if not tt or ((tt.get("totalSize") or 0) > 0 and (tt.get("sizeWhenDone") or 0) >= (tt.get("totalSize") or 0) and (tt.get("percentDone") or 0) >= 1):
+            turbo_stop("готово 100%" if tt else "раздача пропала", run_ep=False)
+            turbo = None
+    elif turbo and turbo["hash"] in hashes:
+        if not any(x["hashString"].lower() == turbo["hash"] for x in ts_list):
+            turbo_stop("раздача пропала", run_ep=False)
             turbo = None
     for t in ts_list:
         h = t["hashString"].lower()
@@ -1759,6 +1798,9 @@ def episodes_tick():
         eps = sorted([i for i, f in enumerate(files) if f["name"].lower().endswith(VIDEO_EXT)],
                      key=lambda i: natural_key(files[i]["name"]))
         if len(eps) < 2:
+            if turbo and turbo["hash"] == h and (t.get("totalSize") or 0) > 0 and (t.get("sizeWhenDone") or 0) >= (t.get("totalSize") or 0) and (t.get("percentDone") or 0) >= 1:
+                turbo_stop("готово 100%", run_ep=False)
+                turbo = None
             continue
         done = [i for i, f in enumerate(files) if i in eps and f["bytesCompleted"] >= f["length"]]
         done_set = set(done)
@@ -1791,6 +1833,9 @@ def episodes_tick():
             log("серии по порядку%s: %s — готово %d из %d, качаю %s" % (
                 " [турбо]" if strict_one else "", h[:8], len(done), len(eps),
                 ", ".join(files[i]["name"].split("/")[-1] for i in sorted(window, key=lambda i: natural_key(files[i]["name"])))))
+        if turbo and turbo["hash"] == h and not todo:
+            turbo_stop("готово 100%", run_ep=False)
+            turbo = None
 
 
 def episodes_worker():
@@ -1798,12 +1843,6 @@ def episodes_worker():
         try:
             if OPT["transmission_password"]:
                 episodes_tick()
-                tb = turbo_get()
-                if tb:
-                    ts_ = torrents_status_now()
-                    tt = ts_.get(tb["hash"]) if ts_ else None
-                    if tt and (tt.get("percentDone") or 0) >= 1:
-                        turbo_stop("готово 100%")
         except Exception as e:
             log("серии по порядку:", e)
         time.sleep(10 if turbo_get() else 60)
@@ -2064,8 +2103,6 @@ SPACE_RESERVE = 30 * 2**30
 def space_guard_tick():
     """Раз в минуту: если всё, что качается и ждёт в очереди, не влезет на роутер с запасом 30 ГБ, —
     последние в очереди ставим на паузу; когда место появится (утром часть унесут на ПК) — запускаем сами."""
-    if json.loads(state_get("paused_ids", "[]") or "[]") or turbo_get():
-        return                      # идёт перенос на ПК или турборежим — очередь временно под их управлением
     res = transmission("torrent-get", {"fields": ["id", "hashString", "status", "leftUntilDone", "queuePosition",
                                                   "metadataPercentComplete", "downloadDir", "name"]})
     ts = (res.get("arguments") or {}).get("torrents") or []
@@ -2076,6 +2113,8 @@ def space_guard_tick():
     if free is None:
         return
     STATUS["ssd_free_gb"] = round(free / 2**30, 1)
+    if json.loads(state_get("paused_ids", "[]") or "[]") or turbo_get():
+        return                      # идёт перенос на ПК или турборежим — очередь временно под их управлением
     paused = json.loads(state_get("space_paused", "[]") or "[]")
     with db() as c:
         sizes = {r["hash"]: r["size"] or 0 for r in c.execute("SELECT hash, size FROM releases WHERE downloaded=1")}
@@ -3604,20 +3643,21 @@ def col_best(lib, wait=False):
                 if not rs:
                     ent = {"bkey": main, "vs": "У вас лучшая", "vcls": "ok", "nrel": len(same),
                            "fresh": int((now - max(r["created"] or 0 for r in same)) // 86400),
-                           "keys": sorted(set(ks))}
+                           "keys": sorted(set(ks)), "hv": hv, "ha": ha}
                     if real_label:
                         ent["real_label"] = real_label
                     out[k] = ent
                     continue
         # у концертов звук в раздаче часто не указан — тогда сравниваем только видео
         rank_fn = (lambda r: (r["rv"] or 0, (r["ra"] or ha) if conc else (r["ra"] or 0)))
-        # сначала — раздача лучше вашей и ни в чём не хуже; нет такой — лучше хоть в чём-то; иначе — лучшая вообще
-        up = [r for r in rs if rank_fn(r)[0] >= hv and rank_fn(r)[1] >= ha and rank_fn(r) != (hv, ha)]
-        mix = [r for r in rs if rank_fn(r)[0] > hv or rank_fn(r)[1] > ha]
-        b = max(up or mix or rs, key=rel_key)
+        # сначала — улучшение по звуку (без ухудшения видео, затем с любым видео);
+        # иначе — улучшение по видео (без ухудшения звука, затем с любым); иначе — лучшая вообще
+        up_a = [r for r in rs if rank_fn(r)[1] > ha and rank_fn(r)[0] >= hv]
+        mix_a = [r for r in rs if rank_fn(r)[1] > ha]
+        up_v = [r for r in rs if rank_fn(r)[0] > hv and rank_fn(r)[1] >= ha]
+        mix_v = [r for r in rs if rank_fn(r)[0] > hv]
+        b = max(up_a or mix_a or up_v or mix_v or rs, key=rel_key)
         bv, ba = rank_fn(b)
-        better = [w for w, ok in (("видео", bv > hv), ("звуку", ba > ha)) if ok]
-        worse = [w for w, ok in (("видео", bv < hv), ("звуку", ba < ha)) if ok]
         short = re.sub(r", (?:RUS )?", " · ", release_label(b), count=1)
         if conc and not b["ra"] and "звук не указан" in short:
             short = short.replace(" · звук не указан", "") + " (звук не указан)"
@@ -3639,7 +3679,7 @@ def col_best(lib, wait=False):
                 vdiff.append("HDR")
             if "remux" in new_l and "remux" not in cur_l:
                 vdiff.append("Remux")
-            vd = ", ".join(vdiff) or "видео"
+            vd = ", ".join(vdiff) or "выше битрейт"
             if ba == ha:
                 vs, cls = "По звуку то же самое · лучше видео (%s)" % vd, "vid"
             else:
@@ -3650,7 +3690,7 @@ def col_best(lib, wait=False):
         days = int((now - fresh) // 86400) if fresh else 999
         n = len(rs)
         out[k] = {"bkey": main, "vs": vs, "vcls": cls, "nrel": n, "fresh": days, "keys": sorted(set(ks)),
-                  **({"real_label": real_label} if real_label else {})}
+                  "hv": hv, "ha": ha, **({"real_label": real_label} if real_label else {})}
         dts, _ = dl_of(x, dates)
         if cls in ("up", "mix") and dts and (b["created"] or 0) > dts:
             out[k]["after"] = 1         # лучшая по звуку раздача вышла уже после того, как вы скачали свою
@@ -3669,8 +3709,10 @@ def col_card(cid):
         return {"error": "Раздач этого фильма на трекерах нет"}
     pp = json.loads(state_get("lib_posters", "{}")).get(str(x.get("tmdb"))) or ""
     nm = json.loads(state_get("lib_names", "{}")).get(str(x.get("tmdb"))) or {}
-    d = person_card(set(e["keys"]), "movie", x.get("year") or nm.get("y") or 0,
-                    {"title": x.get("title"), "poster_path": pp} if pp else {"title": x.get("title")}, [x], True)
+    kind = "concert" if any(fk in CONCERT_KEYS for fk in e["keys"]) else "movie"
+    x_have = dict(x, v=e.get("hv", x.get("v")), a=e.get("ha", x.get("a")))
+    d = person_card(set(e["keys"]), kind, x.get("year") or nm.get("y") or 0,
+                    {"title": x.get("title"), "poster_path": pp} if pp else {"title": x.get("title")}, [x_have], True)
     if not d:
         return {"error": "Раздач этого фильма на трекерах нет"}
     d["col"] = cid
@@ -3782,7 +3824,8 @@ def collection_view():
         kept_str = ""
         if cand:
             kc = max(cand, key=lambda c_: (c_.get("a") or 0, c_.get("v") or 0, c_.get("gb") or 0))
-            kept_str = ("%s · %s ГБ" % (kc.get("label") or "", kc.get("gb") or 0)).strip(" ·")
+            klbl = (best.get(col_key(kc)) or {}).get("real_label") or kc.get("label") or ""
+            kept_str = ("%s · %s ГБ" % (klbl, kc.get("gb") or 0)).strip(" ·")
         st = {"pending": "удаляю…" if not (t["loc"].startswith("pc:") and is_night()) else
               "удалю утром после 8:00 (ночью компьютер не трогаю)",
               "restore": "возвращаю…", "error": "не получилось: %s" % (t["msg"] or "")}.get(t["state"])
@@ -4198,10 +4241,10 @@ def downloads_view():
             state, problem, done = dl_state(t)
             if done:
                 dl_kind = "done"
-            elif problem or (t is not None and t.get("error") == 3):
-                dl_kind = "err"
             elif t is not None and t.get("status") == 0:
                 dl_kind = "pause"
+            elif problem or (t is not None and t.get("error") == 3):
+                dl_kind = "err"
             elif t is not None and t.get("status") in (1, 2, 3):
                 dl_kind = "queue"
         rs_ = replace_status(r["hash"], active_pairs, trash_active)
@@ -4243,7 +4286,10 @@ def downloads_view():
         pct = 100 if done else int(((t or {}).get("percentDone") or 0) * 100)
         tot_b = (t or {}).get("sizeWhenDone") or (t or {}).get("totalSize") or (r["size"] or 0)
         left_b = 0 if done else ((t or {}).get("leftUntilDone") if t is not None else tot_b)
-        got_gb = round(max(0, tot_b - (left_b or 0)) / 2**30, 1) if tot_b else 0
+        if not done and not ((t or {}).get("sizeWhenDone") or (t or {}).get("totalSize")):
+            got_gb = 0
+        else:
+            got_gb = round(max(0, tot_b - (left_b or 0)) / 2**30, 1) if tot_b else 0
         tot_gb = round(tot_b / 2**30, 1) if tot_b else 0
         releases = [v]
         if problem:
@@ -4263,7 +4309,7 @@ def downloads_view():
                 releases.append(av)
         out.append({
             "key": r["film_key"], "name": r["fname"], "orig": r["forig"], "year": r["fyear"],
-            "kind": "serial" if serial else "movie",
+            "kind": "serial" if serial else ("concert" if r["fkind"] == "concert" else "movie"),
             "poster": ("/poster/w342" + r["fposter"]) if r["fposter"] else "", "rating": r["frating"],
             "directors": [], "why": [], "have": [], "overview": "",
             "season": season_label(ss) if serial else "", "new_season": False,
@@ -4316,7 +4362,7 @@ def fv_warm():
     """Главные ленты держим собранными: открываются сразу."""
     time.sleep(60)
     while True:
-        for ck in (("top", "movie"), ("week", "movie"), ("month", "movie"), ("top", "serial"), ("week", "serial")):
+        for ck in (("top", "movie"), ("week", "movie"), ("month", "movie"), ("top", "serial"), ("week", "serial"), ("week", "concert")):
             with FV_LOCK:
                 hit = FV_CACHE.get(ck)
             if not hit or time.time() - hit[0] > 1800:
@@ -4349,7 +4395,7 @@ def films_view(tab, kind):
             "SELECT tmdb_kind, tmdb_id FROM films WHERE hidden=1 AND tmdb_id IS NOT NULL AND tmdb_id!=0")}
     # одна картина под разными английскими названиями («Captain America» и «… The First Avenger») — одна карточка
     canon = {}
-    if kind == "movie":
+    if kind in ("movie", "concert"):
         nrel = {}
         for r in rels:
             nrel[r["film_key"]] = nrel.get(r["film_key"], 0) + 1
@@ -4369,7 +4415,7 @@ def films_view(tab, kind):
     dl_have, dl_seasons = {}, {}
     for r in dls:
         f = films[r["film_key"]]
-        if kind == "movie":
+        if kind in ("movie", "concert"):
             if f["year"] and r["year"] and abs(r["year"] - f["year"]) > 1:
                 continue
             v, a = release_rank(r)
@@ -4379,7 +4425,7 @@ def films_view(tab, kind):
     groups = {}
     for r in rels:
         f = films[r["film_key"]]
-        if kind == "movie":
+        if kind in ("movie", "concert"):
             # у JacRed ремейки с тем же названием в одной карточке — разводим по году
             if f["year"] and r["year"] and abs(r["year"] - f["year"]) > 1:
                 continue
@@ -4407,7 +4453,7 @@ def films_view(tab, kind):
                 continue
             if set(sig or (0,)) <= dl_seasons.get(key, set()):
                 continue           # этот сезон уже скачан
-        have = (owned(f, lib) + dl_have.get(key, [])) if kind == "movie" else []
+        have = (owned(f, lib) + dl_have.get(key, [])) if kind in ("movie", "concert") else []
         hv = ha = 0
         if have:
             # раздача того же размера, что ваш файл, — это он и есть
@@ -4435,9 +4481,9 @@ def films_view(tab, kind):
     out = []
     for _, key, sig, f, rs, fresh, best, total, newest, have, hv, ha in cands[:150]:
         best_is_fresh = best["created"] >= since
-        snd = max(rs, key=lambda r: (release_rank(r)[1], release_rank(r)[0], r["sid"] or 0))
-        snd = snd if release_rank(snd)[1] > release_rank(best)[1] else None
-        order = [best] + ([snd] if snd else []) + fresh + rs[1:4]
+        pic = max(rs, key=lambda r: (release_rank(r)[0], release_rank(r)[1], r["sid"] or 0))
+        pic = pic if release_rank(pic)[0] > release_rank(best)[0] else None
+        order = [best] + ([pic] if pic else []) + fresh + rs[1:4]
         seen, uniq = set(), []
         for r in order:
             sz = round(r["size"] / 2**20)
@@ -4451,9 +4497,9 @@ def films_view(tab, kind):
         for r in uniq[:8]:
             v = release_view(r)
             if r is best:
-                v["tag"] = ("Лучшая версия" if best_is_fresh else "Лучшая за всё время") + (" по картинке" if snd else "")
-            elif r is snd:
-                v["tag"] = "Лучший звук"
+                v["tag"] = ("Лучшая версия" if best_is_fresh else "Лучшая за всё время") + (" по звуку" if pic else "")
+            elif r is pic:
+                v["tag"] = "Лучшая картинка"
             elif tab == "top":
                 v["tag"] = ""
             elif r["created"] >= since:
@@ -4626,12 +4672,12 @@ def person_card(keys, kind, year, x, have, full=False):
     else:
         rs.sort(key=rel_key, reverse=True)
     # лучшая картинка и лучший звук могут быть в разных раздачах — покажем обе
-    snd = max(rs, key=lambda r: (release_rank(r)[1], release_rank(r)[0], r["sid"] or 0))
-    if release_rank(snd)[1] > release_rank(rs[0])[1]:
-        rs.remove(snd)
-        rs.insert(1, snd)
+    pic = max(rs, key=lambda r: (release_rank(r)[0], release_rank(r)[1], r["sid"] or 0))
+    if release_rank(pic)[0] > release_rank(rs[0])[0]:
+        rs.remove(pic)
+        rs.insert(1, pic)
     else:
-        snd = None
+        pic = None
     seen, uniq = set(), []
     for r in rs:
         sz = round(r["size"] / 2**20)
@@ -4644,7 +4690,7 @@ def person_card(keys, kind, year, x, have, full=False):
     views = []
     for r in uniq[:60 if full else 4]:
         v = release_view(r)
-        v["tag"] = "Лучшая картинка" if (r is best and snd) else "Лучший звук" if r is snd else "Лучшая версия" if r is best else ""
+        v["tag"] = "Лучшая версия по звуку" if (r is best and pic) else "Лучшая картинка" if r is pic else "Лучшая версия" if r is best else ""
         ss = json.loads(r["seasons"] or "[]")
         if kind == "serial":
             v["tag"] = (season_label(ss) + (" · " + v["tag"] if v["tag"] else "")) if ss else v["tag"]
@@ -4672,7 +4718,7 @@ def person_card(keys, kind, year, x, have, full=False):
         "have": [have_label(h) for h in have][:3], "trailer": f["trailer"] or "",
         "people": json.loads(f["people"] or "[]"), "releases": views,
         "kind": kind,
-        "rel_short": lab.replace(", RUS ", " · ") + (" | или " + release_label(snd).replace(", RUS ", " · ") if snd else ""),
+        "rel_short": lab.replace(", RUS ", " · ") + (" | или " + release_label(pic).replace(", RUS ", " · ") if pic else ""),
     }
 
 
@@ -4693,28 +4739,37 @@ def sound_view(level, sort, kind):
     groups = {}
     for r in rows:
         f = films[r["film_key"]]
-        if kind == "movie" and f["year"] and r["year"] and abs(r["year"] - f["year"]) > 1:
+        if kind in ("movie", "concert") and f["year"] and r["year"] and abs(r["year"] - f["year"]) > 1:
             continue
-        # во вкладке «Звук» считаем только дубляж и профессиональный многоголосый
+        # во вкладке «Звук» считаем только дубляж и профессиональный многоголосый (для концертов — лучшая дорожка любого языка)
         t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"), "quality": r["quality"],
              "videotype": r["videotype"], "size": r["size"]}
         aud = classify(t, json.loads(r["ffprobe"] or "[]"))["aud"]
-        tr, tkind = main_ru_track(aud, r["title"] or "")
-        if any_atmos:
-            # любой Atmos у дубляжа/многоголосого: TrueHD Atmos, DTS:X или сжатый DD+ Atmos
-            good = [a for a in aud if is_ru(a) and (a["atmos"] or audio_rank(a) == 4)
-                    and track_voice(a["title"]) in ("dub", "mvo")]
-            if not good and not (tr and tkind in ("дубляж", "многоголосый") and audio_rank(tr) == 4):
+        if kind == "concert":
+            ca, ctr, _ = concert_audio(aud, r["title"] or "")
+            if any_atmos:
+                good = [a for a in aud if a["atmos"] or audio_rank(a) == 4]
+                if not good and ca < 4:
+                    continue
+            elif ca < level:
                 continue
-        elif not tr or tkind not in ("дубляж", "многоголосый") or audio_rank(tr) < level:
-            continue
+        else:
+            tr, tkind = main_ru_track(aud, r["title"] or "")
+            if any_atmos:
+                # любой Atmos у дубляжа/многоголосого: TrueHD Atmos, DTS:X или сжатый DD+ Atmos
+                good = [a for a in aud if is_ru(a) and (a["atmos"] or audio_rank(a) == 4)
+                        and track_voice(a["title"]) in ("dub", "mvo")]
+                if not good and not (tr and tkind in ("дубляж", "многоголосый") and audio_rank(tr) == 4):
+                    continue
+            elif not tr or tkind not in ("дубляж", "многоголосый") or audio_rank(tr) < level:
+                continue
         groups.setdefault(r["film_key"], []).append(r)
     out = []
     for key, rs in groups.items():
         f = films[key]
         if film_rejected(f, kind):
             continue
-        have = owned(f, lib) if kind == "movie" else []
+        have = owned(f, lib) if kind in ("movie", "concert") else []
         if have:
             sizes = [h["gb"] * 2**30 for h in have if h.get("gb")]
             hv, ha = max(h["v"] for h in have), max(h["a"] for h in have)
@@ -4919,6 +4974,7 @@ def search_view(q):
 
 
 def film_card(key, full=False):
+    key = (key or "").split("#", 1)[0]
     with db() as c:
         f = c.execute("SELECT * FROM films WHERE key=?", (key,)).fetchone()
     if not f:
@@ -5169,21 +5225,26 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {"n": n})
             if u.path == "/api/hidden":
                 with db() as c:
-                    rows = c.execute("SELECT * FROM hide_log ORDER BY ts").fetchall()
-                    old = c.execute("""SELECT * FROM films WHERE hidden=1 AND key NOT IN
-                                       (SELECT film_key FROM hide_log WHERE film_key IS NOT NULL)""").fetchall()
-                    oldr = c.execute("""SELECT * FROM releases WHERE hidden=1 AND hash NOT IN
-                                        (SELECT hash FROM hide_log WHERE hash IS NOT NULL)""").fetchall()
-                    films_by = {r["key"]: r for r in c.execute("SELECT * FROM films WHERE key IN (%s)" %
-                                ",".join("?" * len(oldr)), [r["film_key"] for r in oldr]).fetchall()} if oldr else {}
+                    hf = c.execute("SELECT * FROM films WHERE hidden=1").fetchall()
+                    hr = c.execute("SELECT * FROM releases WHERE hidden=1").fetchall()
+                    hs = c.execute("SELECT * FROM hidden_seasons").fetchall()
+                    need_fk = list({r["film_key"] for r in hr} | {x["film_key"] for x in hs})
+                    films_by = {r["key"]: r for r in c.execute(
+                        "SELECT * FROM films WHERE key IN (%s)" % ",".join("?" * len(need_fk)), need_fk).fetchall()} if need_fk else {}
+                    ts_film = {r["film_key"]: r["ts"] for r in c.execute(
+                        "SELECT film_key, MAX(ts) ts FROM hide_log WHERE film_key IS NOT NULL AND what='film' GROUP BY film_key")}
+                    ts_rel = {r["hash"]: r["ts"] for r in c.execute(
+                        "SELECT hash, MAX(ts) ts FROM hide_log WHERE hash IS NOT NULL AND what='release' GROUP BY hash")}
                 drop = lambda r, ks: {k: r[k] for k in r.keys() if k not in ks} if r else None
-                out = [{"ts": None, "what": "film (до журнала)", "film": drop(r, ("overview", "poster")), "release": None}
-                       for r in old]
-                out += [{"ts": None, "what": "release (до журнала)",
+                out = [{"ts": ts_film.get(r["key"]), "what": "film", "film": drop(r, ("overview", "poster")), "release": None}
+                       for r in hf]
+                out += [{"ts": ts_rel.get(r["hash"]), "what": "release",
                          "film": drop(films_by.get(r["film_key"]), ("overview", "poster")),
-                         "release": drop(r, ("magnet", "ffprobe"))} for r in oldr]
-                out += [{"ts": r["ts"], "what": r["what"], "film": json.loads(r["film"] or "null"),
-                         "release": json.loads(r["rel"] or "null")} for r in rows]
+                         "release": drop(r, ("magnet", "ffprobe"))} for r in hr]
+                out += [{"ts": x["ts"], "what": "season %s" % (x["season"] or "?"),
+                         "film": drop(films_by.get(x["film_key"]), ("overview", "poster")),
+                         "release": None} for x in hs]
+                out.sort(key=lambda x: x["ts"] or 0)
                 return self.send(200, out)
             if u.path == "/api/status":
                 with db() as c:
@@ -5201,7 +5262,7 @@ class H(BaseHTTPRequestHandler):
                 vals = [t for t in (ts_.values() if isinstance(ts_, dict) else ts_) if isinstance(t, dict)]
                 act = sum(1 for t in vals if (t.get("percentDone") or 0) < 1)
                 err_n = sum(1 for t in vals if (t.get("percentDone") or 0) < 1 and (
-                    t.get("error") == 3 or (not t.get("peersSendingToUs") and (t.get("rateDownload") or 0) < 10000 and time.time() - (t.get("addedDate") or time.time()) > 3600)))
+                    t.get("error") == 3 or (t.get("status") == 4 and not t.get("peersSendingToUs") and (t.get("rateDownload") or 0) < 10000 and time.time() - (t.get("addedDate") or time.time()) > 3600)))
                 tb = turbo_get()
                 play_on = bool(PLAY.get("on"))
                 play_name = (PLAY.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1][:50] if play_on else ""
@@ -5340,13 +5401,13 @@ class H(BaseHTTPRequestHandler):
                 t = ts.get(h)
                 if t and (t.get("percentDone") or 0) >= 1 and not keep_files:
                     return self.send(409, {"error": "уже скачано — отмена удалила бы готовый фильм"})
+                if t:
+                    res = tr_remove_safe(t["id"], h, not keep_files)
+                    if res.get("result") != "success":
+                        return self.send(502, {"error": res.get("result") or "не удалось удалить раздачу в Transmission"})
                 tb = turbo_get()
                 if tb and tb["hash"] == h:
                     turbo_stop("загрузка отменена")
-                if t:
-                    res = transmission("torrent-remove", {"ids": [h], "delete-local-data": not keep_files})
-                    if res.get("result") != "success":
-                        return self.send(502, {"error": res.get("result") or "не удалось удалить раздачу в Transmission"})
                 with LOCK, db() as c:
                     c.execute("UPDATE releases SET downloaded=0, downloaded_at=NULL WHERE hash=?", (h,))
                     c.execute("DELETE FROM replace_jobs WHERE hash=?", (h,))
@@ -5373,7 +5434,11 @@ class H(BaseHTTPRequestHandler):
                 with LOCK, db() as c:
                     n = 0
                     if fk:
+                        fr = c.execute("SELECT tmdb_kind, tmdb_id FROM films WHERE key=?", (fk,)).fetchone()
                         n += c.execute("UPDATE films SET hidden=0 WHERE key=? AND hidden=1", (fk,)).rowcount
+                        if fr and fr["tmdb_id"]:
+                            n += c.execute("UPDATE films SET hidden=0 WHERE tmdb_kind=? AND tmdb_id=? AND hidden=1",
+                                           (fr["tmdb_kind"], fr["tmdb_id"])).rowcount
                         n += c.execute("DELETE FROM hidden_seasons WHERE film_key=?", (fk,)).rowcount
                     if hx:
                         n += c.execute("UPDATE releases SET hidden=0 WHERE hash=? AND hidden=1", (hx,)).rowcount
@@ -5456,7 +5521,7 @@ h1{font-size:22px;margin:0;letter-spacing:-.02em;white-space:nowrap;overflow:hid
 #sbtn:active{transform:scale(.94)}
 #sbtn svg,.sq svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:2.2;stroke-linecap:round}
 .sq{display:flex;align-items:center;gap:8px;background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:0 12px;margin-top:6px;color:var(--muted)}
-.sq input{flex:1;min-width:0;border:0;background:none;color:var(--text);font:15px/1.2 inherit;padding:10px 0;outline:none}
+.sq input{flex:1;min-width:0;border:0;background:none;color:var(--text);font:16px/1.2 inherit;padding:10px 0;outline:none}
 .sq input::placeholder{color:#6f7682}
 .sq .clr{border:0;background:#3a3f4a;color:var(--text);width:20px;height:20px;border-radius:50%;font-size:12px;line-height:20px;padding:0;display:none;cursor:pointer}
 .sq .jrwait{font-size:11.5px;color:var(--acc);display:none;align-items:center;gap:5px;white-space:nowrap}
@@ -5555,7 +5620,7 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 96px)}
 .btn.cancel{color:var(--bad);background:var(--bad2)}
 .colh{font-weight:700;font-size:16px;margin:10px 2px 6px;display:flex;align-items:center;justify-content:space-between;gap:8px}
 .cfilt{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 10px}
-.cfilt input{flex:1;min-width:150px;border:1px solid var(--line);background:var(--surf);color:var(--text);border-radius:10px;padding:8px 11px;font:14px/1.2 inherit;outline:none}
+.cfilt input{flex:1;min-width:150px;border:1px solid var(--line);background:var(--surf);color:var(--text);border-radius:10px;padding:8px 11px;font:16px/1.2 inherit;outline:none}
 .cfilt input:focus{border-color:rgba(232,163,61,.55)}
 .crow{display:flex;gap:10px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:13px;padding:8px;margin:0 0 8px}
 .crow img,.crow .np{width:46px;height:69px;border-radius:7px;object-fit:cover;flex:none;background:#2a2d35}
@@ -5678,20 +5743,23 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 function toast(t,undoFn,ms){const e=document.getElementById('toast');e.innerHTML='';const sp=document.createElement('span');sp.textContent=t;e.appendChild(sp);
   if(undoFn){const b=document.createElement('button');b.textContent='Отменить';b.onclick=()=>{e.classList.remove('on');undoFn()};e.appendChild(b)}
   e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),ms||(undoFn?5000:2600))}
-function closeDlg(){document.getElementById('dlg').classList.remove('on')}
+let _dlgRes=null;
+function closeDlg(){document.getElementById('dlg').classList.remove('on');if(_dlgRes){const r=_dlgRes;_dlgRes=null;r(null)}}
 function openDlg(html,wire){const d=document.getElementById('dlg'),b=document.getElementById('dlgBox');b.innerHTML=html;d.classList.add('on');if(wire)wire(b)}
 document.getElementById('dlg').onclick=e=>{if(e.target.id==='dlg')closeDlg()};
 function askDlg(title,sub,buttons){return new Promise(res=>{
+  if(_dlgRes){const r=_dlgRes;_dlgRes=null;r(null)}
+  _dlgRes=res;
   const btns=buttons.map((x,i)=>`<button data-db="${i}" class="${x.cls||''}">${esc(x.label)}</button>`).join('')+'<button class="cancel" data-db="-1">Отмена</button>';
   openDlg(`<div class="sttl">${esc(title)}</div>${sub?`<div class="ssub">${esc(sub)}</div>`:''}${btns}`,box=>{
-    box.querySelectorAll('[data-db]').forEach(b=>b.onclick=()=>{closeDlg();const idx=+b.dataset.db;res(idx<0?null:buttons[idx].val)})})})}
+    box.querySelectorAll('[data-db]').forEach(b=>b.onclick=()=>{_dlgRes=null;closeDlg();const idx=+b.dataset.db;res(idx<0?null:buttons[idx].val)})})})}
 function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
 seg('tabs','tab');seg('lvl','lvl');seg('srt','srt');
 document.querySelectorAll('#kseg button').forEach(b=>b.onclick=()=>{S.kind=b.dataset.k;load()});
 document.querySelectorAll('#fchips button').forEach(b=>b.onclick=()=>{FC=b.dataset.fc;
   document.querySelectorAll('#fchips button').forEach(x=>x.classList.toggle('on',x===b));
-  if(DATA[curTK]&&!COL()&&S.tab!=='snd'&&S.tab!=='dl'){document.getElementById('list').innerHTML=filmsHTML(DATA[curTK].d)}});
+  if(DATA[curTK]&&!COL()&&S.tab!=='snd'&&S.tab!=='dl'){document.getElementById('list').innerHTML=filmsHTML(DATA[curTK].d);window.scrollTo(0,0)}});
 let NEWTAB='week';
 const NAV=()=>S.tab==='snd'?'snd':S.tab==='dl'?(S.dl==='dl'?'dl':S.dl):'new';
 const TITLES={new:'Новинки',snd:'Звук',dl:'Загрузки',col:'Коллекция',trash:'Корзина'};
@@ -5708,7 +5776,8 @@ function audio(a){if(!a.length)return '<div class="aud"><div class="other">до�
 const CARD_IDX={};
 function openShare(f,r){
   const q=(r.badges||[]).map(b=>b[1]).join(' · ');
-  const brLink=BR_URL+'/#f='+encodeURIComponent(f.key);
+  const brKey=String(f.key||'').split('#')[0];
+  const brLink=BR_URL+'/#f='+encodeURIComponent(brKey);
   const head='🎬 '+f.name+(f.year?' ('+f.year+')':'')+(f.rating?' · ★ '+f.rating.toFixed(1):'')+'\n'+[q,r.size].filter(Boolean).join(' · ');
   const modes={
     both:head+(r.url?'\n🔗 '+r.url:'')+(r.magnet?'\n🧲 '+r.magnet:''),
@@ -5728,7 +5797,7 @@ function openShare(f,r){
     <button class="cancel" id="shx">Закрыть</button>`,box=>{
       const pv=box.querySelector('#shprev');
       box.querySelectorAll('[data-sm]').forEach(b=>b.onclick=()=>{cur=b.dataset.sm;box.querySelectorAll('[data-sm]').forEach(x=>x.classList.toggle('on',x===b));pv.textContent=modes[cur]});
-      box.querySelector('#shtg').onclick=()=>{const txt=modes[cur];window.open('https://t.me/share/url?url='+encodeURIComponent(cur==='br'?brLink:(r.url||brLink))+'&text='+encodeURIComponent(txt),'_blank','noopener');closeDlg()};
+      box.querySelector('#shtg').onclick=()=>{const tgUrl=cur==='br'?brLink:(r.url||brLink);const tgTxt=cur==='br'?('🎬 '+f.name+(f.year?' ('+f.year+')':'')+' в Blackroom'):cur==='url'?head:(head+(r.magnet?'\n🧲 '+r.magnet:''));window.open('https://t.me/share/url?url='+encodeURIComponent(tgUrl)+'&text='+encodeURIComponent(tgTxt),'_blank','noopener');closeDlg()};
       box.querySelector('#shcp').onclick=async()=>{const ok=await copyText(modes[cur]);closeDlg();toast(ok?'Скопировано':'Не удалось скопировать')};
       box.querySelector('#shx').onclick=closeDlg})}
 function rel(f,r){
@@ -5768,7 +5837,7 @@ const PV=[];let feedY=0;history.replaceState({pv:0},'');
 function pvTop(){return PV[PV.length-1]}
 async function openPerson(id,name){
   if(!PV.length){feedY=window.scrollY;document.body.style.overflow='hidden'}
-  const back=PV.length?pvTop().name:'Витрина';
+  const back=PV.length?pvTop().name:(BR?'Blackroom':'Витрина');
   const el=document.createElement('div');el.className='pv';el.style.zIndex=15+PV.length;
   el.innerHTML=`<div class="pvh"><div class="pi"><div class="nav"><button data-back>‹ ${esc(back)}</button><button class="x" data-close aria-label="Закрыть">✕</button></div>
     <div class="who"><div class="ini"></div><div><div class="nm">${esc(name)}</div><div class="dp">загружаю…</div></div></div>
@@ -5796,7 +5865,7 @@ const LUPA='<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path 
 function openSearch(prefill){
   if(!PV.length){feedY=window.scrollY;document.body.style.overflow='hidden'}
   const el=document.createElement('div');el.className='pv';el.style.zIndex=15+PV.length;
-  el.innerHTML=`<div class="pvh"><div class="pi"><div class="nav"><button data-back>‹ Витрина</button><button class="x" data-close aria-label="Закрыть">✕</button></div>
+  el.innerHTML=`<div class="pvh"><div class="pi"><div class="nav"><button data-back>‹ ${BR?'Blackroom':'Витрина'}</button><button class="x" data-close aria-label="Закрыть">✕</button></div>
     <label class="sq">${LUPA}<input type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Название — по-русски или по-английски"><span class="jrwait"><span class="dot a pulse"></span>JacRed…</span><button class="clr" aria-label="Очистить">✕</button></label></div></div>
     <div class="plist"><div class="empty">Найдётся всё, что когда-либо было на трекерах в хорошем качестве — и фильмы, и сериалы</div></div>`;
   document.body.appendChild(el);
@@ -5834,7 +5903,7 @@ const DL_LBL={dl:'Качается',turbo:'⚡ Турбо',done:'Готово',e
 function epGrid(ep){if(!ep||!ep.total||ep.total>32)return '';
   let h='<div class="epgrid">';for(let i=0;i<ep.total;i++){h+=`<i class="${i<ep.ready?'ok':i===ep.ready?'cur':''}" title="Серия ${i+1}"></i>`}return h+'</div>'}
 function card(f){
-  const [best,...rest]=f.releases;
+  const [best,...rest]=f.releases||[];if(!best)return '';
   const sub=[f.orig&&f.orig!==f.name?f.orig:'',f.year||'',f.rating?('★ '+f.rating.toFixed(1)):'',f.directors.length?(((f.kind||S.kind)==='serial'&&S.tab!=='dl'?'автор ':'реж. ')+f.directors.slice(0,2).join(', ')):''].filter(Boolean).join(' · ');
   const dl=f.dl;
   const ccls='card'+(dl?(dl.turbo?' is-turbo':' is-dl'):'');
@@ -5859,7 +5928,7 @@ function card(f){
    ${rest.length?`<button class="more" data-more>Ещё ${rest.length} ${rest.length==1?'раздача':rest.length<5?'раздачи':'раздач'}</button><div class="extra">${rest.map(r=>rel(f,r)).join('')}</div>`:''}
   </article>`}
 const COL=()=>S.tab==='dl'&&(S.dl==='col'||S.dl==='trash');
-const TK=()=>COL()?S.dl:S.tab+'|'+S.kind+(S.tab==='snd'?'|'+S.lvl+'|'+S.srt:'');
+const TK=()=>COL()?S.dl:S.tab==='dl'?'dl':S.tab+'|'+S.kind+(S.tab==='snd'?'|'+S.lvl+'|'+S.srt:'');
 let POS={};try{POS=JSON.parse(localStorage.getItem('pos')||'{}')}catch(e){}
 const DATA={};let curTK=null,restoring=false,spt;
 const hdrB=()=>{const h=document.querySelector('header');return h?Math.max(0,h.getBoundingClientRect().bottom):0};
@@ -5897,7 +5966,7 @@ function ssdBlock(){if(BR||!LAST_ST||LAST_ST.ssd_free_gb==null)return '';
     <div class="ssdbar"><i class="${cls}" style="width:${pct}%"></i></div>
     <div class="ssdsub"><span>Автоперенос на ПК: &lt; 200 ГБ → до 300 ГБ</span><span>Днём 08:00–23:00</span></div>${hint}</div>`}
 function filmsHTML(d){
-  if(S.tab==='dl'){const tr='<a class="trl" href="/transmission/web/">Открыть Transmission ›</a><div class="sub" style="padding:0 4px 6px">Работает дома и с включённым WireGuard, пароль не нужен</div>'+ssdBlock();
+  if(S.tab==='dl'){const tr='<a class="trl" href="/transmission/web/">Открыть Transmission ›</a><div class="sub" style="padding:0 4px 6px">Работает дома и с включённым WireGuard, пароль не нужен</div><div id="ssdslot">'+ssdBlock()+'</div>';
     const act=d.filter(x=>!(x.dl&&x.dl.done)),fin=d.filter(x=>x.dl&&x.dl.done);
     const doneBox=fin.length?`<button class="more" id="dldonetog" style="margin-top:8px;border:1px solid var(--line);border-radius:14px;background:var(--card)">Недавно завершено (${fin.length}) ${DL_DONE_OPEN?'▴':'▾'}</button><div class="extra${DL_DONE_OPEN?' open':''}" id="dldonelist" style="margin-top:10px">${fin.map(card).join('')}</div>`:'';
     return tr+(act.length?act.map(card).join(''):'<div class="empty">Активных загрузок нет.</div>')+doneBox}
@@ -5906,45 +5975,51 @@ function filmsHTML(d){
 function colHTML(d){
   if(S.dl==='trash'){const g=d.trash.reduce((a,t)=>a+(+t.gb||0),0);
     const body=d.trash.length?`<div class="colh"><span>Корзина · ${d.trash.length} · <span class="tn">${gbs(g)}</span></span><button class="btn del" data-cpall="1" data-cg="${gbs(g)}" data-cn="${d.trash.length}">Очистить всё</button></div><div class="sub" style="padding:0 2px 10px">Удалённое лежит здесь на том же диске 7 дней (старые копии после замены — 30), потом удаляется навсегда.</div>`+trashHTML(d):'<div class="empty">Корзина пуста.</div>';
-    return body+`<div class="hidbox" id="hidbox"><div class="hh"><div><b style="font-size:14px">Скрытые фильмы и раздачи</b><div class="sub" id="hidcnt">Загружаю…</div></div><button class="btn" id="hidtog" style="flex:none;padding:8px 12px;font-size:13px">Показать</button></div><div class="hidlist${HID_OPEN?' on':''}" id="hidlist"></div></div>`}
+    return body+`<div class="hidbox" id="hidbox"><div class="hh"><div><b style="font-size:14px">Скрытые фильмы и раздачи</b><div class="sub" id="hidcnt">Загружаю…</div></div><button class="btn" id="hidtog" style="flex:none;padding:8px 12px;font-size:13px">${HID_OPEN?'Скрыть':'Показать'}</button></div><div class="hidlist${HID_OPEN?' on':''}" id="hidlist"></div></div>`}
   return colItems(d)}
 function trashHTML(d){return d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' <span class="tn">('+t.year+')</span>':''}<div class="sub tn">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div>${t.old_label?`<div class="sub">Удалённая: ${esc(t.old_label)}</div>`:''}${t.kept?`<div class="have tn" style="margin-top:3px">✓ На диске осталась: ${esc(t.kept)}</div>`:`<div class="sub" style="color:var(--acc);margin-top:3px">Замены в коллекции нет</div>`}</div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">${t.replaced?'Вернуть старую':'Вернуть'}</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить</button>`:''}</div></div>`).join('')}
 const dupKey=x=>((x.orig||x.title||'').toLowerCase().replace(/[^a-zа-яё0-9]/g,''))+'|'+(x.year||'');
-function colItems(d){
+function colImgErr(img){if(!img.dataset.retried){img.dataset.retried='1';setTimeout(()=>{img.src=img.src.split('?')[0]+'?_r=1'},900);return}img.style.visibility='hidden'}
+function colListHTML(d){
   const cnt={};for(const x of d.items){const k=dupKey(x);cnt[k]=(cnt[k]||0)+1}
   const dups=d.items.filter(x=>cnt[dupKey(x)]>1).sort((a,b)=>dupKey(a).localeCompare(dupKey(b))||((+b.gb||0)-(+a.gb||0)));
-  const dupFilms=new Set(dups.map(dupKey)).size;
   const ups=d.items.filter(x=>x.vcls==='up');
   const q=COLQ.trim().toLowerCase();
   const base=COLF==='dup'?dups:COLF==='up'?ups:d.items;
   const list=q?base.filter(x=>(x.title+' '+(x.orig||'')).toLowerCase().includes(q)):base;
+  return list.length?list.map(x=>{const isPC=/Компьютер/.test(x.where||'');const ltag=isPC?'ПК':'SSD';
+    return `${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="" onerror="colImgErr(this)">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' <span class="tn">('+x.year+')</span>':''}<div class="sub"><span class="loc${isPC?' pc':''}">${ltag}</span>${esc(x.label)}</div><div class="sub tn">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · '+x.dl:''}</div>${x.pair?`<div class="pwtxt">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'&&x.vcls!=='vid'?' · '+(x.fresh?x.fresh+' дн.':'сегодня'):''}${x.after?' · после загрузки':''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`}).join(''):'<div class="empty">Ничего не нашлось.</div>'}
+function colItems(d){
+  const cnt={};for(const x of d.items){const k=dupKey(x);cnt[k]=(cnt[k]||0)+1}
+  const dupFilms=Object.values(cnt).filter(v=>v>1).length;
+  const ups=d.items.filter(x=>x.vcls==='up');
   const filt=`<div class="cfilt"><input id="colq" value="${esc(COLQ)}" placeholder="Поиск по коллекции…" autocomplete="off"><div class="seg" style="flex:none"><button class="${COLF==='all'?'on':''}" data-colf="all">Все (${d.items.length})</button><button class="${COLF==='dup'?'on':''}" data-colf="dup">Дубли${dupFilms?' ('+dupFilms+')':''}</button><button class="${COLF==='up'?'on':''}" data-colf="up">Лучше звук${ups.length?' ('+ups.length+')':''}</button></div></div>`;
-  return `<div class="colh"><span>Мои фильмы · ${d.items.length} · <span class="tn">${gbs(d.total_gb)}</span></span></div>`+filt+
-    (list.length?list.map(x=>{const isPC=/Компьютер/.test(x.where||'');const ltag=isPC?'ПК':'SSD';
-      return `${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="" onerror="this.style.visibility='hidden'">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' <span class="tn">('+x.year+')</span>':''}<div class="sub"><span class="loc${isPC?' pc':''}">${ltag}</span>${esc(x.label)}</div><div class="sub tn">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · '+x.dl:''}</div>${x.pair?`<div class="pwtxt">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'&&x.vcls!=='vid'?' · '+(x.fresh?x.fresh+' дн.':'сегодня'):''}${x.after?' · после загрузки':''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`}).join(''):'<div class="empty">Ничего не нашлось.</div>')}
-function wireCol(){const cq=document.getElementById('colq');if(cq)cq.oninput=e=>{COLQ=e.target.value;if(DATA[curTK]){const pos=cq.selectionStart;document.getElementById('list').innerHTML=colHTML(DATA[curTK].d);wireCol();const nq=document.getElementById('colq');if(nq){nq.focus();try{nq.setSelectionRange(pos,pos)}catch(e){}}}};
+  return `<div class="colh"><span>Мои фильмы · ${d.items.length} · <span class="tn">${gbs(d.total_gb)}</span></span></div>`+filt+`<div id="colitems">${colListHTML(d)}</div>`}
+function wireCol(){const cq=document.getElementById('colq');if(cq)cq.oninput=e=>{COLQ=e.target.value;const ci=document.getElementById('colitems');if(ci&&DATA[curTK])ci.innerHTML=colListHTML(DATA[curTK].d)};
   const hc=document.getElementById('hidcnt');if(hc)refreshHidden(HID_OPEN)}
 async function refreshHidden(loadList){const hc=document.getElementById('hidcnt'),hl=document.getElementById('hidlist'),tg=document.getElementById('hidtog');if(!hc)return;
-  try{const n=(await (await fetch('/api/hidden_count')).json()).n;hc.textContent=n?('Скрыто: '+n):'Скрытых позиций нет';if(tg)tg.style.display=n?'':'none';
-    if(loadList&&n&&hl){const rows=await (await fetch('/api/hidden')).json();
+  try{const n=(await (await fetch('/api/hidden_count')).json()).n;hc.textContent=n?('Скрыто: '+n):'Скрытых позиций нет';
+    if(!n){HID_OPEN=false;if(hl){hl.classList.remove('on');hl.innerHTML=''}if(tg){tg.style.display='none';tg.textContent='Показать'}return}
+    if(tg){tg.style.display='';tg.textContent=HID_OPEN?'Скрыть':'Показать'}
+    if(loadList&&hl){const rows=await (await fetch('/api/hidden')).json();
       const un=rows.filter(x=>(x.film&&x.film.key)||(x.release&&x.release.hash));
       const allBtn=`<button class="btn" id="unhidall" style="width:100%;margin-top:8px;padding:9px;font-size:13px;color:var(--acc)">Вернуть все (${n})</button>`;
       hl.innerHTML=(un.slice(-40).reverse().map(x=>{const nm=(x.film&&x.film.name)||(x.release&&x.release.title)||'Позиция';
         const fk=(x.film&&x.film.key)||'',hx=(x.release&&x.release.hash)||'';
         return `<div class="hrow"><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(nm)}</span><button class="btn" data-unhide-fk="${esc(fk)}" data-unhide-hx="${esc(hx)}">Вернуть</button></div>`}).join(''))+allBtn;
       const ab=document.getElementById('unhidall');if(ab)ab.onclick=async()=>{const ok=await askDlg('Вернуть всё скрытое?','Отменить возврат всех '+n+' позиций нельзя.',[{label:'Вернуть все',val:'yes',cls:'prim'}]);
-        if(ok!=='yes')return;await fetch('/api/unhide_all',{method:'POST',body:'{}'});toast('Скрытое возвращено');HID_OPEN=false;load()}}}catch(e){if(hc)hc.textContent='Не удалось загрузить'}}
+        if(ok!=='yes')return;try{const r=await fetch('/api/unhide_all',{method:'POST',body:'{}'});if(!r.ok)throw new Error(r.status);toast('Скрытое возвращено');HID_OPEN=false;load(true)}catch(err){toast('Не получилось: '+err.message)}}}}catch(e){if(hc)hc.textContent='Не удалось загрузить'}}
 function renderTopBars(s){const tb=document.getElementById('topbars');if(!tb)return;if(BR||!s){tb.innerHTML='';return}
   let h='';
   if(s.turbo)h+=`<div class="sbar turbo"><div class="si"><span class="stxt"><span class="dot a pulse"></span><span><b>Турборежим активен</b> · ${s.turbo.paused?('на паузе: '+s.turbo.paused):'максимальная скорость'}</span></span><button id="tbstoptop">Стоп</button></div></div>`;
   if(s.playing)h+=`<div class="sbar cine"><div class="si"><span class="stxt"><span class="dot g pulse"></span><span>Zidoo играет: ${esc(s.play_name||'фильм')} · перенос до ${s.play_copy_mb||12} МБ/с</span></span></div></div>`;
   if(s.moving)h+=`<div class="sbar"><div class="si"><span class="stxt"><span class="dot a pulse"></span><span>${esc(s.moving)}</span></span></div></div>`;
   tb.innerHTML=h;
-  const sb=document.getElementById('tbstoptop');if(sb)sb.onclick=async()=>{await fetch('/api/turbo',{method:'POST',body:JSON.stringify({stop:true})});toast('Турборежим выключен');load()}}
+  const sb=document.getElementById('tbstoptop');if(sb)sb.onclick=async()=>{try{const r=await fetch('/api/turbo',{method:'POST',body:JSON.stringify({stop:true})});if(!r.ok)throw new Error(r.status);toast('Турборежим выключен');load(true)}catch(err){toast('Ошибка: '+err.message)}}}
 let LOADING=0;
-async function load(){
+async function load(force){
   const L=document.getElementById('list');
-  if(LOADING&&Date.now()-LOADING<60000&&curTK===TK())return;
+  if(!force&&LOADING&&Date.now()-LOADING<60000&&curTK===TK())return;
   LOADING=Date.now();
   try{await load1(L)}finally{LOADING=0}}
 async function load1(L){
@@ -5964,7 +6039,7 @@ async function load1(L){
   const ac=new AbortController(),tmo=setTimeout(()=>ac.abort(),45000);
   try{const r=await fetch(COL()?'/api/collection':S.tab==='snd'?`/api/sound?level=${S.lvl}&sort=${S.srt}&kind=${S.kind}`:`/api/films?tab=${S.tab}&kind=${S.kind}`,{signal:ac.signal});
     const txt=await r.text();clearTimeout(tmo);if(curTK!==tk)return;
-    const open=L.querySelector('.pcard:not([hidden])')||L.querySelector('.extra.open');
+    const open=L.querySelector('.pcard:not([hidden]), .extra.open:not(#dldonelist)');
     if(!DATA[tk]||DATA[tk].t!==txt){if(DATA[tk]&&open){DATA[tk]={t:txt,d:JSON.parse(txt)};return status()}
       if(!first||DATA[tk])savePos();
       DATA[tk]={t:txt,d:JSON.parse(txt)};L.innerHTML=html(DATA[tk].d);wireCol();restorePos()}
@@ -5979,6 +6054,7 @@ async function status(){try{const s=await (await fetch('/api/status')).json();LA
   if(!BR&&sp&&s.ssd_free_gb!=null){sp.style.display='';sp.textContent='SSD '+gbs(s.ssd_free_gb);
     sp.className='pill tn '+(s.ssd_free_gb<200?'warn':'ok')}
   renderTopBars(s);
+  const sl=document.getElementById('ssdslot');if(sl)sl.innerHTML=ssdBlock();
   const dc=document.getElementById('dlcnt');if(dc&&s.dl_active!==undefined){dc.textContent=s.dl_active||'';dc.classList.toggle('warn',!!s.dl_err)}}catch(e){}}
 document.addEventListener('click',async e=>{
   const t=e.target;
@@ -5989,16 +6065,16 @@ document.addEventListener('click',async e=>{
   if(t.dataset.findalt){openSearch(t.dataset.findalt);return}
   if(t.dataset.share){const entry=CARD_IDX[t.dataset.share];if(entry)openShare(entry.f,entry.r);return}
   if(t.dataset.unhideFk!==undefined||t.dataset.unhideHx!==undefined){
-    t.disabled=true;try{await fetch('/api/unhide',{method:'POST',body:JSON.stringify({film_key:t.dataset.unhideFk||'',hash:t.dataset.unhideHx||''})});toast('Возвращено');refreshHidden(true)}catch(err){t.disabled=false;toast('Ошибка: '+err.message)}return}
+    t.disabled=true;try{const r=await fetch('/api/unhide',{method:'POST',body:JSON.stringify({film_key:t.dataset.unhideFk||'',hash:t.dataset.unhideHx||''})});if(!r.ok)throw new Error(r.status);toast('Возвращено');refreshHidden(true)}catch(err){t.disabled=false;toast('Ошибка: '+err.message)}return}
   if(t.dataset.turbo){const isOn=t.classList.contains('on'),h=t.dataset.turbo,isSer=t.dataset.serial==='1';
-    if(isOn){t.disabled=true;try{await fetch('/api/turbo',{method:'POST',body:JSON.stringify({stop:true})});toast('Турборежим выключен');load()}catch(err){t.disabled=false;toast('Ошибка: '+err.message)}return}
+    if(isOn){t.disabled=true;try{const r=await fetch('/api/turbo',{method:'POST',body:JSON.stringify({stop:true})});if(!r.ok)throw new Error(r.status);toast('Турборежим выключен');load(true)}catch(err){t.disabled=false;toast('Ошибка: '+err.message)}return}
     let mode='one';
     if(isSer){mode=await askDlg('⚡ Турборежим для сериала','Остальные загрузки временно встанут на паузу до завершения.',[{label:'Строго по 1 серии (быстрее смотреть)',val:'one',cls:'prim'},{label:'Весь сериал',val:'all'}]);if(!mode)return}
     t.disabled=true;
     const goTurbo=async(force)=>{const r=await fetch('/api/turbo',{method:'POST',body:JSON.stringify({hash:h,mode,force})});const d=await r.json();
       if(r.status===409&&d.confirm_zidoo){const ok=await askDlg('На Zidoo идёт фильм','Снятие лимита скорости может вызвать рывки при просмотре. Всё равно включить турбо?',[{label:'Всё равно включить',val:'yes',cls:'prim'}]);if(ok==='yes')return goTurbo(true);return false}
       if(!r.ok)throw new Error(d.error||r.status);return d};
-    try{const d=await goTurbo(false);if(d){toast('⚡ Турбо включён — после 100% всё вернётся само');load()}else t.disabled=false}
+    try{const d=await goTurbo(false);if(d){toast('⚡ Турбо включён — после 100% всё вернётся само');load(true)}else t.disabled=false}
     catch(err){t.disabled=false;toast('Не получилось: '+err.message)}return}
   const pb=t.closest&&t.closest('[data-person]');
   if(pb){e.preventDefault();openPerson(pb.dataset.person,pb.dataset.pname);return}
@@ -6032,34 +6108,34 @@ document.addEventListener('click',async e=>{
     t.disabled=true;t.textContent='Отправляю…';
     try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({hash:t.dataset.dl,replace:!!repl,col:t.dataset.col||''})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено во вкладку «Загрузки»');
-      const c=t.closest('.card');if(!t.closest('.pv'))setTimeout(()=>{if(S.tab==='dl')load();else if(c)c.remove()},1400)}
+      const c=t.closest('.card');if(!t.closest('.pv'))setTimeout(()=>{if(S.tab==='dl')load(true);else if(c)c.remove()},1400)}
     catch(err){t.disabled=false;t.textContent=repl?'Заменить':'Скачать';toast('Не получилось: '+err.message)}return}
   if(t.dataset.colf){COLF=t.dataset.colf;if(DATA[curTK]){document.getElementById('list').innerHTML=colHTML(DATA[curTK].d);wireCol()}return}
   if(t.dataset.cdel){const ok=await askDlg('Убрать в корзину?','«'+t.dataset.ct+'» · '+t.dataset.cg+' ГБ · '+t.dataset.cw+'\nЧерез 7 дней удалится навсегда. До этого можно вернуть.',[{label:'Убрать в корзину',val:'yes',cls:'danger'}]);if(ok!=='yes')return;
     t.disabled=true;t.textContent='Удаляю…';
     try{const r=await fetch('/api/col_delete',{method:'POST',body:JSON.stringify({id:t.dataset.cdel})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);const tid=d.id;
-      toast('Убрано в корзину',async()=>{await fetch('/api/col_restore',{method:'POST',body:JSON.stringify({id:tid})});toast('Восстановлено');load()});load()}
+      toast('Убрано в корзину',async()=>{try{const rr=await fetch('/api/col_restore',{method:'POST',body:JSON.stringify({id:tid})});if(!rr.ok)throw new Error(rr.status);toast('Восстановлено');load(true)}catch(err){toast('Не получилось вернуть: '+err.message)}});load(true)}
     catch(err){t.disabled=false;t.textContent='Удалить';toast('Не получилось: '+err.message)}return}
   if(t.dataset.cpair){const k=t.dataset.keep,w={new:'Старая уйдёт в «Корзину» на 30 дней.',old:'Новая уйдёт в «Корзину» на 30 дней.',both:'Обе копии останутся, ничего не удалится.'}[k];
     const lbl={new:'Оставить новую',old:'Оставить старую',both:'Оставить обе'}[k];
     const ok=await askDlg(lbl+'?',w,[{label:lbl,val:'yes',cls:'prim'}]);if(ok!=='yes')return;t.disabled=true;
     try{const r=await fetch('/api/col_pair',{method:'POST',body:JSON.stringify({pair:t.dataset.cpair,keep:k})});const d=await r.json();
-      if(!r.ok)throw new Error(d.error||r.status);toast(k==='both'?'Оставлены обе':'Готово, ненужная — в «Корзине»');load()}
+      if(!r.ok)throw new Error(d.error||r.status);toast(k==='both'?'Оставлены обе':'Готово, ненужная — в «Корзине»');load(true)}
     catch(err){t.disabled=false;toast('Не получилось: '+err.message)}return}
   if(t.dataset.cpall){const ok=await askDlg('Очистить всю корзину?','Удалятся '+t.dataset.cn+' поз. · освободится '+t.dataset.cg+' навсегда.',[{label:'Очистить ('+t.dataset.cg+')',val:'yes',cls:'danger'}]);if(ok!=='yes')return;
     t.disabled=true;t.textContent='Удаляю…';
     try{const r=await fetch('/api/col_purge_all',{method:'POST',body:'{}'});const d=await r.json();
-      if(!r.ok)throw new Error(d.error||r.status);toast('Удаляю навсегда — несколько минут');load()}
+      if(!r.ok)throw new Error(d.error||r.status);toast('Удаляю навсегда — несколько минут');load(true)}
     catch(err){t.disabled=false;t.textContent='Очистить всё';toast('Не получилось: '+err.message)}return}
   if(t.dataset.cpurge){const ok=await askDlg('Удалить навсегда?','«'+t.dataset.ct+'» · освободится '+t.dataset.cg+' ГБ ('+t.dataset.cw+').\nОтменить будет нельзя.',[{label:'Удалить навсегда',val:'yes',cls:'danger'}]);if(ok!=='yes')return;
     t.disabled=true;t.textContent='Удаляю…';
     try{const r=await fetch('/api/col_purge',{method:'POST',body:JSON.stringify({id:t.dataset.cpurge})});const d=await r.json();
-      if(!r.ok)throw new Error(d.error||r.status);toast('Удаляю навсегда');load()}
+      if(!r.ok)throw new Error(d.error||r.status);toast('Удаляю навсегда');load(true)}
     catch(err){t.disabled=false;t.textContent='Удалить';toast('Не получилось: '+err.message)}return}
   if(t.dataset.crest){t.disabled=true;t.textContent='Возвращаю…';
     try{const r=await fetch('/api/col_restore',{method:'POST',body:JSON.stringify({id:t.dataset.crest})});const d=await r.json();
-      if(!r.ok)throw new Error(d.error||r.status);toast('Фильм вернётся на место');load()}
+      if(!r.ok)throw new Error(d.error||r.status);toast('Фильм вернётся на место');load(true)}
     catch(err){t.disabled=false;t.textContent='Вернуть';toast('Не получилось: '+err.message)}return}
   if(t.dataset.cancel){const gb=+(t.dataset.cgb||0);
     const ch=await askDlg('Отменить загрузку?','«'+(t.dataset.cname||'')+'»'+(gb?(' · скачано '+gb+' ГБ'):'')+'.\nВаши фильмы в медиатеке не тронутся.',[
@@ -6078,7 +6154,7 @@ async function hide(body,el){document.getElementById('sheet').classList.remove('
   try{const r=await fetch('/api/hide',{method:'POST',body:JSON.stringify(body)});if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.error||r.status)}}
   catch(err){toast('Не получилось скрыть: '+err.message);return}
   if(el)el.remove();
-  toast('Скрыто',async()=>{await fetch('/api/unhide',{method:'POST',body:JSON.stringify({film_key:body.film?body.film.split('#')[0]:'',hash:body.hash||''})});toast('Возвращено');load()});
+  toast('Скрыто',async()=>{try{const rr=await fetch('/api/unhide',{method:'POST',body:JSON.stringify({film_key:body.film?body.film.split('#')[0]:'',hash:body.hash||''})});if(!rr.ok)throw new Error(rr.status);toast('Возвращено');load(true)}catch(err){toast('Не получилось вернуть: '+err.message)}});
   if(!row)return;
   if(body.film){row.remove();box.remove();return}
   try{const d=await (await fetch('/api/card?key='+encodeURIComponent(row.dataset.skey)+(row.dataset.full?'&full=1':''))).json();
@@ -6093,7 +6169,7 @@ document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
   if(document.getElementById('sheet').classList.contains('on')){document.getElementById('sheet').classList.remove('on');return}
   if(PV.length)history.back()});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!PV.length)load()});
-if(location.hash.startsWith('#f=')){const fk=decodeURIComponent(location.hash.slice(3));history.replaceState(null,'','/');setTimeout(()=>openFilm(fk,'Карточка','Витрина',true),200)}
+if(location.hash.startsWith('#f=')){try{const fk=decodeURIComponent(location.hash.slice(3)).split('#')[0];history.replaceState(null,'','/');if(fk)setTimeout(()=>openFilm(fk,'Карточка',BR?'Blackroom':'Витрина',true),200)}catch(e){history.replaceState(null,'','/')}}
 load();setInterval(status,20000);setInterval(()=>{if(S.tab==='dl'&&!COL()&&!document.hidden)load()},15000);
 </script></body></html>"""
 
@@ -6101,6 +6177,10 @@ load();setInterval(status,20000);setInterval(()=>{if(S.tab==='dl'&&!COL()&&!docu
 def on_stop(sig, frame):
     """Дополнение останавливают посреди копирования — раздачи с паузы снять сразу, не дожидаясь нового запуска."""
     log("Витрина останавливается (сигнал %s)" % sig)
+    try:
+        turbo_stop("остановка Витрины", run_ep=False)
+    except Exception as e:
+        log("турбо: остановить при остановке не вышло:", e)
     try:
         tr_resume()
     except Exception as e:
@@ -6113,27 +6193,30 @@ PAGE_BR = (PAGE.replace("const BR=0;", "const BR=1;", 1)
            .replace('content="Витрина">', 'content="Blackroom">', 1)
            .replace('<h1 id="htitle">Витрина</h1>', '<h1 id="htitle">Новинки</h1><span class="brpill">Blackroom</span>', 1)
            .replace('<button data-nav="dl"><i>⬇️</i><b id="dlcnt"></b>Загрузки</button><button data-nav="col"><i>🎞</i>Коллекция</button><button data-nav="trash"><i>🗑</i>Корзина</button>', "", 1)
+           .replace('<button class="chip" data-fc="new">Нет у меня</button>', '', 1)
            .replace('<meta charset="utf-8">', '<meta charset="utf-8">\n<meta name="robots" content="noindex,nofollow">', 1))
 MANIFEST_BR = json.dumps(dict(json.loads(MANIFEST), name="Витрина Blackroom", short_name="Blackroom"))
 
 
 def recalc_rusatmos_ranks():
-    """Разовый пересчёт rv/ra для раздач с RUSATMOS в дорожках (ранее не распознавался как Atmos)."""
-    if state_get("rusatmos_recalc_v1"):
+    """Разовый пересчёт rv/ra/score/why для раздач с RUSATMOS в дорожках (ранее не распознавался как Atmos)."""
+    if state_get("rusatmos_recalc_v2"):
         return
     n = 0
     with LOCK, db() as c:
-        rows = c.execute("SELECT hash, film_key, title, voices, quality, videotype, size, ffprobe, rv, ra FROM releases WHERE lower(ffprobe) LIKE '%rusatmos%' OR lower(ffprobe) LIKE '%rus atmos%'").fetchall()
+        rows = c.execute("SELECT hash, film_key, title, voices, quality, videotype, size, ffprobe, rv, ra, score, why FROM releases WHERE lower(ffprobe) LIKE '%rusatmos%' OR lower(ffprobe) LIKE '%rus atmos%'").fetchall()
         for r in rows:
             t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"),
                  "quality": r["quality"], "videotype": r["videotype"], "size": r["size"],
                  "concert": r["film_key"] in CONCERT_KEYS}
             fl = classify(t, json.loads(r["ffprobe"] or "[]"))
             v, a = rank_tf(t, fl)
-            if v != (r["rv"] or 0) or a != (r["ra"] or 0):
-                c.execute("UPDATE releases SET rv=?, ra=? WHERE hash=?", (v, a, r["hash"]))
+            sc, why = release_score(t, fl)
+            why_j = json.dumps(why, ensure_ascii=False)
+            if v != (r["rv"] or 0) or a != (r["ra"] or 0) or sc != (r["score"] or 0) or why_j != (r["why"] or "[]"):
+                c.execute("UPDATE releases SET rv=?, ra=?, score=?, why=? WHERE hash=?", (v, a, sc, why_j, r["hash"]))
                 n += 1
-        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('rusatmos_recalc_v1','1')")
+        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('rusatmos_recalc_v2','1')")
     if n:
         log("пересчёт RUSATMOS: обновлено %d раздач" % n)
 
