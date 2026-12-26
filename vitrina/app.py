@@ -5617,11 +5617,32 @@ class H(BaseHTTPRequestHandler):
         if dt > 1.5 and not self.path.startswith("/poster/"):
             log("медленно: %s — %.1f с, %d КБ" % (self.path.split("?")[0], dt, len(body) // 1024))
 
+    TR_STATIC = {}
+    TR_STATIC_TTL = 86400
+
+    @staticmethod
+    def _tr_is_static(method, path):
+        return method == "GET" and path.startswith("/transmission/web/")
+
     def tr_proxy(self, method, body=None):
         """Веб-страница Transmission через Витрину: логин подставляет Витрина (пароль вводить не нужно).
-        Доступна там же, где Витрина: дома и через WireGuard; наружу ничего не открывается."""
+        Статика /transmission/web/* кэшируется в памяти (24 ч) + Cache-Control, чтобы занятый transmissiond
+        не тормозил открытие окна; /transmission/rpc всегда идёт вживую."""
+        is_static = self._tr_is_static(method, self.path)
+        if is_static:
+            hit = self.TR_STATIC.get(self.path)
+            if hit and time.time() - hit[0] < self.TR_STATIC_TTL:
+                _, code, ctype, data = hit
+                self.send_response(code)
+                if ctype:
+                    self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "public, max-age=%d" % self.TR_STATIC_TTL)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
         base = OPT["transmission_url"].split("/transmission/")[0]
-        hdr = {h: self.headers.get(h) for h in ("X-Transmission-Session-Id", "Content-Type", "Accept") if self.headers.get(h)}
+        hdr = {h: self.headers.get(h) for h in ("X-Transmission-Session-Id", "Content-Type", "Accept", "If-Modified-Since") if self.headers.get(h)}
         if OPT["transmission_password"]:
             hdr["Authorization"] = "Basic " + base64.b64encode(
                 ("%s:%s" % (OPT["transmission_user"], OPT["transmission_password"])).encode()).decode()
@@ -5635,18 +5656,22 @@ class H(BaseHTTPRequestHandler):
                 pass
         req = urllib.request.Request(base + self.path, data=body, headers=hdr, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=45 if is_static else 30) as r:
                 code, data, rh = r.status, r.read(), r.headers
         except urllib.error.HTTPError as e:
             code, data, rh = e.code, e.read(), e.headers
         except Exception as e:
             code, data, rh = 502, ("Transmission не отвечает: %s" % e).encode(), {"Content-Type": "text/plain; charset=utf-8"}
-        if code == 200 and "text/html" in (rh.get("Content-Type") or "") and b"</body>" in data:
+        ctype = rh.get("Content-Type") or ""
+        if code == 200 and "text/html" in ctype and b"</body>" in data:
             data = data.replace(b"</body>", TR_BACK.encode() + b"</body>", 1)
+        if is_static and code == 200 and len(data) <= 2 * 1024 * 1024 and len(self.TR_STATIC) < 100:
+            self.TR_STATIC[self.path] = (time.time(), code, ctype, data)
         self.send_response(code)
         for h in ("Content-Type", "X-Transmission-Session-Id", "Last-Modified"):
             if rh.get(h):
                 self.send_header(h, rh.get(h))
+        self.send_header("Cache-Control", ("public, max-age=%d" % self.TR_STATIC_TTL) if (is_static and code == 200) else "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

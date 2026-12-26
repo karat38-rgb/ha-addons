@@ -389,6 +389,15 @@ def run_all():
     check("21a. LIB_SKIP_DIR_RE skips Demo NEW", bool(app.LIB_SKIP_DIR_RE.search("Demo NEW")))
     check("21b. LIB_SKIP_DIR_RE keeps normal movie folder", not app.LIB_SKIP_DIR_RE.search("Железный человек (2008) 4K DV Remux"))
 
+    # 22. Кэш статики Transmission: кэшируется только GET /transmission/web/*, никогда /transmission/rpc
+    check("22a. tr_proxy caches GET /transmission/web/ assets",
+          app.H._tr_is_static("GET", "/transmission/web/") is True
+          and app.H._tr_is_static("GET", "/transmission/web/javascript/transmission.js") is True)
+    check("22b. tr_proxy never caches /transmission/rpc or POST",
+          app.H._tr_is_static("GET", "/transmission/rpc") is False
+          and app.H._tr_is_static("POST", "/transmission/rpc") is False
+          and app.H._tr_is_static("POST", "/transmission/web/") is False)
+
     if failed:
         print(f"\nFAILED {len(failed)} check(s).")
         sys.exit(1)
