@@ -1203,7 +1203,7 @@ def release_view(r):
             elif now - added >= 120:
                 dl_flag = 0
     return {
-        **({"magnet": r["magnet"]} if BLACKROOM else {}),
+        "magnet": r["magnet"], "size_gb": round((r["size"] or 0) / 2**30, 1),
         "hash": r["hash"], "title": r["title"], "size": human_size(r["size"]),
         "trackers": json.loads(r["trackers"] or "[]"), "url": r["url"], "sid": r["sid"],
         "created": r["created"], "score": r["score"], "why": json.loads(r["why"] or "[]"),
@@ -1393,16 +1393,15 @@ def release_label(r):
         return "%s, %s" % (vid, nm or "звук не указан")
     tr, kind = main_ru_track(fl["aud"], r["title"] or "")
     if tr:
-        v = {"дубляж": "dub", "многоголосый": "mvo"}.get(kind, "")
-        st = track_studio(tr["title"], v) if v else ""
+        vk = {"дубляж": "dub", "многоголосый": "mvo"}.get(kind, "")
+        st = track_studio(tr["title"], vk) if vk else ""
         b = track_build(tr["title"])
         kind = ("проф. многоголосый" if kind == "многоголосый" else kind) + (" " + st if st else "")
         b = " (%s)" % ("RusAtmos" if b == "RusAtmos" else "Custom Atmos") if b and audio_rank(tr) == 4 else \
             " (%s)" % b if b else ""
     snd = ("%s %s%s" % (kind, track_name(tr), b)).strip() if tr else \
         {4: "Atmos/DTS:X", 3: "без потерь", 2: "5.1", 1: "стерео", 0: "?"}[a]
-    return "%s%s%s, RUS %s" % ({3: "4K", 2: "1080p", 1: "720p"}.get(res_level(r["quality"] or 0), "SD"),
-                               " DV" if fl["dv"] else " HDR" if fl["hdr"] else "", " Remux" if fl["remux"] else "", snd)
+    return "%s, RUS %s" % (vid, snd)
 
 
 TR_CACHE = {"ts": 0, "data": None}
@@ -1575,13 +1574,125 @@ def auto_tune(now):
 def torrents_status_now():
     """Состояние торрентов в Transmission по хешу (запрос сейчас); None — Transmission не ответил."""
     try:
-        res = transmission("torrent-get", {"fields": ["hashString", "percentDone", "rateDownload", "eta", "status",
+        res = transmission("torrent-get", {"fields": ["id", "hashString", "percentDone", "rateDownload", "eta", "status",
                                                       "error", "errorString", "peersSendingToUs", "doneDate",
-                                                      "addedDate", "leftUntilDone"]})
+                                                      "addedDate", "leftUntilDone", "totalSize", "sizeWhenDone"]})
     except Exception as e:
         log("Transmission:", e)
         return None
     return {t["hashString"].lower(): t for t in (res.get("arguments") or {}).get("torrents") or []}
+
+
+# ---------------------------------------------------------------- Турборежим для одного фильма/сериала
+# Временно ставит остальные активные закачки на паузу (отдельно от space_paused/paused_ids),
+# даёт выбранному максимальный приоритет и снимает лимит скорости. Для сериала mode="one"
+# качает строго 1 ближайшую недокачанную серию (todo[:1]) с проверкой каждые 10 с.
+def turbo_get():
+    raw = state_get("turbo_state", "")
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw)
+        return d if isinstance(d, dict) and d.get("hash") else None
+    except Exception:
+        return None
+
+
+def turbo_stop(reason="выключен"):
+    st = turbo_get()
+    if not st:
+        return False
+    h = st["hash"]
+    paused = st.get("paused") or []
+    space_wait = set(json.loads(state_get("space_paused", "[]") or "[]"))
+    try:
+        res = transmission("torrent-get", {"fields": ["id", "hashString", "status"]})
+        by = {t["hashString"].lower(): t for t in (res.get("arguments") or {}).get("torrents") or []}
+        if h in by:
+            transmission("torrent-set", {"ids": [by[h]["id"]], "bandwidthPriority": 0})
+        resume_ids = [by[px]["id"] for px in paused if px in by and px not in space_wait and by[px]["status"] == 0]
+        if resume_ids:
+            transmission("torrent-start", {"ids": resume_ids})
+            TR_WATCH["ours"] -= set(resume_ids)
+        saved = st.get("tr_saved")
+        if saved and not state_get("tr_limit_saved", ""):
+            transmission("session-set", {
+                "speed-limit-down-enabled": bool(saved.get("en")),
+                "speed-limit-down": int(saved.get("down") or 30000),
+                "speed-limit-up-enabled": bool(saved.get("uen", True)),
+                "speed-limit-up": int(saved.get("up") or 3000),
+                "alt-speed-enabled": bool(saved.get("alt_en", False)),
+            })
+        elif state_get("tr_limit_saved", ""):
+            transmission("session-set", {
+                "speed-limit-down-enabled": True, "speed-limit-down": PLAY_TR_DOWN,
+                "speed-limit-up-enabled": True, "speed-limit-up": PLAY_TR_UP,
+                "alt-speed-enabled": False,
+            })
+    except Exception as e:
+        log("турбо: ошибка восстановления:", e)
+    state_set("turbo_state", "")
+    log("турборежим: остановлен для %s (%s)" % (h[:8], reason))
+    try:
+        if OPT["transmission_password"]:
+            episodes_tick()
+    except Exception:
+        pass
+    return True
+
+
+def turbo_start(h, mode="one", force=False):
+    h = (h or "").lower()
+    if not h:
+        raise ValueError("не указан торрент")
+    if PLAY.get("on") and not force:
+        return {"confirm_zidoo": True}
+    cur = turbo_get()
+    if cur and cur["hash"] != h:
+        turbo_stop("переключён на другую загрузку")
+    elif cur and cur["hash"] == h:
+        cur["mode"] = "one" if mode != "all" else "all"
+        cur["force"] = bool(force)
+        state_set("turbo_state", json.dumps(cur))
+        episodes_tick()
+        return {"ok": True, "active": True, "hash": h, "mode": cur["mode"]}
+    res = transmission("torrent-get", {"fields": ["id", "hashString", "status", "percentDone", "name"]})
+    ts = (res.get("arguments") or {}).get("torrents") or []
+    by = {t["hashString"].lower(): t for t in ts}
+    target = by.get(h)
+    if not target:
+        raise LookupError("раздача не найдена в Transmission")
+    if (target.get("percentDone") or 0) >= 1:
+        raise RuntimeError("уже скачано — турборежим не нужен")
+    other = [t for t in ts if t["hashString"].lower() != h and t["status"] in (3, 4)]
+    other_ids = [t["id"] for t in other]
+    other_hashes = [t["hashString"].lower() for t in other]
+    s = (transmission("session-get", {}).get("arguments") or {})
+    tr_saved = {
+        "en": bool(s.get("speed-limit-down-enabled")),
+        "down": int(s.get("speed-limit-down") or 30000),
+        "uen": bool(s.get("speed-limit-up-enabled", True)),
+        "up": int(s.get("speed-limit-up") or 3000),
+        "alt_en": bool(s.get("alt-speed-enabled")),
+    }
+    if other_ids:
+        transmission("torrent-stop", {"ids": other_ids})
+        TR_WATCH["ours"] |= set(other_ids)
+    transmission("queue-move-top", {"ids": [target["id"]]})
+    transmission("torrent-set", {"ids": [target["id"]], "bandwidthPriority": 1})
+    transmission("torrent-start", {"ids": [target["id"]]})
+    transmission("session-set", {"speed-limit-down-enabled": False, "alt-speed-enabled": False})
+    mode = "one" if mode != "all" else "all"
+    state_set("turbo_state", json.dumps({
+        "hash": h, "mode": mode, "force": bool(force), "paused": other_hashes,
+        "tr_saved": None if state_get("tr_limit_saved", "") else tr_saved, "ts": time.time(),
+    }))
+    log("турборежим: включён для «%s» (%s), на паузе других: %d" % (target["name"][:40], mode, len(other_hashes)))
+    try:
+        episodes_tick()
+    except Exception:
+        pass
+    return {"ok": True, "active": True, "hash": h, "mode": mode, "paused": len(other_hashes)}
 
 
 # ---------------------------------------------------------------- серии по порядку
@@ -1594,15 +1705,27 @@ def natural_key(name):
 
 
 def episodes_tick():
-    """Сериалы из Витрины качаем по сериям: нужны только 2 ближайшие недокачанные, остальные ждут.
-    Первая из них — с высоким приоритетом. Когда всё готово, включаем все файлы обратно."""
+    """Сериалы из Витрины качаем по сериям: обычно 2 ближайшие недокачанные (первая с высоким приоритетом),
+    а в турборежиме (mode='one') — строго 1 ближайшая, чтобы 100% канала ушло в неё."""
     with db() as c:
         hashes = {r["hash"] for r in c.execute(
             "SELECT hash FROM releases WHERE downloaded=1 AND seasons IS NOT NULL AND seasons NOT IN ('', '[]')")}
+    turbo = turbo_get()
     if not hashes:
+        if turbo:
+            ts_ = torrents_status_now()
+            tt = ts_.get(turbo["hash"]) if ts_ else None
+            if tt and (tt.get("percentDone") or 0) >= 1:
+                turbo_stop("готово 100%")
         return
-    res = transmission("torrent-get", {"fields": ["id", "hashString", "files", "fileStats"]})
-    for t in (res.get("arguments") or {}).get("torrents") or []:
+    res = transmission("torrent-get", {"fields": ["id", "hashString", "files", "fileStats", "percentDone"]})
+    ts_list = (res.get("arguments") or {}).get("torrents") or []
+    if turbo:
+        tt = next((x for x in ts_list if x["hashString"].lower() == turbo["hash"]), None)
+        if not tt or (tt.get("percentDone") or 0) >= 1:
+            turbo_stop("готово 100%" if tt else "раздача пропала")
+            turbo = None
+    for t in ts_list:
         h = t["hashString"].lower()
         if h not in hashes or not t.get("files"):
             continue
@@ -1611,11 +1734,18 @@ def episodes_tick():
                      key=lambda i: natural_key(files[i]["name"]))
         if len(eps) < 2:
             continue
-        done = [i for i in eps if files[i]["bytesCompleted"] >= files[i]["length"]]
-        todo = [i for i in eps if i not in done]
-        window = set(todo[:2])
-        want = set(range(len(files))) - set(eps) | set(done) | window if todo else set(range(len(files)))
-        EPISODES[h] = {"ready": len(done), "total": len(eps), "active": bool(todo)}
+        done = [i for i, f in enumerate(files) if i in eps and f["bytesCompleted"] >= f["length"]]
+        done_set = set(done)
+        todo = [i for i in eps if i not in done_set]
+        strict_one = bool(turbo and turbo["hash"] == h and turbo.get("mode", "one") == "one")
+        window = set(todo[:1 if strict_one else 2])
+        want = set(range(len(files))) - set(eps) | done_set | window if todo else set(range(len(files)))
+        cur_pct = 0
+        if todo:
+            f0 = files[todo[0]]
+            cur_pct = int((f0["bytesCompleted"] or 0) * 100 / max(f0["length"] or 1, 1))
+        EPISODES[h] = {"ready": len(done), "total": len(eps), "active": bool(todo),
+                       "cur_pct": cur_pct, "strict": strict_one}
         cur = {i for i, st in enumerate(stats) if st.get("wanted")}
         args = {}
         if cur != want:
@@ -1623,13 +1753,18 @@ def episodes_tick():
             unwanted = sorted(set(range(len(files))) - want)
             if unwanted:
                 args["files-unwanted"] = unwanted
-        if todo and stats[todo[0]].get("priority") != 1:
-            args["priority-high"] = [todo[0]]
+        if todo:
+            if stats[todo[0]].get("priority") != 1:
+                args["priority-high"] = [todo[0]]
+            others = [i for i in window if i != todo[0] and stats[i].get("priority") != 0]
+            if others:
+                args["priority-normal"] = others
         if args:
             args["ids"] = [t["id"]]
             transmission("torrent-set", args)
-            log("серии по порядку: %s — готово %d из %d, качаю %s" % (
-                h[:8], len(done), len(eps), ", ".join(files[i]["name"].split("/")[-1] for i in sorted(window, key=lambda i: natural_key(files[i]["name"])))))
+            log("серии по порядку%s: %s — готово %d из %d, качаю %s" % (
+                " [турбо]" if strict_one else "", h[:8], len(done), len(eps),
+                ", ".join(files[i]["name"].split("/")[-1] for i in sorted(window, key=lambda i: natural_key(files[i]["name"])))))
 
 
 def episodes_worker():
@@ -1637,9 +1772,15 @@ def episodes_worker():
         try:
             if OPT["transmission_password"]:
                 episodes_tick()
+                tb = turbo_get()
+                if tb:
+                    ts_ = torrents_status_now()
+                    tt = ts_.get(tb["hash"]) if ts_ else None
+                    if tt and (tt.get("percentDone") or 0) >= 1:
+                        turbo_stop("готово 100%")
         except Exception as e:
             log("серии по порядку:", e)
-        time.sleep(60)
+        time.sleep(10 if turbo_get() else 60)
 
 
 # ---------------------------------------------------------------- замена копии в медиатеке
@@ -1838,9 +1979,9 @@ PAUSE_TR_DURING_COPY = False
 # Кнопка возврата на странице Transmission: Витрина на экране «Домой» айфона открыта без панели Safari,
 # своей кнопки «назад» там нет — без неё из Transmission в Витрину не вернуться.
 TR_BACK = ('<a href="/#dl" style="position:fixed;right:12px;bottom:calc(64px + env(safe-area-inset-bottom));'
-           'z-index:2147483647;background:#0a84ff;color:#fff;padding:11px 16px;border-radius:22px;'
-           'font:600 16px -apple-system,system-ui,sans-serif;text-decoration:none;'
-           'box-shadow:0 2px 10px rgba(0,0,0,.35)">‹ Витрина</a>')
+           'z-index:2147483647;background:#e8a33d;color:#1b1306;padding:11px 16px;border-radius:22px;'
+           'font:600 15px -apple-system,system-ui,sans-serif;text-decoration:none;'
+           'box-shadow:0 4px 14px rgba(0,0,0,.4)">‹ Витрина</a>')
 
 
 def tr_pause_all():
@@ -1897,8 +2038,8 @@ SPACE_RESERVE = 30 * 2**30
 def space_guard_tick():
     """Раз в минуту: если всё, что качается и ждёт в очереди, не влезет на роутер с запасом 30 ГБ, —
     последние в очереди ставим на паузу; когда место появится (утром часть унесут на ПК) — запускаем сами."""
-    if json.loads(state_get("paused_ids", "[]") or "[]"):
-        return                      # идёт перенос на ПК — всё и так на паузе
+    if json.loads(state_get("paused_ids", "[]") or "[]") or turbo_get():
+        return                      # идёт перенос на ПК или турборежим — очередь временно под их управлением
     res = transmission("torrent-get", {"fields": ["id", "hashString", "status", "leftUntilDone", "queuePosition",
                                                   "metadataPercentComplete", "downloadDir", "name"]})
     ts = (res.get("arguments") or {}).get("torrents") or []
@@ -1908,6 +2049,7 @@ def space_guard_tick():
     free = (transmission("free-space", {"path": mine[0]["downloadDir"]}).get("arguments") or {}).get("size-bytes")
     if free is None:
         return
+    STATUS["ssd_free_gb"] = round(free / 2**30, 1)
     paused = json.loads(state_get("space_paused", "[]") or "[]")
     with db() as c:
         sizes = {r["hash"]: r["size"] or 0 for r in c.execute("SELECT hash, size FROM releases WHERE downloaded=1")}
@@ -2829,7 +2971,7 @@ def zidoo_tick():
             c.executemany("UPDATE zidoo_moves SET tries=tries+1 WHERE id=?", [(m["id"],) for m in moves])
     with LOCK, db() as c:
         c.executemany("UPDATE zidoo_moves SET state='done' WHERE id=?", [(i,) for i in done])
-        # Zidoo так и не нашёл файл за 10 заходов — не мучаем
+        # Zidoo так и не нашёл файл за 4 захода — не мучаем
         c.execute("UPDATE zidoo_moves SET state='gave_up' WHERE state='new' AND tries>=4")
     # заход виден на экране — если ничего не поправили (Zidoo ещё не нашёл файл), не мельтешим каждые 20 минут
     ZD["next"] = 0 if done else time.time() + 6 * 3600
@@ -3419,12 +3561,12 @@ def col_best(lib, wait=False):
         hv, ha = x.get("v") or 0, x.get("a") or 0
         conc = any(fk in CONCERT_KEYS for fk in ks)
         # у концертов звук в раздаче часто не указан — тогда сравниваем только видео
-        release_rank = (lambda r: (r["rv"] or 0, (r["ra"] or ha) if conc else (r["ra"] or 0)))
+        rank_fn = (lambda r: (r["rv"] or 0, (r["ra"] or ha) if conc else (r["ra"] or 0)))
         # сначала — раздача лучше вашей и ни в чём не хуже; нет такой — лучше хоть в чём-то; иначе — лучшая вообще
-        up = [r for r in rs if release_rank(r)[0] >= hv and release_rank(r)[1] >= ha and release_rank(r) != (hv, ha)]
-        mix = [r for r in rs if release_rank(r)[0] > hv or release_rank(r)[1] > ha]
+        up = [r for r in rs if rank_fn(r)[0] >= hv and rank_fn(r)[1] >= ha and rank_fn(r) != (hv, ha)]
+        mix = [r for r in rs if rank_fn(r)[0] > hv or rank_fn(r)[1] > ha]
         b = max(up or mix or rs, key=rel_key)
-        bv, ba = release_rank(b)
+        bv, ba = rank_fn(b)
         better = [w for w, ok in (("видео", bv > hv), ("звуку", ba > ha)) if ok]
         worse = [w for w, ok in (("видео", bv < hv), ("звуку", ba < ha)) if ok]
         short = re.sub(r", (?:RUS )?", " · ", release_label(b), count=1)
@@ -3491,7 +3633,6 @@ def col_card(cid):
     if dts:
         d["have_dl"] = "Дата скачивания — " + dsrc + (
             ". Лучшая раздача вышла уже после вашей загрузки" if (e.get("after")) else "")
-    sz = (x.get("gb") or 0) * 2**30
     hs = [v["hash"] for v in d["releases"]]
     with db() as c:
         sizes = {r["hash"]: r["size"] or 0 for r in c.execute(
@@ -3924,6 +4065,9 @@ def downloads_view():
     now = time.time()
     out = []
     space_wait = set(json.loads(state_get("space_paused", "[]") or "[]"))
+    turbo = turbo_get()
+    turbo_h = turbo["hash"] if turbo else ""
+    turbo_paused = set(turbo.get("paused") or []) if turbo else set()
     pc = {}
     for x in json.loads(state_get("library", "[]")):
         if x.get("pair"):
@@ -3934,17 +4078,40 @@ def downloads_view():
         if t is None and ts is not None and r["fhidden"]:
             continue            # фильм скрыт и удалён из Transmission по вашей просьбе — не ошибка
         added = r["downloaded_at"] or (t or {}).get("addedDate") or 0
+        dl_kind = "dl"
         if ts is None:
-            state, problem, done = "Transmission не отвечает", False, False
+            state, problem, done, dl_kind = "Transmission не отвечает", False, False, "err"
         elif t is None and now - added < 120:
-            state, problem, done = "Добавляю в Transmission…", False, False
+            state, problem, done, dl_kind = "Добавляю в Transmission…", False, False, "queue"
+        elif t is not None and r["hash"] == turbo_h and (t.get("percentDone") or 0) < 1:
+            state, problem, done = dl_state(t)
+            state = "⚡ Турбо · " + state
+            dl_kind = "turbo"
+        elif t is not None and t.get("status") == 0 and r["hash"] in turbo_paused:
+            state, problem, done, dl_kind = "Ждёт турборежима — продолжится сама", False, False, "pause"
         elif t is not None and t.get("status") == 0 and r["hash"] in space_wait:
-            state, problem, done = "Ждёт места на роутере — продолжится сама, когда готовое унесу на компьютер", False, False
+            state, problem, done, dl_kind = "Ждёт места на роутере — продолжится сама, когда готовое унесу на компьютер", False, False, "space"
         else:
             state, problem, done = dl_state(t)
+            if done:
+                dl_kind = "done"
+            elif problem or (t is not None and t.get("error") == 3):
+                dl_kind = "err"
+            elif t is not None and t.get("status") == 0:
+                dl_kind = "pause"
+            elif t is not None and t.get("status") in (1, 2, 3):
+                dl_kind = "queue"
         rs_ = replace_status(r["hash"], active_pairs, trash_active)
         if rs_ is not None:
             state, problem, done = rs_
+            if "утром после 8:00" in state or "жду" in state.lower():
+                dl_kind = "wait_move"
+            elif "переношу" in state.lower():
+                dl_kind = "moving"
+            elif done:
+                dl_kind = "done"
+            elif problem:
+                dl_kind = "err"
             with db() as c:
                 jj = c.execute("SELECT state, updated FROM replace_jobs WHERE hash=?", (r["hash"],)).fetchone()
             if jj and jj["state"] in ("done", "error") and now - (jj["updated"] or now) > 3 * 86400:
@@ -3963,9 +4130,18 @@ def downloads_view():
         v["tag"] = ""
         ss = json.loads(r["seasons"] or "[]")
         serial = r["fkind"] == "serial" or bool(ss)
+        ep_info = None
         if serial:
             tv = tvs.get((r["ftmdb"], ss[0])) if len(ss) == 1 and r["ftmdb"] else None
             v["episodes"] = episodes_label(json.loads(r["episodes"] or "null"), tv["episodes"] if tv else 0)
+            ep_raw = EPISODES.get(r["hash"])
+            if ep_raw:
+                ep_info = dict(ep_raw)
+        pct = 100 if done else int(((t or {}).get("percentDone") or 0) * 100)
+        tot_b = (t or {}).get("sizeWhenDone") or (t or {}).get("totalSize") or (r["size"] or 0)
+        left_b = (t or {}).get("leftUntilDone") if t is not None else tot_b
+        got_gb = round(max(0, tot_b - (left_b or 0)) / 2**30, 1) if tot_b else 0
+        tot_gb = round(tot_b / 2**30, 1) if tot_b else 0
         releases = [v]
         if problem:
             # другие раздачи того же фильма/сезона — можно взять вместо этой
@@ -3981,14 +4157,21 @@ def downloads_view():
                 releases.append(av)
         out.append({
             "key": r["film_key"], "name": r["fname"], "orig": r["forig"], "year": r["fyear"],
+            "kind": "serial" if serial else "movie",
             "poster": ("/poster/w342" + r["fposter"]) if r["fposter"] else "", "rating": r["frating"],
             "directors": [], "why": [], "have": [], "overview": "",
             "season": season_label(ss) if serial else "", "new_season": False,
             "dl": {"state": state, "problem": problem, "done": done, "hash": r["hash"],
-                   "cancel": not done and not (rs_ is not None and rs_[0].startswith("Скачано"))}, "added": added, "trailer": r["ftrailer"] or "",
+                   "kind": dl_kind, "pct": pct, "got_gb": got_gb, "tot_gb": tot_gb,
+                   "turbo": r["hash"] == turbo_h,
+                   "turbo_mode": turbo.get("mode", "one") if r["hash"] == turbo_h else "",
+                   "can_turbo": not done and t is not None and (t.get("percentDone") or 0) < 1,
+                   "serial": serial, "ep": ep_info,
+                   "cancel": not done and not (rs_ is not None and rs_[0].startswith("Скачано"))},
+            "added": added, "trailer": r["ftrailer"] or "",
             "releases": releases,
         })
-    out.sort(key=lambda x: -x["added"])
+    out.sort(key=lambda x: (0 if x["dl"]["turbo"] else 1, -x["added"]))
     return out
 
 
@@ -4900,15 +5083,29 @@ class H(BaseHTTPRequestHandler):
                 with db() as c:
                     n = c.execute("SELECT COUNT(*) n FROM releases").fetchone()["n"]
                     nf = c.execute("SELECT COUNT(*) n FROM films").fetchone()["n"]
+                    tr_rows = c.execute("SELECT item FROM trash WHERE state IN ('pending','trash','restore','error')").fetchall()
+                trash_gb = round(sum((json.loads(r["item"] or "{}").get("gb") or 0) for r in tr_rows), 1)
                 st = dict(STATUS)
                 mv_h = st.get("mv_hash")
                 rinfo = REPLACE.get(mv_h) if mv_h else None
                 if rinfo is not None:
                     st["moving"] += " · %d%%" % rinfo["pct"]
+                    st["moving_pct"] = rinfo["pct"]
                 ts_ = torrents_status() or {}
-                act = sum(1 for t in (ts_.values() if isinstance(ts_, dict) else ts_)
-                          if isinstance(t, dict) and (t.get("percentDone") or 0) < 1)
-                return self.send(200, dict(st, releases=n, films=nf, tmdb=bool(OPT["tmdb_api_key"]), dl_active=act))
+                vals = [t for t in (ts_.values() if isinstance(ts_, dict) else ts_) if isinstance(t, dict)]
+                act = sum(1 for t in vals if (t.get("percentDone") or 0) < 1)
+                err_n = sum(1 for t in vals if (t.get("percentDone") or 0) < 1 and (
+                    t.get("error") == 3 or (not t.get("peersSendingToUs") and (t.get("rateDownload") or 0) < 10000 and time.time() - (t.get("addedDate") or time.time()) > 3600)))
+                tb = turbo_get()
+                play_on = bool(PLAY.get("on"))
+                play_name = (PLAY.get("path") or "").replace("\\", "/").rsplit("/", 1)[-1][:50] if play_on else ""
+                return self.send(200, dict(st, releases=n, films=nf, tmdb=bool(OPT["tmdb_api_key"]),
+                                           dl_active=act, dl_err=err_n, trash_gb=trash_gb, trash_n=len(tr_rows),
+                                           ssd_free_gb=STATUS.get("ssd_free_gb"), ssd_total_gb=1800,
+                                           playing=play_on, play_name=play_name,
+                                           play_copy_mb=round(pc_rate() / 1e6) if play_on else 50,
+                                           turbo=({"hash": tb["hash"], "mode": tb.get("mode", "one"),
+                                                   "paused": len(tb.get("paused") or [])} if tb else None)))
             if u.path.startswith("/poster/"):
                 data = poster(u.path)
                 if data is None:
@@ -4965,7 +5162,7 @@ class H(BaseHTTPRequestHandler):
                         f = c.execute("SELECT * FROM films WHERE key=?", (rr["film_key"],)).fetchone()
                     olds = owned(f, library()) if f else []
                     if body.get("col"):     # из «Коллекции»: заменяем именно эту копию
-                        olds = [y for y in library() if col_key(y) == body["col"]] or olds
+                        olds = [y for y in json.loads(state_get("library", "[]")) if col_key(y) == body["col"]] or olds
                     if not olds:
                         return self.send(400, {"error": "не нашёл вашу копию этого фильма"})
                     if any(o.get("loc") not in LOCS or not o.get("path") for o in olds):
@@ -5020,9 +5217,10 @@ class H(BaseHTTPRequestHandler):
                 except LookupError as e:
                     return self.send(404, {"error": str(e)})
             if u.path == "/api/cancel":
-                # отменить загрузку: раздачу из Transmission вместе со скачанным, задачу замены — долой.
+                # отменить загрузку: раздачу из Transmission (с удалением файлов или только из очереди), задачу замены — долой.
                 # Ваша старая копия (медиатека) не трогается: она в другом месте и в Transmission её нет.
                 h = (body.get("hash") or "").lower()
+                keep_files = bool(body.get("keep_files"))
                 with db() as c:
                     rr = c.execute("SELECT hash FROM releases WHERE hash=?", (h,)).fetchone()
                     jj = c.execute("SELECT state FROM replace_jobs WHERE hash=?", (h,)).fetchone()
@@ -5034,19 +5232,49 @@ class H(BaseHTTPRequestHandler):
                 if ts is None:
                     return self.send(502, {"error": "Transmission недоступен — попробуйте позже"})
                 t = ts.get(h)
-                if t and (t.get("percentDone") or 0) >= 1:
+                if t and (t.get("percentDone") or 0) >= 1 and not keep_files:
                     return self.send(409, {"error": "уже скачано — отмена удалила бы готовый фильм"})
+                tb = turbo_get()
+                if tb and tb["hash"] == h:
+                    turbo_stop("загрузка отменена")
                 if t:
-                    res = transmission("torrent-remove", {"ids": [h], "delete-local-data": True})
+                    res = transmission("torrent-remove", {"ids": [h], "delete-local-data": not keep_files})
                     if res.get("result") != "success":
                         return self.send(502, {"error": res.get("result") or "не удалось удалить раздачу в Transmission"})
                 with LOCK, db() as c:
                     c.execute("UPDATE releases SET downloaded=0, downloaded_at=NULL WHERE hash=?", (h,))
                     c.execute("DELETE FROM replace_jobs WHERE hash=?", (h,))
-                    c.execute("DELETE FROM state WHERE key=?", ("copied:" + h,))
+                    c.execute("DELETE FROM state WHERE k=?", ("copied:" + h,))
                 EPISODES.pop(h, None)
-                log("загрузка отменена:", h[:10], "(была в Transmission)" if t else "(в Transmission не было)")
+                log("загрузка отменена:", h[:10], "(файлы оставлены)" if keep_files else "(была в Transmission)" if t else "(в Transmission не было)")
                 return self.send(200, {"ok": True})
+            if u.path == "/api/turbo":
+                if body.get("stop"):
+                    turbo_stop("выключен вручную")
+                    return self.send(200, {"ok": True, "active": False})
+                try:
+                    out = turbo_start(body.get("hash") or "", body.get("mode") or "one", bool(body.get("force")))
+                    if out.get("confirm_zidoo"):
+                        return self.send(409, out)
+                    return self.send(200, out)
+                except LookupError as e:
+                    return self.send(404, {"error": str(e)})
+                except (ValueError, RuntimeError) as e:
+                    return self.send(400, {"error": str(e)})
+            if u.path == "/api/unhide":
+                fk = body.get("film_key") or ""
+                hx = (body.get("hash") or "").lower()
+                with LOCK, db() as c:
+                    n = 0
+                    if fk:
+                        n += c.execute("UPDATE films SET hidden=0 WHERE key=? AND hidden=1", (fk,)).rowcount
+                        n += c.execute("DELETE FROM hidden_seasons WHERE film_key=?", (fk,)).rowcount
+                    if hx:
+                        n += c.execute("UPDATE releases SET hidden=0 WHERE hash=? AND hidden=1", (hx,)).rowcount
+                    if n:
+                        c.execute("INSERT INTO hide_log(ts,what,film_key,hash) VALUES(?,?,?,?)",
+                                  (time.time(), "unhide item", fk or None, hx or None))
+                return self.send(200, {"ok": True, "n": n})
             if u.path == "/api/library":
                 items = [x for x in body.get("items", []) if isinstance(x, dict) and "v" in x and "a" in x]
                 with LIB_LOCK:
@@ -5102,218 +5330,343 @@ PAGE = r"""<!doctype html>
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Витрина</title>
 <style>
-:root{--bg:#121419;--card:#1b1e25;--line:#2a2e37;--text:#eef0f3;--muted:#9aa1ad;--acc:#e8a33d;--acc2:#2b2214;--ok:#4caf7a}
+:root{--bg:#121419;--card:#1b1e25;--surf:#222630;--line:#2a2e37;--text:#eef0f3;--muted:#9aa1ad;--acc:#e8a33d;--acc2:#2b2214;--ok:#4caf7a;--ok2:rgba(76,175,122,.14);--bad:#e06c6c;--bad2:rgba(224,108,108,.14);--rad:16px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif}
-header{position:sticky;top:0;z-index:5;background:rgba(18,20,25,.92);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
-  padding:calc(env(safe-area-inset-top) + 10px) 16px 10px;border-bottom:1px solid var(--line)}
-.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
-h1{font-size:22px;margin:0;letter-spacing:-.02em}
-#st{font-size:12px;color:var(--muted);text-align:right}
-.tr{display:flex;align-items:center;gap:10px}
-#sbtn{border:0;background:#22252d;color:var(--muted);width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;padding:0;flex:none}
+.tn{font-variant-numeric:tabular-nums}
+header{position:sticky;top:0;z-index:5;background:rgba(18,20,25,.9);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);
+  padding:calc(env(safe-area-inset-top) + 10px) 14px 10px;border-bottom:1px solid var(--line)}
+.hi,main,.ni,.pi,.plist{max-width:780px;margin:0 auto}
+.top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
+.hl{display:flex;align-items:center;gap:8px;min-width:0}
+h1{font-size:22px;margin:0;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.brpill{font-size:11px;font-weight:700;color:var(--acc);background:var(--acc2);border:1px solid rgba(232,163,61,.3);border-radius:7px;padding:2px 7px;flex:none}
+#st{font-size:12px;color:var(--muted);text-align:right;max-width:170px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tr{display:flex;align-items:center;gap:8px;flex:none}
+.pill{border:1px solid var(--line);background:var(--surf);color:var(--muted);border-radius:999px;padding:4px 9px;font:600 11.5px/1.2 inherit;white-space:nowrap;cursor:pointer}
+.pill.warn{border-color:rgba(232,163,61,.4);background:var(--acc2);color:var(--acc)}
+.pill.ok{border-color:rgba(76,175,122,.4);background:var(--ok2);color:var(--ok)}
+#sbtn{border:1px solid var(--line);background:var(--surf);color:var(--muted);width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;padding:0;flex:none;cursor:pointer}
+#sbtn:active{transform:scale(.94)}
 #sbtn svg,.sq svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:2.2;stroke-linecap:round}
-.sq{display:flex;align-items:center;gap:8px;background:#22252d;border-radius:12px;padding:0 12px;margin-top:6px;color:var(--muted)}
-.sq input{flex:1;min-width:0;border:0;background:none;color:var(--text);font:16px/1.2 inherit;padding:11px 0;outline:none}
+.sq{display:flex;align-items:center;gap:8px;background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:0 12px;margin-top:6px;color:var(--muted)}
+.sq input{flex:1;min-width:0;border:0;background:none;color:var(--text);font:15px/1.2 inherit;padding:10px 0;outline:none}
 .sq input::placeholder{color:#6f7682}
-.sq .clr{border:0;background:#3a3f4a;color:var(--text);width:20px;height:20px;border-radius:50%;font-size:12px;line-height:20px;padding:0;display:none}
+.sq .clr{border:0;background:#3a3f4a;color:var(--text);width:20px;height:20px;border-radius:50%;font-size:12px;line-height:20px;padding:0;display:none;cursor:pointer}
+.sq .jrwait{font-size:11.5px;color:var(--acc);display:none;align-items:center;gap:5px;white-space:nowrap}
+.sq .jrwait.on{display:flex}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}
+.dot.g{background:var(--ok)}.dot.a{background:var(--acc)}.dot.m{background:#6f7682}.dot.r{background:var(--bad)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.pulse{animation:pulse 1.2s ease-in-out infinite}
 .prow .hid{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:0 5px;margin-left:6px}
-.seg{display:flex;background:#22252d;border-radius:10px;padding:2px;gap:2px}
-.seg button{flex:1;border:0;background:none;color:var(--muted);font:600 14px/1 inherit;padding:9px 0;border-radius:8px;white-space:nowrap}
-#tabs button,#lvl button{font-size:13px}
-.seg button.on{background:#3a3f4a;color:var(--text)}
-.row{display:flex;gap:8px;margin-top:8px}
-.row .seg{flex:1}
+.seg{display:flex;background:var(--surf);border-radius:10px;padding:2px;gap:2px}
+.seg button{flex:1;border:0;background:none;color:var(--muted);font:600 13px/1 inherit;padding:8px 6px;border-radius:8px;white-space:nowrap;cursor:pointer;transition:background .15s,color .15s}
+.seg button.on{background:#343946;color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.3)}
+.row{display:flex;gap:8px;margin-top:8px;align-items:center;flex-wrap:wrap}
+.row .seg{flex:1;min-width:155px}
+.kseg{flex:none!important;min-width:0!important}
+.kseg button{padding:8px 9px;font-size:12.5px}
+.chips{display:flex;gap:6px;overflow-x:auto;margin-top:8px;padding-bottom:2px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:none;border:1px solid var(--line);background:var(--card);color:var(--muted);font:600 12px/1 inherit;padding:7px 11px;border-radius:999px;cursor:pointer;white-space:nowrap}
+.chip.on{background:var(--acc2);border-color:rgba(232,163,61,.5);color:var(--acc)}
+.sbar{background:rgba(26,34,48,.92);border-bottom:1px solid #2b3648;padding:7px 14px;font-size:12px}
+.sbar.cine{background:rgba(26,38,32,.92);border-bottom-color:rgba(76,175,122,.28)}
+.sbar.turbo{background:rgba(43,34,20,.95);border-bottom-color:rgba(232,163,61,.4)}
+.sbar .si{max-width:780px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.sbar .stxt{display:flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.sbar button{border:0;background:none;color:var(--acc);font:600 12px/1 inherit;cursor:pointer;padding:2px 4px;white-space:nowrap}
 main{padding:12px 12px calc(env(safe-area-inset-bottom) + 96px)}
-#bnav{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;justify-content:space-around;
-  background:rgba(18,20,25,.94);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-top:1px solid var(--line);
-  padding:6px 4px calc(env(safe-area-inset-bottom) + 6px)}
-#bnav button{flex:1;border:0;background:none;color:var(--muted);font:500 11px/1.2 inherit;padding:2px 0;position:relative}
-#bnav button i{display:block;font-style:normal;font-size:22px;line-height:28px;filter:grayscale(1);opacity:.7}
-#bnav button.on{color:#0a84ff}#bnav button.on i{filter:none;opacity:1}
-#dlcnt{position:absolute;top:0;left:calc(50% + 6px);background:#ff453a;color:#fff;border-radius:9px;font-size:10px;line-height:16px;min-width:16px;padding:0 4px}
+#bnav{position:fixed;left:0;right:0;bottom:0;z-index:6;background:rgba(18,20,25,.92);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);
+  border-top:1px solid var(--line);padding:6px 4px calc(env(safe-area-inset-bottom) + 6px)}
+.ni{display:flex;justify-content:space-around}
+#bnav button{flex:1;border:0;background:none;color:var(--muted);font:500 11px/1.2 inherit;padding:2px 0;position:relative;cursor:pointer;transition:color .15s}
+#bnav button i{display:block;font-style:normal;font-size:21px;line-height:27px;filter:grayscale(1);opacity:.65;transition:opacity .15s,filter .15s}
+#bnav button.on{color:var(--acc)}#bnav button.on i{filter:none;opacity:1}
+#dlcnt{position:absolute;top:0;left:calc(50% + 7px);background:var(--bad);color:#fff;border-radius:9px;font-size:10px;font-weight:700;line-height:16px;min-width:16px;padding:0 4px}
+#dlcnt.warn{background:var(--acc);color:#1b1306}
 #dlcnt:empty{display:none}
-#kbtn{flex:none;border:0;background:#22252d;color:var(--text);font:600 13px/1 inherit;padding:0 12px;border-radius:10px;white-space:nowrap}
-#st{max-width:190px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.empty{color:var(--muted);text-align:center;padding:48px 16px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;margin-bottom:14px;overflow:hidden}
+.empty{color:var(--muted);text-align:center;padding:42px 16px;font-size:14px}
+@keyframes sh{0%{background-position:-200% 0}100%{background-position:200% 0}}
+.skel-card{background:var(--card);border:1px solid var(--line);border-radius:var(--rad);padding:12px;margin-bottom:14px;display:flex;gap:12px}
+.sk{border-radius:8px;background:linear-gradient(90deg,#1f232c 25%,#2a303b 50%,#1f232c 75%);background-size:200% 100%;animation:sh 1.3s ease-in-out infinite}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--rad);margin-bottom:14px;overflow:hidden;box-shadow:0 6px 22px rgba(0,0,0,.22)}
+.card.is-dl{background:radial-gradient(circle at 12% 15%,rgba(232,163,61,.08),transparent 52%),var(--card)}
+.card.is-turbo{background:radial-gradient(circle at 10% 15%,rgba(232,163,61,.18),transparent 55%),var(--card);border-color:rgba(232,163,61,.55)}
 .head{display:flex;gap:12px;padding:12px}
-.trl{display:inline-block;margin:2px 4px 4px;padding:7px 12px;border-radius:10px;background:#22252d;color:inherit;text-decoration:none;font-weight:600;font-size:14px}
-.pst{width:96px;height:144px;border-radius:10px;object-fit:cover;background:#262a33;flex:none}
+.trl{display:inline-flex;align-items:center;gap:6px;margin:2px 4px 4px 0;padding:8px 13px;border-radius:10px;background:var(--surf);border:1px solid var(--line);color:var(--text);text-decoration:none;font-weight:600;font-size:13.5px}
+.ssdbox{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:11px 12px;margin:6px 0 12px}
+.ssdtop{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px}
+.ssdtop b{color:var(--text)}.ssdtop span{font-weight:600}
+.ssdbar{height:6px;border-radius:99px;background:#2a2e37;overflow:hidden;margin:8px 0 6px}
+.ssdbar i{display:block;height:100%;border-radius:99px;background:var(--ok);transition:width .3s}
+.ssdbar i.warn{background:var(--acc)}.ssdbar i.crit{background:var(--bad)}
+.ssdsub{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;font-size:11.5px;color:var(--muted)}
+.trhint{margin-top:8px;padding:8px 10px;border-radius:10px;background:var(--acc2);border:1px solid rgba(232,163,61,.3);display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--acc)}
+.trhint button{border:0;background:rgba(232,163,61,.18);color:var(--acc);border-radius:8px;padding:5px 9px;font:600 12px/1 inherit;cursor:pointer;white-space:nowrap}
+.pst{width:94px;height:141px;border-radius:10px;object-fit:cover;background:#262a33;flex:none;display:block;border:1px solid rgba(255,255,255,.06)}
+.pst.fb{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:8px;text-align:center;background:linear-gradient(150deg,#302721,#191c24 60%,#111319);color:var(--text);font-size:11.5px;font-weight:600;line-height:1.25}
+.pst.fb span{font-size:10.5px;color:var(--muted);font-weight:500;margin-top:4px}
 .meta{min-width:0;flex:1}
-.pw{position:relative;flex:none;display:block}
-.play{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:40px;height:40px;border-radius:50%;
-  background:rgba(0,0,0,.55);color:#fff;font-size:17px;display:flex;align-items:center;justify-content:center;padding-left:3px}
+.pw{position:relative;flex:none;display:block;border-radius:10px;overflow:hidden}
+.play{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:38px;height:38px;border-radius:50%;
+  background:rgba(0,0,0,.55);color:#fff;font-size:15px;display:flex;align-items:center;justify-content:center;padding-left:3px;border:1px solid rgba(255,255,255,.2)}
+.pprog{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(0,0,0,.55)}
+.pprog i{display:block;height:100%;background:var(--acc)}
+.pprog.done i{background:var(--ok)}.pprog.err i{background:var(--bad)}
 .name{font-weight:700;font-size:17px;line-height:1.25}
-.sub{color:var(--muted);font-size:13px;margin-top:2px}
-.why{margin-top:6px;font-size:12px;color:var(--acc)}
-.badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
-.b{font-size:11.5px;font-weight:600;padding:3px 7px;border-radius:6px;background:#2a2e37;color:#cfd3da}
+.sub{color:var(--muted);font-size:12.5px;margin-top:2px}
+.why{margin-top:5px;font-size:12px;color:var(--acc);font-weight:500}
+.badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
+.b{font-size:11.5px;font-weight:600;padding:3px 7px;border-radius:6px;background:#262a34;color:#d0d4dc}
 .b.accent{background:var(--acc2);color:var(--acc)}
 .rel{border-top:1px solid var(--line);padding:10px 12px}
-.rel .t{font-size:12.5px;color:var(--muted);word-break:break-word}
-.aud{margin:6px 0 2px;font-size:13px}
+.rel.dim{opacity:.62}
+.rel .t{font-size:12px;color:var(--muted);word-break:break-word;display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:4px}
+.aud{margin:6px 0 2px;font-size:12.5px}
 .aud div{display:flex;gap:6px;padding:1px 0}
-.aud .l{flex:none;width:26px;color:var(--muted);font-size:11px;font-weight:700;padding-top:2px}
+.aud .l{flex:none;width:28px;color:var(--muted);font-size:11px;font-weight:700;padding-top:2px}
 .aud .ru{color:var(--text)}
 .aud .other{color:var(--muted)}
 .aud b{font-weight:600}
-.btn.cancel{margin:6px 0 2px;color:#e66}
-.colh{font-weight:700;font-size:16px;margin:14px 4px 6px}
-.crow{display:flex;gap:10px;align-items:center;background:var(--card,#1b1d23);border-radius:12px;padding:8px;margin:0 0 8px}
-.crow img,.crow .np{width:46px;height:69px;border-radius:6px;object-fit:cover;flex:none;background:#2a2d35}
+.epgrid{display:flex;flex-wrap:wrap;gap:3px;margin:7px 0 4px}
+.epgrid i{width:18px;height:6px;border-radius:2px;background:#2a2e37;display:block}
+.epgrid i.ok{background:var(--ok)}.epgrid i.cur{background:var(--acc)}
+.dlrow{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px}
+.dlchip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:7px;font-size:11.5px;font-weight:700;background:var(--surf);color:var(--text)}
+.dlchip.dl,.dlchip.turbo,.dlchip.moving{background:var(--acc2);color:var(--acc)}
+.dlchip.done,.dlchip.wait_move{background:var(--ok2);color:var(--ok)}
+.dlchip.err{background:var(--bad2);color:var(--bad)}
+.dlchip.pause,.dlchip.space,.dlchip.queue{background:#262a34;color:#cfd3da}
+.dlbar{height:4px;border-radius:99px;background:#2a2e37;overflow:hidden;margin-top:7px}
+.dlbar i{display:block;height:100%;border-radius:99px;background:var(--acc)}
+.dlbar.done i{background:var(--ok)}.dlbar.err i{background:var(--bad)}.dlbar.pause i,.dlbar.space i{background:#6f7682}
+.dlacts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.dlacts .btn{padding:8px 11px;font-size:13px;flex:none;border-radius:9px}
+.btn.turbo{background:var(--acc2);color:var(--acc);border:1px solid rgba(232,163,61,.4)}
+.btn.turbo.on{background:var(--acc);color:#1b1306;border-color:transparent}
+.btn.cancel{color:var(--bad);background:var(--bad2)}
+.colh{font-weight:700;font-size:16px;margin:10px 2px 6px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.cfilt{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 10px}
+.cfilt input{flex:1;min-width:150px;border:1px solid var(--line);background:var(--surf);color:var(--text);border-radius:10px;padding:8px 11px;font:14px/1.2 inherit;outline:none}
+.cfilt input:focus{border-color:rgba(232,163,61,.55)}
+.crow{display:flex;gap:10px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:13px;padding:8px;margin:0 0 8px}
+.crow img,.crow .np{width:46px;height:69px;border-radius:7px;object-fit:cover;flex:none;background:#2a2d35}
 .crow .ct{flex:1;min-width:0;font-size:14px}
 .crow .ct .sub{font-size:12px}
-.crow.trash{opacity:.85}
+.crow.trash{opacity:.9}
 .crow[data-cid]{cursor:pointer}
-.hvaud{margin:6px 0 4px;padding:8px 10px;border-radius:10px;background:rgba(111,208,140,.07)}
-.hvaud .hvt{font-size:12px;font-weight:600;color:#8fd19e;margin-bottom:4px}.hvaud .hvs{font-size:11.5px;color:#8a909a;margin-top:4px}
-.cbadge{display:inline-block;margin-top:4px;font-size:12px;line-height:1.3;padding:2px 7px;border-radius:6px;background:#2a2d35;color:#9aa0aa}
-.cbadge.up{background:rgba(111,208,140,.15);color:#6fd08c}.cbadge.mix{background:rgba(232,163,61,.14);color:#e8a33d}
+.loc{display:inline-block;padding:1px 6px;border-radius:5px;font-size:11px;font-weight:600;background:#262a34;color:var(--text);margin-right:4px}
+.loc.pc{background:#1f2430;color:var(--muted)}
+.hvaud{margin:6px 0 4px;padding:8px 10px;border-radius:10px;background:var(--ok2)}
+.hvaud .hvt{font-size:12px;font-weight:600;color:var(--ok);margin-bottom:4px}.hvaud .hvs{font-size:11.5px;color:var(--muted);margin-top:4px}
+.cbadge{display:inline-block;margin-top:4px;font-size:11.5px;font-weight:600;line-height:1.3;padding:2px 7px;border-radius:6px;background:#262a34;color:var(--muted)}
+.cbadge.up{background:var(--ok2);color:var(--ok)}.cbadge.mix{background:var(--acc2);color:var(--acc)}
 .cbtns{display:flex;flex-direction:column;gap:6px;flex:none}
-.cpair{border:1px solid rgba(232,163,61,.45)}.cpair .pw{font-size:12px;color:#e8a33d;margin-top:4px}
-.pchoice{background:rgba(232,163,61,.08);border-radius:12px;padding:8px 10px;margin:-4px 0 10px;font-size:13px}
-.pchoice .pb{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}.pchoice .wait{color:#e8a33d;font-weight:600}
-.btn.del{color:#e66;flex:none}
+.cbtns .btn{padding:8px 12px;font-size:13px}
+.cpair{border-color:rgba(232,163,61,.5)}.cpair .pwtxt{font-size:12px;color:var(--acc);margin-top:3px;font-weight:600}
+.pchoice{background:rgba(232,163,61,.08);border:1px solid rgba(232,163,61,.25);border-radius:12px;padding:9px 11px;margin:0 0 8px;font-size:13px}
+.pchoice .pb{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}.pchoice .wait{color:var(--acc);font-weight:600}
+.btn.del{color:var(--bad);background:var(--bad2);flex:none;padding:9px 12px;font-size:13px}
+.hidbox{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:11px 12px;margin-top:14px}
+.hidbox .hh{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.hidlist{margin-top:8px;border-top:1px solid var(--line);padding-top:8px;display:none}
+.hidlist.on{display:block}
+.hrow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);font-size:13px}
+.hrow:last-child{border-bottom:0}
+.hrow .btn{flex:none;padding:6px 10px;font-size:12px}
 .aud .raw{color:var(--muted);font-size:11px}
-.vid{font-size:12px;color:var(--muted)}
-.acts{display:flex;gap:8px;margin-top:10px}
-.btn{flex:1;border:0;border-radius:11px;padding:12px 0;font:600 15px/1 inherit;color:#fff;background:#3a3f4a}
+.vid{font-size:12px;color:var(--muted);margin-top:2px}
+.acts{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
+.btn{flex:1;border:0;border-radius:11px;padding:11px 12px;font:600 14px/1 inherit;color:var(--text);background:#303542;cursor:pointer;white-space:nowrap;transition:transform .1s,opacity .15s}
+.btn:active{transform:scale(.97)}.btn:disabled{opacity:.55;cursor:default}
 .btn.dl{background:var(--acc);color:#1b1306}
-.btn.done{background:#1f3a2b;color:var(--ok)}
+.btn.done{background:var(--ok2);color:var(--ok)}
+.btn.danger{background:var(--bad);color:#1a0e0e}
+.btn.ico{flex:none;padding:11px 13px;background:var(--surf);border:1px solid var(--line)}
 .more{display:block;width:100%;border:0;border-top:1px solid var(--line);background:none;color:var(--acc);
-  font:600 14px/1 inherit;padding:12px}
+  font:600 13.5px/1 inherit;padding:11px;cursor:pointer}
 .extra{display:none}.extra.open{display:block}
 .ovw{font-size:13px;color:#c3c8d0;margin-top:6px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer}
-.season{font-weight:700;font-size:15px;color:var(--acc);margin-top:3px}
-.tag{font-size:12px;font-weight:700;color:var(--muted);margin-bottom:4px}
-.tag.best{color:#8fd19e}
-.eps{font-size:13px;color:var(--text);margin-bottom:4px}
-.dlst{font-size:14px;font-weight:700;margin-top:6px;color:var(--text)}
-.dlst.ok{color:var(--ok)}.dlst.bad{color:#e06c6c}
-.vs{font-size:13px;color:#8fd19e;margin-bottom:4px}
-.have{font-size:12px;color:#8fd19e;margin-top:6px}
+.season{font-weight:700;font-size:14.5px;color:var(--acc);margin-top:3px}
+.tag{font-size:12px;font-weight:700;color:var(--muted);margin-bottom:4px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.tag.best{color:var(--ok)}
+.eps{font-size:12.5px;color:var(--text);margin-bottom:4px}
+.dlst{font-size:13px;font-weight:600;margin-top:5px;color:var(--text)}
+.dlst.ok{color:var(--ok)}.dlst.bad{color:var(--bad)}
+.vs{font-size:12.5px;color:var(--ok);margin-bottom:4px;font-weight:500}
+.have{font-size:12px;color:var(--ok);margin-top:5px}
 .ovw.full{display:block;-webkit-line-clamp:unset;overflow:visible}
-.sheet{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-end;z-index:20}
+.sheet{position:fixed;inset:0;background:rgba(0,0,0,.58);display:none;align-items:flex-end;justify-content:center;z-index:25;padding:0}
 .sheet.on{display:flex}
-.sheet .box{width:100%;background:#1f232b;border-radius:16px 16px 0 0;padding:12px 12px calc(env(safe-area-inset-bottom) + 12px)}
-.sheet button{display:block;width:100%;margin:6px 0;padding:15px;border:0;border-radius:12px;background:#2d323c;color:var(--text);font:600 16px/1 inherit}
-.sheet .cancel{background:none;color:var(--muted)}
-#toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 80px);transform:translateX(-50%);
-  background:#2d323c;color:var(--text);padding:10px 16px;border-radius:12px;font-size:14px;opacity:0;transition:opacity .2s;z-index:30;max-width:90%}
-#toast.on{opacity:1}
+.sheet .box{width:100%;max-width:480px;background:#1f232b;border:1px solid #313746;border-radius:18px 18px 0 0;padding:14px 14px calc(env(safe-area-inset-bottom) + 14px);box-shadow:0 -8px 32px rgba(0,0,0,.45)}
+@media(min-width:640px){.sheet{align-items:center;padding:20px}.sheet .box{border-radius:18px;padding:16px}}
+.sheet .sttl{font-size:16px;font-weight:700;margin:0 0 6px}
+.sheet .ssub{font-size:13px;color:var(--muted);margin:0 0 12px;white-space:pre-line;line-height:1.45}
+.sheet .sprev{background:#151922;border:1px solid var(--line);border-radius:12px;padding:10px 12px;font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#dbe6f5;white-space:pre-wrap;word-break:break-word;margin-bottom:10px}
+.sheet button{display:block;width:100%;margin:7px 0 0;padding:13px 14px;border:0;border-radius:12px;background:#2d323c;color:var(--text);font:600 15px/1 inherit;cursor:pointer}
+.sheet button.prim{background:var(--acc);color:#1b1306}
+.sheet button.danger{background:var(--bad);color:#1a0e0e}
+.sheet button.cancel{background:none;color:var(--muted);padding:11px}
+#toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 82px);transform:translateX(-50%);
+  background:#282d38;border:1px solid #3a4150;color:var(--text);padding:10px 15px;border-radius:12px;font-size:13.5px;
+  opacity:0;pointer-events:none;transition:opacity .18s;z-index:35;max-width:92%;display:flex;align-items:center;gap:10px;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+#toast.on{opacity:1;pointer-events:auto}
+#toast button{border:0;background:none;color:var(--acc);font:700 13px/1 inherit;padding:2px 0 2px 10px;border-left:1px solid #3a4150;cursor:pointer;white-space:nowrap}
 a{color:inherit}
 .ppl{display:flex;gap:10px;overflow-x:auto;padding:0 12px 12px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
 .ppl::-webkit-scrollbar{display:none}
-.pp{flex:none;width:68px;border:0;background:none;color:var(--text);padding:0;text-align:center;font:inherit}
-.pp img,.pp .ini{width:56px;height:56px;border-radius:50%;object-fit:cover;background:#2a2e37;display:block;margin:0 auto 4px;pointer-events:none}
+.pp{flex:none;width:68px;border:0;background:none;color:var(--text);padding:0;text-align:center;font:inherit;cursor:pointer}
+.pp img,.pp .ini{width:54px;height:54px;border-radius:50%;object-fit:cover;background:#2a2e37;display:block;margin:0 auto 4px;pointer-events:none}
 .pp .ini{display:flex;align-items:center;justify-content:center;font-weight:700;color:var(--muted)}
 .pp .pn{font-size:11.5px;line-height:1.2;pointer-events:none}
 .pp .pr{font-size:10.5px;color:var(--muted);line-height:1.2;margin-top:2px;pointer-events:none;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
 .pv{position:fixed;inset:0;background:var(--bg);overflow-y:auto;-webkit-overflow-scrolling:touch;z-index:15}
-.pvh{position:sticky;top:0;z-index:2;background:rgba(18,20,25,.95);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+.pvh{position:sticky;top:0;z-index:2;background:rgba(18,20,25,.94);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);
   padding:calc(env(safe-area-inset-top) + 8px) 12px 10px;border-bottom:1px solid var(--line)}
 .nav{display:flex;justify-content:space-between;align-items:center}
-.nav button{border:0;background:none;color:var(--acc);font:600 16px/1 inherit;padding:8px 4px;max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
-.nav .x{font-size:22px;color:var(--muted);padding:4px 8px}
+.nav button{border:0;background:none;color:var(--acc);font:600 15.5px/1 inherit;padding:8px 4px;max-width:74%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;cursor:pointer}
+.nav .x{font-size:21px;color:var(--muted);padding:4px 8px}
 .who{display:flex;gap:12px;align-items:center;margin:6px 0 10px}
-.who img,.who .ini{width:64px;height:64px;border-radius:50%;object-fit:cover;background:#2a2e37;flex:none}
-.who .nm{font-size:20px;font-weight:700}.who .dp{color:var(--muted);font-size:13px}
+.who img,.who .ini{width:60px;height:60px;border-radius:50%;object-fit:cover;background:#2a2e37;flex:none}
+.who .nm{font-size:19px;font-weight:700}.who .dp{color:var(--muted);font-size:12.5px}
 .plist{padding:6px 12px calc(env(safe-area-inset-bottom) + 40px)}
-.prow{padding:10px 4px;border-bottom:1px solid var(--line);color:#6f7682}
+.prow{padding:10px 6px;border-bottom:1px solid var(--line);color:#6f7682;border-radius:8px}
 .prow.has{color:var(--text);cursor:pointer}
+.prow.has:hover{background:rgba(255,255,255,.03)}
 .prow .l1{display:flex;gap:8px;align-items:baseline}
-.prow .yr{flex:none;width:38px;font-size:13px;font-weight:700}
+.prow .yr{flex:none;width:40px;font-size:13px;font-weight:700}
 .prow .tt{flex:1;font-size:15px;font-weight:600}
 .prow .rt{flex:none;font-size:12.5px;color:var(--muted)}
-.prow .l2{margin-left:46px;font-size:12px;color:var(--muted)}
-.prow .rl{margin-left:46px;font-size:12.5px;color:var(--acc);margin-top:3px}
-.prow .hv{margin-left:46px;font-size:12px;color:#8fd19e;margin-top:2px}
-.prow .nt{margin-left:46px;font-size:12px;color:#e06c6c;margin-top:2px}
+.prow .l2{margin-left:48px;font-size:12px;color:var(--muted)}
+.prow .rl{margin-left:48px;font-size:12.5px;color:var(--acc);margin-top:3px}
+.prow .hv{margin-left:48px;font-size:12px;color:var(--ok);margin-top:2px}
+.prow .nt{margin-left:48px;font-size:12px;color:var(--bad);margin-top:2px}
 .pcard{margin:8px 0 4px}
 </style></head>
 <body>
-<header>
-  <div class="top"><h1>Витрина</h1><div class="tr"><div id="st"></div><button id="sbtn" aria-label="Поиск"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg></button></div></div>
+<header><div class="hi">
+  <div class="top"><div class="hl"><h1 id="htitle">Витрина</h1></div><div class="tr"><div id="st"></div><button id="ssdpill" class="pill tn" style="display:none"></button><button id="sbtn" aria-label="Поиск"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg></button></div></div>
   <div class="row" id="kindrow"><div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button></div>
     <div class="seg" id="srt" style="display:none"><button data-v="rating" class="on">★</button><button data-v="year">Год</button></div>
-    <button id="kbtn">Фильмы ▾</button></div>
+    <div class="seg kseg" id="kseg"><button data-k="movie" class="on">Фильмы</button><button data-k="serial">Сериалы</button><button data-k="concert">Концерты</button></div></div>
+  <div class="chips" id="fchips" style="display:none"><button class="chip on" data-fc="all">Все</button><button class="chip" data-fc="dv">4K DV/HDR</button><button class="chip" data-fc="atmos">Atmos</button><button class="chip" data-fc="new">Нет у меня</button><button class="chip" data-fc="top">★ 7.8+</button></div>
   <div class="row" id="sndrow" style="display:none"><div class="seg" id="lvl"><button data-v="4" class="on">Atmos HD / DTS:X</button><button data-v="a">Любой Atmos</button><button data-v="3">Без потерь+</button></div></div>
-</header>
-<main id="list"><div class="empty">Загрузка…</div></main>
-<nav id="bnav"><button data-nav="new" class="on"><i>✨</i>Новинки</button><button data-nav="snd"><i>🔊</i>Звук</button><button data-nav="dl"><i>⬇️</i><b id="dlcnt"></b>Загрузки</button><button data-nav="col"><i>🎞</i>Коллекция</button><button data-nav="trash"><i>🗑</i>Корзина</button></nav>
+</div></header>
+<div id="topbars"></div>
+<main id="list"><div class="skel-card"><div class="sk" style="width:94px;height:141px;flex:none"></div><div style="flex:1;padding-top:6px"><div class="sk" style="height:18px;width:72%;margin-bottom:10px"></div><div class="sk" style="height:12px;width:50%;margin-bottom:12px"></div><div class="sk" style="height:12px;width:92%;margin-bottom:6px"></div><div class="sk" style="height:12px;width:84%"></div></div></div></main>
+<nav id="bnav"><div class="ni"><button data-nav="new" class="on"><i>✨</i>Новинки</button><button data-nav="snd"><i>🔊</i>Звук</button><button data-nav="dl"><i>⬇️</i><b id="dlcnt"></b>Загрузки</button><button data-nav="col"><i>🎞</i>Коллекция</button><button data-nav="trash"><i>🗑</i>Корзина</button></div></nav>
 <div class="sheet" id="sheet"><div class="box">
   <button id="hideFilm">Скрыть фильм совсем</button>
   <button id="hideRel">Скрыть только эту раздачу</button>
   <button class="cancel" id="cancel">Отмена</button>
 </div></div>
+<div class="sheet" id="dlg"><div class="box" id="dlgBox"></div></div>
 <div id="toast"></div>
 <script>
 const BR=0;
-const S={tab:'week',kind:'movie',lvl:'4',srt:'rating',dl:'dl'};let pend=null;
+const BR_URL='https://blackroom-kino.duckdns.org';
+const S={tab:'week',kind:'movie',lvl:'4',srt:'rating',dl:'dl'};let pend=null,FC='all',COLF='all',COLQ='',LAST_ST=null,HID_OPEN=false;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-(()=>{if(BR)return;const h=document.querySelector('header h1');let tm;h.style.webkitUserSelect=h.style.userSelect='none';
-  const go=async()=>{const n=(await (await fetch('/api/hidden_count')).json()).n;
-    if(!n){toast('Скрытого нет');return}
-    if(!confirm('Вернуть всё скрытое ('+n+')? Отменить это нельзя.'))return;
-    await fetch('/api/unhide_all',{method:'POST',body:'{}'});toast('Скрытое возвращено');load()};
-  const st=e=>{clearTimeout(tm);tm=setTimeout(go,2000)},sp=()=>clearTimeout(tm);
-  h.addEventListener('touchstart',st,{passive:true});h.addEventListener('mousedown',st);
-  ['touchend','touchmove','touchcancel','mouseup','mouseleave'].forEach(x=>h.addEventListener(x,sp))})();
-function toast(t){const e=document.getElementById('toast');e.textContent=t;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2600)}
+function toast(t,undoFn,ms){const e=document.getElementById('toast');e.innerHTML='';const sp=document.createElement('span');sp.textContent=t;e.appendChild(sp);
+  if(undoFn){const b=document.createElement('button');b.textContent='Отменить';b.onclick=()=>{e.classList.remove('on');undoFn()};e.appendChild(b)}
+  e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),ms||(undoFn?5000:2600))}
+function closeDlg(){document.getElementById('dlg').classList.remove('on')}
+function openDlg(html,wire){const d=document.getElementById('dlg'),b=document.getElementById('dlgBox');b.innerHTML=html;d.classList.add('on');if(wire)wire(b)}
+document.getElementById('dlg').onclick=e=>{if(e.target.id==='dlg')closeDlg()};
+function askDlg(title,sub,buttons){return new Promise(res=>{
+  const btns=buttons.map((x,i)=>`<button data-db="${i}" class="${x.cls||''}">${esc(x.label)}</button>`).join('')+'<button class="cancel" data-db="-1">Отмена</button>';
+  openDlg(`<div class="sttl">${esc(title)}</div>${sub?`<div class="ssub">${esc(sub)}</div>`:''}${btns}`,box=>{
+    box.querySelectorAll('[data-db]').forEach(b=>b.onclick=()=>{closeDlg();const idx=+b.dataset.db;res(idx<0?null:buttons[idx].val)})})})}
 function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
 seg('tabs','tab');seg('lvl','lvl');seg('srt','srt');
-// нижнее меню: Новинки (Неделя/Месяц/Топ) · Звук · Загрузки · Коллекция · Корзина
+document.querySelectorAll('#kseg button').forEach(b=>b.onclick=()=>{S.kind=b.dataset.k;load()});
+document.querySelectorAll('#fchips button').forEach(b=>b.onclick=()=>{FC=b.dataset.fc;
+  document.querySelectorAll('#fchips button').forEach(x=>x.classList.toggle('on',x===b));
+  if(DATA[curTK]&&!COL()&&S.tab!=='snd'&&S.tab!=='dl'){document.getElementById('list').innerHTML=filmsHTML(DATA[curTK].d)}});
 let NEWTAB='week';
 const NAV=()=>S.tab==='snd'?'snd':S.tab==='dl'?(S.dl==='dl'?'dl':S.dl):'new';
 const TITLES={new:'Новинки',snd:'Звук',dl:'Загрузки',col:'Коллекция',trash:'Корзина'};
 function go(n){if(n==='new')S.tab=NEWTAB;else if(n==='snd')S.tab='snd';else{S.tab='dl';S.dl=n}
   document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x.dataset.v===S.tab));load()}
 document.querySelectorAll('#bnav button').forEach(b=>b.onclick=()=>{if(NAV()===b.dataset.nav){window.scrollTo({top:0,behavior:'smooth'});return}go(b.dataset.nav)});
-document.getElementById('kbtn').onclick=()=>{S.kind=S.kind==='movie'?'serial':'movie';load()};
 document.getElementById('st').onclick=e=>{const t=e.currentTarget.title;if(t)toast(t)};
-if(location.hash==='#dl'){S.tab='dl';S.dl='dl';history.replaceState(null,'','/')}
+document.getElementById('ssdpill').onclick=()=>{if(!BR)go('dl')};
+if(location.hash==='#dl'&&!BR){S.tab='dl';S.dl='dl';history.replaceState(null,'','/')}
 function ago(ts){const d=Math.floor((Date.now()/1000-ts)/86400);return d<=0?'сегодня':d==1?'вчера':d<60?d+' дн. назад':d<730?Math.round(d/30.4)+' мес. назад':Math.floor(d/365)+' г. назад'}
+function seedDot(n){const c=n>=25?'g':n>=5?'a':'m';return `<span class="dot ${c}"></span>`}
 function audio(a){if(!a.length)return '<div class="aud"><div class="other">дорожки ещё не известны</div></div>';
   return '<div class="aud">'+a.slice(0,7).map(x=>`<div class="${x.ru?'ru':'other'}"><span class="l">${esc((x.lang||'?').slice(0,3).toUpperCase())}</span><span>${esc(x.codec)} ${esc(x.ch)}${x.kbps?' · '+x.kbps+' кбит/с':''}${x.nice?' — <b>'+esc(x.nice)+'</b>':''}${x.title&&x.title!==x.nice?(x.nice?' <span class="raw">('+esc(x.title)+')</span>':' — '+esc(x.title)):''}</span></div>`).join('')+(a.length>7?`<div class="other"><span class="l"></span><span>ещё ${a.length-7}…</span></div>`:'')+'</div>'}
+const CARD_IDX={};
+function openShare(f,r){
+  const q=(r.badges||[]).map(b=>b[1]).join(' · ');
+  const brLink=BR_URL+'/#f='+encodeURIComponent(f.key);
+  const head='🎬 '+f.name+(f.year?' ('+f.year+')':'')+(f.rating?' · ★ '+f.rating.toFixed(1):'')+'\n'+[q,r.size].filter(Boolean).join(' · ');
+  const modes={
+    both:head+(r.url?'\n🔗 '+r.url:'')+(r.magnet?'\n🧲 '+r.magnet:''),
+    url:head+(r.url?'\n🔗 '+r.url:''),
+    br:'🎬 '+f.name+(f.year?' ('+f.year+')':'')+' в Blackroom\n'+brLink
+  };
+  let cur='both';
+  openDlg(`<div class="sttl">Поделиться фильмом</div>
+    <div class="seg" id="shseg" style="margin-bottom:10px">
+      <button data-sm="both" class="on">TG: всё</button>
+      <button data-sm="url">TG: ссылка</button>
+      <button data-sm="br">Blackroom</button>
+    </div>
+    <div class="sprev" id="shprev">${esc(modes.both)}</div>
+    <button class="prim" id="shtg">Отправить в Telegram</button>
+    <button id="shcp">Копировать текст</button>
+    <button class="cancel" id="shx">Закрыть</button>`,box=>{
+      const pv=box.querySelector('#shprev');
+      box.querySelectorAll('[data-sm]').forEach(b=>b.onclick=()=>{cur=b.dataset.sm;box.querySelectorAll('[data-sm]').forEach(x=>x.classList.toggle('on',x===b));pv.textContent=modes[cur]});
+      box.querySelector('#shtg').onclick=()=>{const txt=modes[cur];window.open('https://t.me/share/url?url='+encodeURIComponent(cur==='br'?brLink:(r.url||brLink))+'&text='+encodeURIComponent(txt),'_blank','noopener');closeDlg()};
+      box.querySelector('#shcp').onclick=async()=>{const ok=await copyText(modes[cur]);closeDlg();toast(ok?'Скопировано':'Не удалось скопировать')};
+      box.querySelector('#shx').onclick=closeDlg})}
 function rel(f,r){
   const v=r.video||{};const vid=[v.codec,v.avg_mbps?('~'+v.avg_mbps+' Мбит/с'):'',v.minutes?(v.minutes+' мин'):''].filter(Boolean).join(' · ');
-  return `<div class="rel">
-   ${r.tag?`<div class="tag ${r.tag.startsWith('Лучшая')?'best':''}">${esc(r.tag)}</div>`:''}
+  const dead=r.sid===0&&!(f.dl&&f.dl.done);
+  const rk=r.hash||'';CARD_IDX[rk]={f,r};
+  return `<div class="rel${dead?' dim':''}">
+   ${r.tag||dead?`<div class="tag ${r.tag&&r.tag.startsWith('Лучшая')?'best':''}"><span>${esc(r.tag||'')}</span>${dead?'<span style="color:var(--bad)">нет сидов</span>':''}</div>`:''}
    ${r.vs?`<div class="vs">${esc(r.vs)}</div>`:''}
    ${r.episodes?`<div class="eps">${esc(r.episodes)}</div>`:''}
-   <div class="badges">${r.badges.map(b=>`<span class="b ${b[0]}">${esc(b[1])}</span>`).join('')}<span class="b">${esc(r.size)}</span></div>
+   <div class="badges">${r.badges.map(b=>`<span class="b ${b[0]}">${esc(b[1])}</span>`).join('')}<span class="b tn">${esc(r.size)}</span></div>
    ${audio(r.audio)}
-   ${vid?`<div class="vid">${esc(vid)}</div>`:''}
-   <div class="t">${esc(r.trackers.join(', '))} · ${ago(r.created)} · сидов ${r.sid}</div>
+   ${vid?`<div class="vid tn">${esc(vid)}</div>`:''}
+   <div class="t tn">${seedDot(r.sid||0)} <span>${r.sid||0} сид · ${esc(r.trackers.join(', '))} · ${ago(r.created)}</span></div>
    <div class="acts">${BR?brActs(r):(r.vs==='Это ваша копия'?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${r.hash}" ${f.col?`data-col="${esc(f.col)}"`:''} ${r.vs&&f.have&&f.have.length?`data-repl="${esc(f.have.join('; '))}"`:''}>${r.downloaded?'В загрузках ✓':r.vs&&f.have&&f.have.length?'Заменить':'Скачать'}</button>`)+
-   `<button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button>`}</div></div>`}
+   `<button class="btn ico" data-share="${esc(rk)}" title="Поделиться" aria-label="Поделиться">↗</button>`+
+   (BR?'':`<button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button>`)}</div></div>`}
 function brActs(r){return `<button class="btn dl" data-mag="${esc(r.magnet||'')}">Ссылка</button>`+
-  (r.url?`<a class="btn" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" style="display:block;text-align:center;text-decoration:none">Открыть раздачу</a>`:'')}
+  (r.url?`<a class="btn" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" style="display:block;text-align:center;text-decoration:none">Открыть</a>`:'')}
 async function copyText(x){try{await navigator.clipboard.writeText(x);return true}catch(e){}
   const a=document.createElement('textarea');a.value=x;a.setAttribute('readonly','');a.style.cssText='position:fixed;top:0;left:0;opacity:0';
-  document.body.appendChild(a);a.focus();a.select();a.setSelectionRange(0,x.length);let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();return ok}
+  document.body.appendChild(a);a.focus();a.setSelectionRange(0,x.length);let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();return ok}
 function trailer(f){return f.trailer?'https://www.youtube.com/watch?v='+encodeURIComponent(f.trailer):
   'https://www.youtube.com/results?search_query='+encodeURIComponent([f.name,f.season||'',f.year||'','трейлер'].filter(Boolean).join(' '))}
-function phErr(img,ini,cls){
+function pstErr(img){
+  if(!img.dataset.retried){img.dataset.retried='1';setTimeout(()=>{img.src=img.src.split('?')[0]+'?_r=1'},900);return}
+  const d=document.createElement('div');d.className='pst fb';d.textContent=img.dataset.fbname||'';
+  if(img.dataset.fbyear){const sp=document.createElement('span');sp.textContent=img.dataset.fbyear;d.appendChild(sp)}img.replaceWith(d)}
+function phErr(img){
   if(!img.dataset.retried){img.dataset.retried='1';setTimeout(()=>{img.src=img.src.split('?')[0]+'?_r=1'},800);return}
-  const d=document.createElement('div');d.className='ini '+(cls||'');d.textContent=ini;img.replaceWith(d);
-}
+  const d=document.createElement('div');d.className='ini '+(img.dataset.cls||'');d.textContent=img.dataset.ini||'?';img.replaceWith(d)}
 const ph=(p,cls)=>{const ini=(p.name||'?').split(' ').map(w=>w[0]).slice(0,2).join('');
-  return p.photo?`<img class="${cls||''}" loading="lazy" src="/poster/w185${esc(p.photo)}" alt="" onerror="phErr(this,'${esc(ini)}','${esc(cls||'')}')">`:`<div class="ini ${cls||''}">${esc(ini)}</div>`};
+  return p.photo?`<img class="${cls||''}" loading="lazy" src="/poster/w185${esc(p.photo)}" alt="" data-ini="${esc(ini)}" data-cls="${esc(cls||'')}" onerror="phErr(this)">`:`<div class="ini ${cls||''}">${esc(ini)}</div>`};
 function people(ps){if(!ps||!ps.length)return '';
   return '<div class="ppl">'+ps.map(p=>`<button class="pp" data-person="${p.id}" data-pname="${esc(p.name)}">${ph(p)}<div class="pn">${esc(p.name)}</div><div class="pr">${esc(p.role)}</div></button>`).join('')+'</div>'}
-// ---- страницы людей: стопка поверх ленты, «Назад» — на шаг, «✕» — сразу в ленту
 const PV=[];let feedY=0;history.replaceState({pv:0},'');
 function pvTop(){return PV[PV.length-1]}
 async function openPerson(id,name){
   if(!PV.length){feedY=window.scrollY;document.body.style.overflow='hidden'}
   const back=PV.length?pvTop().name:'Витрина';
   const el=document.createElement('div');el.className='pv';el.style.zIndex=15+PV.length;
-  el.innerHTML=`<div class="pvh"><div class="nav"><button data-back>‹ ${esc(back)}</button><button class="x" data-close aria-label="Закрыть">✕</button></div>
+  el.innerHTML=`<div class="pvh"><div class="pi"><div class="nav"><button data-back>‹ ${esc(back)}</button><button class="x" data-close aria-label="Закрыть">✕</button></div>
     <div class="who"><div class="ini"></div><div><div class="nm">${esc(name)}</div><div class="dp">загружаю…</div></div></div>
-    <div class="seg pf"><button data-pf="all" class="on">Все фильмы</button><button data-pf="rel">С раздачами</button></div></div>
+    <div class="seg pf"><button data-pf="all" class="on">Все фильмы</button><button data-pf="rel">С раздачами</button></div></div></div>
     <div class="plist"><div class="empty">Загрузка…</div></div>`;
   document.body.appendChild(el);
   const L={id,name,el,rows:[],only:false};PV.push(L);history.pushState({pv:PV.length},'');
@@ -5322,45 +5675,47 @@ async function openPerson(id,name){
     el.querySelector('.who').innerHTML=`${ph(d)}<div><div class="nm">${esc(d.name)}</div><div class="dp">${esc(d.dept)}${d.dept?' · ':''}${d.rows.length} работ, с раздачами ${d.rows.filter(r=>r.card).length}</div></div>`;
     renderRows(L)}
   catch(e){el.querySelector('.plist').innerHTML='<div class="empty">Не получилось загрузить: '+esc(e.message)+'</div>'}}
-async function openFilm(id,title,back){
+async function openFilm(id,title,back,byKey){
   if(!PV.length){feedY=window.scrollY;document.body.style.overflow='hidden'}
   const el=document.createElement('div');el.className='pv';el.style.zIndex=15+PV.length;
-  el.innerHTML=`<div class="pvh"><div class="nav"><button data-back>‹ ${esc(PV.length?pvTop().name:back)}</button><button class="x" data-close aria-label="Закрыть">✕</button></div></div>
+  el.innerHTML=`<div class="pvh"><div class="pi"><div class="nav"><button data-back>‹ ${esc(PV.length?pvTop().name:back)}</button><button class="x" data-close aria-label="Закрыть">✕</button></div></div></div>
     <div class="plist"><div class="empty">Загрузка…</div></div>`;
   document.body.appendChild(el);
-  const L={name:title,el,rows:[]};PV.push(L);history.pushState({pv:PV.length},'');
-  try{const d=await (await fetch('/api/col_card?id='+encodeURIComponent(id))).json();
+  const L={name:title||'Карточка',el,rows:[]};PV.push(L);history.pushState({pv:PV.length},'');
+  try{const url=byKey?('/api/card?key='+encodeURIComponent(id)+'&full=1'):('/api/col_card?id='+encodeURIComponent(id));
+    const d=await (await fetch(url)).json();
     el.querySelector('.plist').innerHTML=d.error?'<div class="empty">'+esc(d.error)+'</div>':card(d)}
   catch(e){el.querySelector('.plist').innerHTML='<div class="empty">Не получилось загрузить: '+esc(e.message)+'</div>'}}
 const LUPA='<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></svg>';
-function openSearch(){
+function openSearch(prefill){
   if(!PV.length){feedY=window.scrollY;document.body.style.overflow='hidden'}
   const el=document.createElement('div');el.className='pv';el.style.zIndex=15+PV.length;
-  el.innerHTML=`<div class="pvh"><div class="nav"><button data-back>‹ Витрина</button><button class="x" data-close aria-label="Закрыть">✕</button></div>
-    <label class="sq">${LUPA}<input type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Название — по-русски или по-английски"><button class="clr" aria-label="Очистить">✕</button></label></div>
+  el.innerHTML=`<div class="pvh"><div class="pi"><div class="nav"><button data-back>‹ Витрина</button><button class="x" data-close aria-label="Закрыть">✕</button></div>
+    <label class="sq">${LUPA}<input type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Название — по-русски или по-английски"><span class="jrwait"><span class="dot a pulse"></span>JacRed…</span><button class="clr" aria-label="Очистить">✕</button></label></div></div>
     <div class="plist"><div class="empty">Найдётся всё, что когда-либо было на трекерах в хорошем качестве — и фильмы, и сериалы</div></div>`;
   document.body.appendChild(el);
   const L={name:'Поиск',el,rows:[],search:true};PV.push(L);history.pushState({pv:PV.length},'');
-  const inp=el.querySelector('input'),clr=el.querySelector('.clr'),out=el.querySelector('.plist');let tm,seq=0;
+  const inp=el.querySelector('input'),clr=el.querySelector('.clr'),jr=el.querySelector('.jrwait'),out=el.querySelector('.plist');let tm,seq=0;
   const run=async()=>{const q=inp.value.trim(),my=++seq;clr.style.display=q?'block':'none';
-    if(q.length<2){out.innerHTML='<div class="empty">Найдётся всё, что когда-либо было на трекерах в хорошем качестве — и фильмы, и сериалы</div>';return}
-    try{const d=await (await fetch('/api/search?q='+encodeURIComponent(q))).json();if(my!==seq)return;
+    if(q.length<2){jr.classList.remove('on');out.innerHTML='<div class="empty">Найдётся всё, что когда-либо было на трекерах в хорошем качестве — и фильмы, и сериалы</div>';return}
+    if(q.length>=3&&!BR)jr.classList.add('on');
+    try{const d=await (await fetch('/api/search?q='+encodeURIComponent(q))).json();if(my!==seq)return;jr.classList.remove('on');
       out.innerHTML=d.length?d.map(r=>`<div class="prow has" data-skey="${esc(r.key)}" data-full="1">
-        <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}${r.kind==='serial'?'<span class="hid">сериал</span>':''}${r.hidden?'<span class="hid">скрыт</span>':''}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
+        <div class="l1"><span class="yr tn">${r.year||'—'}</span><span class="tt">${esc(r.title)}${r.kind==='serial'?'<span class="hid">сериал</span>':''}${r.hidden?'<span class="hid">скрыт</span>':''}</span><span class="rt tn">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
         ${r.orig?`<div class="l2">${esc(r.orig)}</div>`:''}
         <div class="rl">${esc(r.rel)}</div>${r.have&&r.have.length?`<div class="hv">У вас есть: ${esc(r.have.join('; '))}</div>`:''}</div><div class="pcard" hidden></div>`).join('')
         :'<div class="empty">Ничего не нашлось. Попробуйте другое написание или оригинальное название</div>'}
-    catch(e){if(my===seq)out.innerHTML='<div class="empty">Нет связи с витриной</div>'}};
+    catch(e){if(my===seq){jr.classList.remove('on');out.innerHTML='<div class="empty">Нет связи с витриной</div>'}}};
   inp.addEventListener('input',()=>{clearTimeout(tm);tm=setTimeout(run,250)});
   inp.addEventListener('keydown',e=>{if(e.key==='Enter'){clearTimeout(tm);run();inp.blur()}});
   clr.onclick=e=>{e.preventDefault();inp.value='';run();inp.focus()};
   out.addEventListener('touchstart',()=>inp.blur(),{passive:true});
-  setTimeout(()=>inp.focus(),50)}
-document.getElementById('sbtn').onclick=openSearch;
+  if(prefill){inp.value=prefill;run()}else setTimeout(()=>inp.focus(),50)}
+document.getElementById('sbtn').onclick=()=>openSearch('');
 function renderRows(L){
   const rows=L.rows.map((r,i)=>[r,i]).filter(([r])=>!L.only||r.card);
   L.el.querySelector('.plist').innerHTML=rows.length?rows.map(([r,i])=>`<div class="prow ${r.card?'has':''}" data-row="${i}">
-    <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}${r.media==='serial'?'<span class="hid">сериал</span>':''}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
+    <div class="l1"><span class="yr tn">${r.year||'—'}</span><span class="tt">${esc(r.title)}${r.media==='serial'?'<span class="hid">сериал</span>':''}</span><span class="rt tn">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
     ${r.role?`<div class="l2">${esc(r.role)}${r.orig?' · '+esc(r.orig):''}</div>`:''}
     ${r.have&&r.have.length?`<div class="hv">У вас есть: ${esc(r.have.join('; '))}</div>`:''}
     ${r.rel?`<div class="rl">${esc(r.rel)}</div>`:''}
@@ -5369,15 +5724,26 @@ function renderRows(L){
 function closeTop(){const L=PV.pop();if(L)L.el.remove();
   if(!PV.length){document.body.style.overflow='';window.scrollTo(0,feedY)}}
 window.addEventListener('popstate',e=>{const n=(e.state&&e.state.pv)||0;while(PV.length>n)closeTop()});
+const DL_LBL={dl:'Качается',turbo:'⚡ Турбо',done:'Готово',err:'Ошибка / нет сидов',pause:'Пауза',space:'Пауза: место',queue:'В очереди',wait_move:'Ждёт переноса',moving:'Перенос на ПК'};
+function epGrid(ep){if(!ep||!ep.total||ep.total>32)return '';
+  let h='<div class="epgrid">';for(let i=0;i<ep.total;i++){h+=`<i class="${i<ep.ready?'ok':i===ep.ready?'cur':''}" title="Серия ${i+1}"></i>`}return h+'</div>'}
 function card(f){
   const [best,...rest]=f.releases;
   const sub=[f.orig&&f.orig!==f.name?f.orig:'',f.year||'',f.rating?('★ '+f.rating.toFixed(1)):'',f.directors.length?(((f.kind||S.kind)==='serial'&&S.tab!=='dl'?'автор ':'реж. ')+f.directors.slice(0,2).join(', ')):''].filter(Boolean).join(' · ');
-  return `<article class="card" data-k="${esc(f.key)}">
-   <div class="head"><a class="pw" target="_blank" rel="noopener" href="${trailer(f)}">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="">`:'<div class="pst"></div>'}<span class="play">▶</span></a>
+  const dl=f.dl;
+  const ccls='card'+(dl?(dl.turbo?' is-turbo':' is-dl'):'');
+  const pct=dl?(dl.pct||0):0;
+  return `<article class="${ccls}" data-k="${esc(f.key)}">
+   <div class="head"><a class="pw" target="_blank" rel="noopener" href="${trailer(f)}">${f.poster?`<img class="pst" loading="lazy" src="${f.poster}" alt="" data-fbname="${esc(f.name)}" data-fbyear="${esc(f.year||'')}" onerror="pstErr(this)">`:`<div class="pst fb">${esc(f.name)}${f.year?`<span>${esc(f.year)}</span>`:''}</div>`}<span class="play">▶</span>${dl?`<div class="pprog ${dl.kind==='done'?'done':dl.kind==='err'?'err':''}"><i style="width:${pct}%"></i></div>`:''}</a>
    <div class="meta"><div class="name">${esc(f.name)}</div>
    ${f.season?`<div class="season">${esc(f.season)}${f.new_season?' <span class="b accent">Новый сезон</span>':''}</div>`:''}
-   <div class="sub">${esc(sub)}</div>
-   ${f.dl?`<div class="dlst ${f.dl.done?'ok':f.dl.problem?'bad':''}">${esc(f.dl.state)}</div>${f.dl.cancel?`<button class="btn cancel" data-cancel="${f.dl.hash}">Отменить загрузку</button>`:''}${f.dl.problem&&f.releases.length>1?'<div class="sub">Ниже — другие раздачи, можно взять вместо этой</div>':''}`:''}
+   <div class="sub tn">${esc(sub)}</div>
+   ${dl?`<div class="dlrow"><span class="dlchip ${esc(dl.kind||'dl')}">${esc(DL_LBL[dl.kind]||'Статус')}</span>${dl.tot_gb?`<span class="sub tn" style="margin:0">${dl.got_gb} / ${dl.tot_gb} ГБ</span>`:''}</div>
+   <div class="dlst tn ${dl.done?'ok':dl.problem?'bad':''}">${esc(dl.state)}</div>
+   ${epGrid(dl.ep)}
+   <div class="dlbar ${esc(dl.kind||'dl')}"><i style="width:${pct}%"></i></div>
+   <div class="dlacts">${dl.can_turbo?`<button class="btn turbo${dl.turbo?' on':''}" data-turbo="${esc(dl.hash)}" data-serial="${dl.serial?1:0}">${dl.turbo?'⚡ Стоп турбо':'⚡ Турбо'}</button>`:''}${dl.problem?`<button class="btn" data-findalt="${esc(f.name)}">↻ Найти замену</button>`:''}${dl.cancel?`<button class="btn cancel" data-cancel="${esc(dl.hash)}" data-cname="${esc(f.name)}" data-cgb="${dl.got_gb||0}">Отменить</button>`:''}</div>
+   ${dl.problem&&f.releases.length>1?'<div class="sub">Ниже — другие раздачи, можно взять вместо этой</div>':''}`:''}
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
    ${f.have&&f.have.length?`<div class="have">${f.col?'У вас':'У вас есть'}: ${esc(f.have.join('; '))}${f.have_dl?`<div class="sub" style="font-size:11px">${esc(f.have_dl)}</div>`:''}</div>`:''}
    ${f.have_audio?`<div class="hvaud"><div class="hvt">Ваши дорожки</div>${audio(f.have_audio)}${f.have_src?`<div class="hvs">${esc(f.have_src)}</div>`:''}</div>`:''}
@@ -5386,7 +5752,6 @@ function card(f){
    ${rel(f,best)}
    ${rest.length?`<button class="more" data-more>Ещё ${rest.length} ${rest.length==1?'раздача':rest.length<5?'раздачи':'раздач'}</button><div class="extra">${rest.map(r=>rel(f,r)).join('')}</div>`:''}
   </article>`}
-// место на каждой вкладке: какая карточка была вверху экрана (переживает и перезапуск приложения)
 const COL=()=>S.tab==='dl'&&(S.dl==='col'||S.dl==='trash');
 const TK=()=>COL()?S.dl:S.tab+'|'+S.kind+(S.tab==='snd'?'|'+S.lvl+'|'+S.srt:'');
 let POS={};try{POS=JSON.parse(localStorage.getItem('pos')||'{}')}catch(e){}
@@ -5403,33 +5768,75 @@ function restorePos(){const p=POS[curTK];restoring=true;
   else{const el=p.k&&[...anchors()].find(e=>(e.dataset.k||e.dataset.skey)===p.k);
     window.scrollTo(0,el?el.getBoundingClientRect().top+window.scrollY-hdrB()-(p.off||0):(p.y||0))}
   setTimeout(()=>{restoring=false},400)}
-function sndHTML(d){return d.length?`<div class="sub" style="padding:0 4px 6px">${d.length} ${S.kind==='serial'?'сериалов':'фильмов'}</div>`+d.map(r=>`<div class="prow has" data-skey="${esc(r.key)}">
-        <div class="l1"><span class="yr">${r.year||'—'}</span><span class="tt">${esc(r.title)}</span><span class="rt">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
+function filmMatchChip(f){
+  if(FC==='all')return true;
+  if(FC==='new')return !(f.have&&f.have.length);
+  if(FC==='top')return (f.rating||0)>=7.8;
+  const txt=(f.releases||[]).map(r=>(r.badges||[]).map(b=>b[1]).join(' ')).join(' ').toLowerCase();
+  if(FC==='dv')return /2160p|4k/.test(txt)&&/dv|hdr/.test(txt);
+  if(FC==='atmos')return /atmos|dts:x/.test(txt);
+  return true}
+function sndHTML(d){return d.length?`<div class="sub tn" style="padding:0 4px 6px">${d.length} ${S.kind==='serial'?'сериалов':S.kind==='concert'?'концертов':'фильмов'}</div>`+d.map(r=>`<div class="prow has" data-skey="${esc(r.key)}">
+        <div class="l1"><span class="yr tn">${r.year||'—'}</span><span class="tt">${esc(r.title)}</span><span class="rt tn">${r.rating?'★ '+r.rating.toFixed(1):''}</span></div>
         <div class="rl">${esc(r.rel)}</div>${r.have&&r.have.length?`<div class="hv">У вас есть: ${esc(r.have.join('; '))}</div>`:''}</div><div class="pcard" hidden></div>`).join('')
         :'<div class="empty">Ничего не нашлось</div>'}
-function filmsHTML(d){const tr=S.tab==='dl'?'<a class="trl" href="/transmission/web/">Открыть Transmission ›</a><div class="sub" style="padding:0 4px 10px">Работает дома и с включённым WireGuard, пароль не нужен</div>':'';
-  return tr+(d.length?d.map(card).join(''):(S.tab==='dl'?'<div class="empty">Сейчас ничего не качается.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>'))}
 const gbs=g=>g>=1000?(g/1024).toFixed(1).replace('.',',')+' ТБ':Math.round(g)+' ГБ';
+function ssdBlock(){if(BR||!LAST_ST||LAST_ST.ssd_free_gb==null)return '';
+  const free=LAST_ST.ssd_free_gb,tot=LAST_ST.ssd_total_gb||1800,used=Math.max(0,tot-free),pct=Math.min(100,Math.round(used*100/tot));
+  const cls=free<80?'crit':free<200?'warn':'';
+  const col=cls==='crit'?'var(--bad)':cls==='warn'?'var(--acc)':'var(--ok)';
+  const trgb=LAST_ST.trash_gb||0;
+  const hint=(free<200&&trgb>=5)?`<div class="trhint"><span class="tn">В Корзине лежит ${gbs(trgb)} — можно освободить сразу</span><button data-gotrash="1">В Корзину</button></div>`:'';
+  return `<div class="ssdbox"><div class="ssdtop"><b>SSD роутера</b><span class="tn" style="color:${col}">свободно ${gbs(free)} из ${gbs(tot)}</span></div>
+    <div class="ssdbar"><i class="${cls}" style="width:${pct}%"></i></div>
+    <div class="ssdsub"><span>Автоперенос на ПК: &lt; 200 ГБ → до 300 ГБ</span><span>Днём 08:00–23:00</span></div>${hint}</div>`}
+function filmsHTML(d){
+  if(S.tab==='dl'){const tr='<a class="trl" href="/transmission/web/">Открыть Transmission ›</a><div class="sub" style="padding:0 4px 6px">Работает дома и с включённым WireGuard, пароль не нужен</div>'+ssdBlock();
+    return tr+(d.length?d.map(card).join(''):'<div class="empty">Сейчас ничего не качается.</div>')}
+  const list=d.filter(filmMatchChip);
+  return list.length?list.map(card).join(''):(d.length?'<div class="empty">Под выбранный фильтр ничего не подошло.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>')}
 function colHTML(d){
   if(S.dl==='trash'){const g=d.trash.reduce((a,t)=>a+(+t.gb||0),0);
-    return d.trash.length?`<div class="colh">Корзина · ${d.trash.length} · ${gbs(g)}</div><div class="sub" style="padding:0 4px 8px">Удалённое лежит здесь на том же диске 7 дней (старые копии после замены — 30), потом удаляется навсегда. Пока не удалилось — можно вернуть.</div><div class="pb" style="padding:0 4px 10px"><button class="btn del" data-cpall="1" data-cg="${gbs(g)}" data-cn="${d.trash.length}">Удалить всё навсегда</button></div>`+trashHTML(d):'<div class="empty">Корзина пуста.</div>'}
+    const body=d.trash.length?`<div class="colh"><span>Корзина · ${d.trash.length} · <span class="tn">${gbs(g)}</span></span><button class="btn del" data-cpall="1" data-cg="${gbs(g)}" data-cn="${d.trash.length}">Очистить всё</button></div><div class="sub" style="padding:0 2px 10px">Удалённое лежит здесь на том же диске 7 дней (старые копии после замены — 30), потом удаляется навсегда.</div>`+trashHTML(d):'<div class="empty">Корзина пуста.</div>';
+    return body+`<div class="hidbox" id="hidbox"><div class="hh"><div><b style="font-size:14px">Скрытые фильмы и раздачи</b><div class="sub" id="hidcnt">Загружаю…</div></div><button class="btn" id="hidtog" style="flex:none;padding:8px 12px;font-size:13px">Показать</button></div><div class="hidlist${HID_OPEN?' on':''}" id="hidlist"></div></div>`}
   return colItems(d)}
-function trashHTML(d){return ''+
-    d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' ('+t.year+')':''}<div class="sub">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">${t.replaced?'Вернуть старую':'Вернуть'}</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить сейчас</button>`:''}</div></div>`).join('')}
-let COLF='all';
+function trashHTML(d){return d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' <span class="tn">('+t.year+')</span>':''}<div class="sub tn">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">${t.replaced?'Вернуть старую':'Вернуть'}</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить</button>`:''}</div></div>`).join('')}
 const dupKey=x=>((x.orig||x.title||'').toLowerCase().replace(/[^a-zа-яё0-9]/g,''))+'|'+(x.year||'');
 function colItems(d){
   const cnt={};for(const x of d.items){const k=dupKey(x);cnt[k]=(cnt[k]||0)+1}
   const dups=d.items.filter(x=>cnt[dupKey(x)]>1).sort((a,b)=>dupKey(a).localeCompare(dupKey(b))||((+b.gb||0)-(+a.gb||0)));
   const dupFilms=new Set(dups.map(dupKey)).size;
-  const list=COLF==='dup'?dups:d.items;
-  const seg=`<div class="seg" style="margin:6px 0 10px"><button class="${COLF==='all'?'on':''}" data-colf="all">Все (${d.items.length})</button><button class="${COLF==='dup'?'on':''}" data-colf="dup">Дубли${dupFilms?' ('+dupFilms+')':''}</button></div>`;
-  return `<div class="colh">Мои фильмы · ${d.items.length} · ${gbs(d.total_gb)}</div>`+seg+
-    (list.length?list.map(x=>`${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом, старая не тронута: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' ('+x.year+')':''}<div class="sub">${esc(x.label)}</div><div class="sub">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · скачан '+x.dl:''}</div>${x.pair?`<div class="pw">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'?' · новая '+(x.fresh?x.fresh+' дн. назад':'сегодня'):''}${x.after?' · вышла после вашей загрузки':''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`).join(''):(COLF==='dup'?'<div class="empty">Дублей нет — все фильмы в одном экземпляре.</div>':'<div class="empty">Медиатека пуста — нужна опись.</div>'))}
+  const ups=d.items.filter(x=>x.vcls==='up');
+  const q=COLQ.trim().toLowerCase();
+  const base=COLF==='dup'?dups:COLF==='up'?ups:d.items;
+  const list=q?base.filter(x=>(x.title+' '+(x.orig||'')).toLowerCase().includes(q)):base;
+  const filt=`<div class="cfilt"><input id="colq" value="${esc(COLQ)}" placeholder="Поиск по коллекции…" autocomplete="off"><div class="seg" style="flex:none"><button class="${COLF==='all'?'on':''}" data-colf="all">Все (${d.items.length})</button><button class="${COLF==='dup'?'on':''}" data-colf="dup">Дубли${dupFilms?' ('+dupFilms+')':''}</button><button class="${COLF==='up'?'on':''}" data-colf="up">Есть лучше${ups.length?' ('+ups.length+')':''}</button></div></div>`;
+  return `<div class="colh"><span>Мои фильмы · ${d.items.length} · <span class="tn">${gbs(d.total_gb)}</span></span></div>`+filt+
+    (list.length?list.map(x=>{const isPC=/Компьютер/.test(x.where||'');const ltag=isPC?'ПК':'SSD';
+      return `${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="" onerror="this.style.visibility='hidden'">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' <span class="tn">('+x.year+')</span>':''}<div class="sub"><span class="loc${isPC?' pc':''}">${ltag}</span>${esc(x.label)}</div><div class="sub tn">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · '+x.dl:''}</div>${x.pair?`<div class="pwtxt">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'?' · '+(x.fresh?x.fresh+' дн.':'сегодня'):''}${x.after?' · после загрузки':''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`}).join(''):'<div class="empty">Ничего не нашлось.</div>')}
+function wireCol(){const cq=document.getElementById('colq');if(cq)cq.oninput=e=>{COLQ=e.target.value;if(DATA[curTK]){const pos=cq.selectionStart;document.getElementById('list').innerHTML=colHTML(DATA[curTK].d);wireCol();const nq=document.getElementById('colq');if(nq){nq.focus();try{nq.setSelectionRange(pos,pos)}catch(e){}}}};
+  const hc=document.getElementById('hidcnt');if(hc)refreshHidden(HID_OPEN)}
+async function refreshHidden(loadList){const hc=document.getElementById('hidcnt'),hl=document.getElementById('hidlist'),tg=document.getElementById('hidtog');if(!hc)return;
+  try{const n=(await (await fetch('/api/hidden_count')).json()).n;hc.textContent=n?('Скрыто: '+n):'Скрытых позиций нет';if(tg)tg.style.display=n?'':'none';
+    if(loadList&&n&&hl){const rows=await (await fetch('/api/hidden')).json();
+      const un=rows.filter(x=>(x.film&&x.film.key)||(x.release&&x.release.hash));
+      const allBtn=`<button class="btn" id="unhidall" style="width:100%;margin-top:8px;padding:9px;font-size:13px;color:var(--acc)">Вернуть все (${n})</button>`;
+      hl.innerHTML=(un.slice(-40).reverse().map(x=>{const nm=(x.film&&x.film.name)||(x.release&&x.release.title)||'Позиция';
+        const fk=(x.film&&x.film.key)||'',hx=(x.release&&x.release.hash)||'';
+        return `<div class="hrow"><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(nm)}</span><button class="btn" data-unhide-fk="${esc(fk)}" data-unhide-hx="${esc(hx)}">Вернуть</button></div>`}).join(''))+allBtn;
+      const ab=document.getElementById('unhidall');if(ab)ab.onclick=async()=>{const ok=await askDlg('Вернуть всё скрытое?','Отменить возврат всех '+n+' позиций нельзя.',[{label:'Вернуть все',val:'yes',cls:'prim'}]);
+        if(ok!=='yes')return;await fetch('/api/unhide_all',{method:'POST',body:'{}'});toast('Скрытое возвращено');HID_OPEN=false;load()}}}catch(e){if(hc)hc.textContent='Не удалось загрузить'}}
+function renderTopBars(s){const tb=document.getElementById('topbars');if(!tb)return;if(BR||!s){tb.innerHTML='';return}
+  let h='';
+  if(s.turbo)h+=`<div class="sbar turbo"><div class="si"><span class="stxt"><span class="dot a pulse"></span><span><b>Турборежим активен</b> · ${s.turbo.paused?('на паузе: '+s.turbo.paused):'максимальная скорость'}</span></span><button id="tbstoptop">Стоп</button></div></div>`;
+  if(s.playing)h+=`<div class="sbar cine"><div class="si"><span class="stxt"><span class="dot g pulse"></span><span>Zidoo играет: ${esc(s.play_name||'фильм')} · перенос до ${s.play_copy_mb||12} МБ/с</span></span></div></div>`;
+  if(s.moving)h+=`<div class="sbar"><div class="si"><span class="stxt"><span class="dot a pulse"></span><span>${esc(s.moving)}</span></span></div></div>`;
+  tb.innerHTML=h;
+  const sb=document.getElementById('tbstoptop');if(sb)sb.onclick=async()=>{await fetch('/api/turbo',{method:'POST',body:JSON.stringify({stop:true})});toast('Турборежим выключен');load()}}
 let LOADING=0;
 async function load(){
   const L=document.getElementById('list');
-  if(LOADING&&Date.now()-LOADING<60000&&curTK===TK())return;   // прошлый запрос ещё идёт — не копим новые
+  if(LOADING&&Date.now()-LOADING<60000&&curTK===TK())return;
   LOADING=Date.now();
   try{await load1(L)}finally{LOADING=0}}
 async function load1(L){
@@ -5440,28 +5847,49 @@ async function load1(L){
   document.getElementById('sndrow').style.display=S.tab==='snd'?'':'none';
   document.getElementById('tabs').style.display=S.tab==='snd'?'none':'';
   document.getElementById('srt').style.display=S.tab==='snd'?'':'none';
-  document.getElementById('kbtn').textContent=(S.kind==='serial'?'Сериалы':'Фильмы')+' ▾';
-  if(!BR)document.querySelector('header h1').textContent=TITLES[NAV()];
+  document.getElementById('fchips').style.display=(S.tab!=='snd'&&S.tab!=='dl')?'':'none';
+  document.querySelectorAll('#kseg button').forEach(b=>b.classList.toggle('on',b.dataset.k===S.kind));
+  document.getElementById('htitle').textContent=TITLES[NAV()];
   document.querySelectorAll('#bnav button').forEach(x=>x.classList.toggle('on',x.dataset.nav===NAV()));
   const html=COL()?colHTML:S.tab==='snd'?sndHTML:filmsHTML;
-  if(first){if(DATA[tk]){L.innerHTML=html(DATA[tk].d);restorePos()}else{L.innerHTML='<div class="empty">Загрузка…</div>';window.scrollTo(0,0)}}
+  if(first){if(DATA[tk]){L.innerHTML=html(DATA[tk].d);wireCol();restorePos()}else{L.innerHTML='<div class="skel-card"><div class="sk" style="width:94px;height:141px;flex:none"></div><div style="flex:1;padding-top:6px"><div class="sk" style="height:18px;width:72%;margin-bottom:10px"></div><div class="sk" style="height:12px;width:50%;margin-bottom:12px"></div><div class="sk" style="height:12px;width:92%;margin-bottom:6px"></div><div class="sk" style="height:12px;width:84%"></div></div></div>';window.scrollTo(0,0)}}
   const ac=new AbortController(),tmo=setTimeout(()=>ac.abort(),45000);
   try{const r=await fetch(COL()?'/api/collection':S.tab==='snd'?`/api/sound?level=${S.lvl}&sort=${S.srt}&kind=${S.kind}`:`/api/films?tab=${S.tab}&kind=${S.kind}`,{signal:ac.signal});
     const txt=await r.text();clearTimeout(tmo);if(curTK!==tk)return;
     const open=L.querySelector('.pcard:not([hidden])')||L.querySelector('.extra.open');
     if(!DATA[tk]||DATA[tk].t!==txt){if(DATA[tk]&&open){DATA[tk]={t:txt,d:JSON.parse(txt)};return status()}
       if(!first||DATA[tk])savePos();
-      DATA[tk]={t:txt,d:JSON.parse(txt)};L.innerHTML=html(DATA[tk].d);restorePos()}
+      DATA[tk]={t:txt,d:JSON.parse(txt)};L.innerHTML=html(DATA[tk].d);wireCol();restorePos()}
   }catch(e){clearTimeout(tmo);if(!DATA[tk]&&curTK===tk)L.innerHTML='<div class="empty">'+(e.name==='AbortError'?'Витрина долго не отвечает — повторю через 20 секунд':'Нет связи с витриной')+'</div>'}
   status()}
-async function status(){try{const s=await (await fetch('/api/status')).json();
-  const up=s.syncing?'обновляю…':s.last_sync?('обновлено '+new Date(s.last_sync*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})):'';
-  const el=document.getElementById('st');   // одна короткая строка; нажатие — подробно
-  el.innerHTML=s.last_error?'<span style="color:#e06c6c">⚠ ошибка</span>':s.moving?'⇄ '+esc(/на компьютер/.test(s.moving)?'переношу на ПК':s.moving):esc(up);
+async function status(){try{const s=await (await fetch('/api/status')).json();LAST_ST=s;
+  const up=s.syncing?'обновляю…':s.last_sync?('обн. '+new Date(s.last_sync*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})):'';
+  const el=document.getElementById('st');
+  el.innerHTML=s.last_error?'<span style="color:var(--bad)">⚠ ошибка</span>':esc(up);
   el.title=[up,s.moving,s.last_error].filter(Boolean).join(' · ');
-  const dc=document.getElementById('dlcnt');if(dc&&s.dl_active!==undefined)dc.textContent=s.dl_active||''}catch(e){}}
+  const sp=document.getElementById('ssdpill');
+  if(!BR&&sp&&s.ssd_free_gb!=null){sp.style.display='';sp.textContent='SSD '+gbs(s.ssd_free_gb);
+    sp.className='pill tn '+(s.ssd_free_gb<200?'warn':'ok')}
+  renderTopBars(s);
+  const dc=document.getElementById('dlcnt');if(dc&&s.dl_active!==undefined){dc.textContent=s.dl_active||'';dc.classList.toggle('warn',!!s.dl_err)}}catch(e){}}
 document.addEventListener('click',async e=>{
   const t=e.target;
+  if(t.id==='hidtog'){HID_OPEN=!HID_OPEN;document.getElementById('hidlist').classList.toggle('on',HID_OPEN);t.textContent=HID_OPEN?'Скрыть':'Показать';if(HID_OPEN)refreshHidden(true);return}
+  if(t.dataset.gotrash){go('trash');return}
+  if(t.dataset.findalt){openSearch(t.dataset.findalt);return}
+  if(t.dataset.share){const entry=CARD_IDX[t.dataset.share];if(entry)openShare(entry.f,entry.r);return}
+  if(t.dataset.unhideFk!==undefined||t.dataset.unhideHx!==undefined){
+    t.disabled=true;try{await fetch('/api/unhide',{method:'POST',body:JSON.stringify({film_key:t.dataset.unhideFk||'',hash:t.dataset.unhideHx||''})});toast('Возвращено');refreshHidden(true)}catch(err){t.disabled=false;toast('Ошибка: '+err.message)}return}
+  if(t.dataset.turbo){const isOn=t.classList.contains('on'),h=t.dataset.turbo,isSer=t.dataset.serial==='1';
+    if(isOn){t.disabled=true;try{await fetch('/api/turbo',{method:'POST',body:JSON.stringify({stop:true})});toast('Турборежим выключен');load()}catch(err){t.disabled=false;toast('Ошибка: '+err.message)}return}
+    let mode='one';
+    if(isSer){mode=await askDlg('⚡ Турборежим для сериала','Остальные загрузки временно встанут на паузу до завершения.',[{label:'Строго по 1 серии (быстрее смотреть)',val:'one',cls:'prim'},{label:'Весь сериал',val:'all'}]);if(!mode)return}
+    t.disabled=true;
+    const goTurbo=async(force)=>{const r=await fetch('/api/turbo',{method:'POST',body:JSON.stringify({hash:h,mode,force})});const d=await r.json();
+      if(r.status===409&&d.confirm_zidoo){const ok=await askDlg('На Zidoo идёт фильм','Снятие лимита скорости может вызвать рывки при просмотре. Всё равно включить турбо?',[{label:'Всё равно включить',val:'yes',cls:'prim'}]);if(ok==='yes')return goTurbo(true);return false}
+      if(!r.ok)throw new Error(d.error||r.status);return d};
+    try{const d=await goTurbo(false);if(d){toast('⚡ Турбо включён — после 100% всё вернётся само');load()}else t.disabled=false}
+    catch(err){t.disabled=false;toast('Не получилось: '+err.message)}return}
   const pb=t.closest&&t.closest('[data-person]');
   if(pb){e.preventDefault();openPerson(pb.dataset.person,pb.dataset.pname);return}
   if(t.dataset.back!==undefined){history.back();return}
@@ -5471,8 +5899,9 @@ document.addEventListener('click',async e=>{
   if(cr&&!t.closest('button')){openFilm(cr.dataset.cid,cr.dataset.ctitle,'Коллекция');return}
   const sr=t.closest&&t.closest('[data-skey]');
   if(sr){const box=sr.nextElementSibling;if(!box.innerHTML){box.hidden=false;box.innerHTML='<div class="empty">Загрузка…</div>';
-      const d=await (await fetch('/api/card?key='+encodeURIComponent(sr.dataset.skey)+(sr.dataset.full?'&full=1':''))).json();
-      box.innerHTML=d.error?'<div class="empty">'+esc(d.error)+'</div>':card(d);return}
+      try{const r=await fetch('/api/card?key='+encodeURIComponent(sr.dataset.skey)+(sr.dataset.full?'&full=1':''));const d=await r.json();
+        box.innerHTML=d.error?'<div class="empty">'+esc(d.error)+'</div>':card(d)}
+      catch(err){box.innerHTML='<div class="empty">Не удалось загрузить: '+esc(err.message)+'</div>'}return}
     box.hidden=!box.hidden;return}
   const pr=t.closest&&t.closest('.prow.has');
   if(pr&&!t.closest('.pcard')){const L=pvTop(),i=pr.dataset.row,box=L.el.querySelector(`[data-pc="${i}"]`);
@@ -5485,62 +5914,77 @@ document.addEventListener('click',async e=>{
       try{const r=await fetch('/api/replace_plan?hash='+encodeURIComponent(t.dataset.dl)+'&col='+encodeURIComponent(t.dataset.col||''));p=await r.json();if(!r.ok)throw new Error(p.error||r.status)}
       catch(err){t.disabled=false;toast('Не получилось: '+err.message);return}
       t.disabled=false;
+      const ttl=p.mode==='replace'?'Заменить вашу копию?':'Скачать рядом со старой?';
       const msg=p.mode==='replace'
-        ?'Заменить вашу копию на эту версию?\n\nСейчас у вас: '+repl+'\n\nВыбрано: ЗАМЕНА. Почему: '+p.why+'.\n\nНовая версия скачается и встанет на место старой. Старая уйдёт в «Корзину» на 30 дней — до этого её можно вернуть в «Коллекции» кнопкой «Вернуть старую».'
-        :'Скачать эту версию?\n\nСейчас у вас: '+repl+'\n\nВыбрано: СКАЧАТЬ РЯДОМ, старую не трогать. Почему: '+p.why+'.\n\nПосле скачивания в «Коллекции» будут обе копии и кнопки «Оставить новую» / «Оставить старую» / «Оставить обе». Без вашего выбора ничего не удалится.';
-      if(!confirm(msg+'\n\nНочью (23:00–8:00) компьютер не включаю. Если до 23:00 перенос не успеть — он будет утром после 8:00. Днём компьютер только включаю, никогда не выключаю.'))return}
+        ?'Сейчас: '+repl+'\n\nПочему замена: '+p.why+'.\nСтарая копия уйдёт в «Корзину» на 30 дней.\nНочью (23:00–08:00) компьютер не включается.'
+        :'Сейчас: '+repl+'\n\nПочему рядом: '+p.why+'.\nВ «Коллекции» будут обе копии — выберете сами.\nНочью (23:00–08:00) компьютер не включается.';
+      const ok=await askDlg(ttl,msg,[{label:p.mode==='replace'?'Заменить':'Скачать рядом',val:'yes',cls:'prim'}]);if(ok!=='yes')return}
     t.disabled=true;t.textContent='Отправляю…';
     try{const r=await fetch('/api/download',{method:'POST',body:JSON.stringify({hash:t.dataset.dl,replace:!!repl,col:t.dataset.col||''})});const d=await r.json();
-      if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено. Ход загрузки — во вкладке «Загрузки»');
-      const c=t.closest('.card');if(!t.closest('.pv'))setTimeout(()=>{if(S.tab==='dl')load();else if(c)c.remove()},1500)}
+      if(!r.ok)throw new Error(d.error||r.status);t.classList.add('done');t.textContent='В загрузках ✓';toast(d.duplicate?'Эта раздача уже была в Transmission':'Добавлено во вкладку «Загрузки»');
+      const c=t.closest('.card');if(!t.closest('.pv'))setTimeout(()=>{if(S.tab==='dl')load();else if(c)c.remove()},1400)}
     catch(err){t.disabled=false;t.textContent=repl?'Заменить':'Скачать';toast('Не получилось: '+err.message)}return}
-  if(t.dataset.colf){COLF=t.dataset.colf;if(DATA[curTK])document.getElementById('list').innerHTML=colHTML(DATA[curTK].d);return}
-  if(t.dataset.cdel){if(!confirm('Удалить «'+t.dataset.ct+'»?\n\n'+t.dataset.cg+' ГБ · '+t.dataset.cw+'\n\nФильм уйдёт в «Корзину» на том же диске и через 7 дней удалится навсегда. До этого его можно вернуть здесь же, в «Коллекции».'))return;
+  if(t.dataset.colf){COLF=t.dataset.colf;if(DATA[curTK]){document.getElementById('list').innerHTML=colHTML(DATA[curTK].d);wireCol()}return}
+  if(t.dataset.cdel){const ok=await askDlg('Убрать в корзину?','«'+t.dataset.ct+'» · '+t.dataset.cg+' ГБ · '+t.dataset.cw+'\nЧерез 7 дней удалится навсегда. До этого можно вернуть.',[{label:'Убрать в корзину',val:'yes',cls:'danger'}]);if(ok!=='yes')return;
     t.disabled=true;t.textContent='Удаляю…';
     try{const r=await fetch('/api/col_delete',{method:'POST',body:JSON.stringify({id:t.dataset.cdel})});const d=await r.json();
-      if(!r.ok)throw new Error(d.error||r.status);toast('Убрано в корзину');load()}
+      if(!r.ok)throw new Error(d.error||r.status);const tid=d.id;
+      toast('Убрано в корзину',async()=>{await fetch('/api/col_restore',{method:'POST',body:JSON.stringify({id:tid})});toast('Восстановлено');load()});load()}
     catch(err){t.disabled=false;t.textContent='Удалить';toast('Не получилось: '+err.message)}return}
-  if(t.dataset.cpair){const k=t.dataset.keep,w={new:'Оставить новую копию? Старая уйдёт в «Корзину» на 30 дней.',old:'Оставить старую копию? Новая уйдёт в «Корзину» на 30 дней.',both:'Оставить обе копии? Ничего не удалится.'}[k];
-    if(!confirm(w))return;t.disabled=true;
+  if(t.dataset.cpair){const k=t.dataset.keep,w={new:'Старая уйдёт в «Корзину» на 30 дней.',old:'Новая уйдёт в «Корзину» на 30 дней.',both:'Обе копии останутся, ничего не удалится.'}[k];
+    const lbl={new:'Оставить новую',old:'Оставить старую',both:'Оставить обе'}[k];
+    const ok=await askDlg(lbl+'?',w,[{label:lbl,val:'yes',cls:'prim'}]);if(ok!=='yes')return;t.disabled=true;
     try{const r=await fetch('/api/col_pair',{method:'POST',body:JSON.stringify({pair:t.dataset.cpair,keep:k})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);toast(k==='both'?'Оставлены обе':'Готово, ненужная — в «Корзине»');load()}
     catch(err){t.disabled=false;toast('Не получилось: '+err.message)}return}
-  if(t.dataset.cpall){if(!confirm('Удалить навсегда всё из корзины ('+t.dataset.cn+', '+t.dataset.cg+')?\n\nФайлы сотрутся с дисков. Вернуть будет нельзя.'))return;
+  if(t.dataset.cpall){const ok=await askDlg('Очистить всю корзину?','Удалятся '+t.dataset.cn+' поз. · освободится '+t.dataset.cg+' навсегда.',[{label:'Очистить ('+t.dataset.cg+')',val:'yes',cls:'danger'}]);if(ok!=='yes')return;
     t.disabled=true;t.textContent='Удаляю…';
     try{const r=await fetch('/api/col_purge_all',{method:'POST',body:'{}'});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);toast('Удаляю навсегда — несколько минут');load()}
-    catch(err){t.disabled=false;t.textContent='Удалить всё навсегда';toast('Не получилось: '+err.message)}return}
-  if(t.dataset.cpurge){if(!confirm('Удалить «'+t.dataset.ct+'» навсегда?\n\n'+t.dataset.cg+' ГБ · '+t.dataset.cw+'\n\nФайлы сотрутся с диска сразу. Вернуть будет нельзя.'))return;
+    catch(err){t.disabled=false;t.textContent='Очистить всё';toast('Не получилось: '+err.message)}return}
+  if(t.dataset.cpurge){const ok=await askDlg('Удалить навсегда?','«'+t.dataset.ct+'» · освободится '+t.dataset.cg+' ГБ ('+t.dataset.cw+').\nОтменить будет нельзя.',[{label:'Удалить навсегда',val:'yes',cls:'danger'}]);if(ok!=='yes')return;
     t.disabled=true;t.textContent='Удаляю…';
     try{const r=await fetch('/api/col_purge',{method:'POST',body:JSON.stringify({id:t.dataset.cpurge})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);toast('Удаляю навсегда');load()}
-    catch(err){t.disabled=false;t.textContent='Удалить сейчас';toast('Не получилось: '+err.message)}return}
+    catch(err){t.disabled=false;t.textContent='Удалить';toast('Не получилось: '+err.message)}return}
   if(t.dataset.crest){t.disabled=true;t.textContent='Возвращаю…';
     try{const r=await fetch('/api/col_restore',{method:'POST',body:JSON.stringify({id:t.dataset.crest})});const d=await r.json();
       if(!r.ok)throw new Error(d.error||r.status);toast('Фильм вернётся на место');load()}
     catch(err){t.disabled=false;t.textContent='Вернуть';toast('Не получилось: '+err.message)}return}
-  if(t.dataset.cancel){if(!confirm('Отменить и удалить скачанное?\n\nЗагрузка остановится, скачанная часть удалится. Ваши фильмы в медиатеке не тронутся.'))return;
+  if(t.dataset.cancel){const gb=+(t.dataset.cgb||0);
+    const ch=await askDlg('Отменить загрузку?','«'+(t.dataset.cname||'')+'»'+(gb?(' · скачано '+gb+' ГБ'):'')+'.\nВаши фильмы в медиатеке не тронутся.',[
+      {label:'Удалить из Transmission и с диска'+(gb?(' (+'+gb+' ГБ)'):''),val:'rm',cls:'danger'},
+      {label:'Только убрать из очереди (файлы оставить)',val:'keep'}]);
+    if(!ch)return;
     t.disabled=true;t.textContent='Отменяю…';
-    try{const r=await fetch('/api/cancel',{method:'POST',body:JSON.stringify({hash:t.dataset.cancel})});const d=await r.json();
-      if(!r.ok)throw new Error(d.error||r.status);toast('Загрузка отменена');const c=t.closest('.card');if(c)c.remove()}
-    catch(err){t.disabled=false;t.textContent='Отменить загрузку';toast('Не получилось: '+err.message)}return}
+    try{const r=await fetch('/api/cancel',{method:'POST',body:JSON.stringify({hash:t.dataset.cancel,keep_files:ch==='keep'})});const d=await r.json();
+      if(!r.ok)throw new Error(d.error||r.status);toast(ch==='keep'?'Убрано из очереди':'Загрузка отменена');const c=t.closest('.card');if(c)c.remove();status()}
+    catch(err){t.disabled=false;t.textContent='Отменить';toast('Не получилось: '+err.message)}return}
   if(t.dataset.hide){pend={hash:t.dataset.hide,film:t.dataset.film,el:t.closest('.card'),rel:t.closest('.rel')};
     document.getElementById('hideFilm').textContent=pend.film.includes('#')?'Скрыть этот сезон':'Скрыть фильм совсем';
     document.getElementById('sheet').classList.add('on')}});
 async function hide(body,el){document.getElementById('sheet').classList.remove('on');
   const box=el&&el.closest('.pcard'),row=box&&box.previousElementSibling&&box.previousElementSibling.dataset.skey?box.previousElementSibling:null;
-  await fetch('/api/hide',{method:'POST',body:JSON.stringify(body)});el.remove();toast('Скрыто');
+  try{const r=await fetch('/api/hide',{method:'POST',body:JSON.stringify(body)});if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.error||r.status)}}
+  catch(err){toast('Не получилось скрыть: '+err.message);return}
+  if(el)el.remove();
+  toast('Скрыто',async()=>{await fetch('/api/unhide',{method:'POST',body:JSON.stringify({film_key:body.film?body.film.split('#')[0]:'',hash:body.hash||''})});toast('Возвращено');load()});
   if(!row)return;
   if(body.film){row.remove();box.remove();return}
-  const d=await (await fetch('/api/card?key='+encodeURIComponent(row.dataset.skey)+(row.dataset.full?'&full=1':''))).json();
-  if(d.error){row.remove();box.remove()}else box.innerHTML=card(d)}
+  try{const d=await (await fetch('/api/card?key='+encodeURIComponent(row.dataset.skey)+(row.dataset.full?'&full=1':''))).json();
+    if(d.error){row.remove();box.remove()}else box.innerHTML=card(d)}catch(e){}}
 document.getElementById('hideFilm').onclick=()=>hide({film:pend.film,hash:pend.hash},pend.el);
 document.getElementById('hideRel').onclick=()=>{const card=pend.el,relEl=pend.rel;hide({hash:pend.hash},relEl);
   setTimeout(()=>{if(!card.querySelector('.rel'))card.remove()},50)};
 document.getElementById('cancel').onclick=()=>document.getElementById('sheet').classList.remove('on');
 document.getElementById('sheet').onclick=e=>{if(e.target.id==='sheet')e.target.classList.remove('on')};
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!PV.length&&S.tab!=='snd')load()});
-load();setInterval(status,30000);setInterval(()=>{if(S.tab==='dl'&&!COL()&&!document.hidden)load()},20000);
+document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
+  if(document.getElementById('dlg').classList.contains('on')){closeDlg();return}
+  if(document.getElementById('sheet').classList.contains('on')){document.getElementById('sheet').classList.remove('on');return}
+  if(PV.length)history.back()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!PV.length)load()});
+if(location.hash.startsWith('#f=')){const fk=decodeURIComponent(location.hash.slice(3));history.replaceState(null,'','/');setTimeout(()=>openFilm(fk,'Карточка','Витрина',true),200)}
+load();setInterval(status,20000);setInterval(()=>{if(S.tab==='dl'&&!COL()&&!document.hidden)load()},15000);
 </script></body></html>"""
 
 
@@ -5557,7 +6001,7 @@ def on_stop(sig, frame):
 PAGE_BR = (PAGE.replace("const BR=0;", "const BR=1;", 1)
            .replace("<title>Витрина</title>", "<title>Витрина Blackroom</title>", 1)
            .replace('content="Витрина">', 'content="Blackroom">', 1)
-           .replace("<h1>Витрина</h1>", "<h1>Витрина Blackroom</h1>", 1)
+           .replace('<h1 id="htitle">Витрина</h1>', '<h1 id="htitle">Новинки</h1><span class="brpill">Blackroom</span>', 1)
            .replace('<button data-nav="dl"><i>⬇️</i><b id="dlcnt"></b>Загрузки</button><button data-nav="col"><i>🎞</i>Коллекция</button><button data-nav="trash"><i>🗑</i>Корзина</button>', "", 1)
            .replace('<meta charset="utf-8">', '<meta charset="utf-8">\n<meta name="robots" content="noindex,nofollow">', 1))
 MANIFEST_BR = json.dumps(dict(json.loads(MANIFEST), name="Витрина Blackroom", short_name="Blackroom"))
