@@ -1,5 +1,5 @@
 name: Витрина Музыка
-version: "0.1.20"
+version: "0.1.21"
 slug: vitrina_music
 description: Концерты и альбомы с отличным звуком (Atmos, DTS-HD MA, TrueHD, многоканальный, Hi-Res, FLAC) через Jackett, кнопка «Скачать» в Transmission.
 arch:
@@ -17,7 +17,7 @@ options:
   jackett_url: http://192.168.1.117:9118
   jackett_api_key: ""
   jackett_indexers:
-    - rutracker-ru
+    - kinozal-magnet
   transmission_url: http://192.168.1.1:8090/transmission/rpc
   transmission_user: vitrina
   transmission_password: ""

@@ -15,7 +15,7 @@ PORT = int(os.environ.get("VM_PORT", "8098"))
 DEFAULTS = {
     "jackett_url": "http://192.168.1.117:9118",
     "jackett_api_key": "",
-    "jackett_indexers": ["rutracker-ru"],
+    "jackett_indexers": ["kinozal-magnet"],
     "transmission_url": "http://192.168.1.1:8090/transmission/rpc",
     "transmission_user": "vitrina",
     "transmission_password": "",
@@ -274,7 +274,7 @@ def FAVS_CACHE():
 
 def parse(it):
     """Название раздачи -> артист, альбом, год, жанр, источник, разрешение, класс звука и подпись к нему."""
-    t = it["title"]
+    t = re.sub(r"\s+-\s+RUSSIAN\s*$", "", it["title"], flags=re.I).strip()
     cats = it["cats"]
     low = t.lower()
     forum = next((c - 100000 for c in cats if c > 100000), 0)
@@ -489,6 +489,12 @@ FEEDS = [("", CONCERTS_UHD), ("", CONCERTS_HD), ("Blu-ray", CONCERTS_HD), ("", A
         [("", OST_LOSSLESS)] + [(q, MUSIC_ANY) for q in ("Atmos", "TrueHD", "DTS-HD", "DTS:X", "SACD", "DVD-Audio", "Multichannel", "5.1", "Blu-ray Audio", "LPCM")]
 
 
+KINOZAL_FEEDS = [
+    ("Atmos", "3000,3020,3040"), ("SACD", "3000,3040"), ("Hi-Res", "3000,3010,3040"),
+    ("DVD-Audio", "3000,3010,3040"), ("FLAC", "3000,3010,3040"),
+    ("24-bit", "3000,3010,3040"), ("DTS-HD", "3000,3020,3040"),
+    ("Concert", "3000,3020"), ("Live", "3000,3020"),
+]
 RUTRACKER_RU_FEEDS = [
     ("", "3040"), ("", "101183"), ("FLAC", "3040"), ("24-bit", "3040"),
     ("Hi-Res", "3040"), ("SACD", "3040"), ("DVD-Audio", "3040"),
@@ -503,9 +509,11 @@ GENERIC_FEEDS = [
 
 
 def active_feeds():
-    indexers = [str(x).strip() for x in (OPT.get("jackett_indexers") or ["rutracker-ru"]) if str(x).strip()]
+    indexers = [str(x).strip() for x in (OPT.get("jackett_indexers") or ["kinozal-magnet"]) if str(x).strip()]
     if "rutracker" in indexers:
         return FEEDS, True
+    if indexers in (["kinozal-magnet"], ["kinozal"]):
+        return KINOZAL_FEEDS, False
     if indexers == ["rutracker-ru"]:
         return RUTRACKER_RU_FEEDS, False
     extra = [("", "101183")] if "rutracker-ru" in indexers else [("", "3020"), ("Blu-ray", "3020"), ("2160p", "3020")]

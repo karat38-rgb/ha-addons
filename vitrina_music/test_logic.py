@@ -38,6 +38,10 @@ def run_all():
           not any(q in ("Live", "Concert", "Blu-ray", "Blu-ray Audio", "LPCM") for q, _ in feeds),
           f"feeds={feeds}")
     check("2d. rutracker-ru browses 101183 with empty q", ("", "101183") in feeds)
+    app.OPT["jackett_indexers"] = ["kinozal-magnet"]
+    kfeeds, kbf = app.active_feeds()
+    check("2e. kinozal-magnet uses dedicated Atmos/SACD/Hi-Res feeds",
+          kbf is False and ("Atmos", "3000,3020,3040") in kfeeds and ("SACD", "3000,3040") in kfeeds)
 
     # 3. parse()
     p_flac = app.parse({"title": "Fresh Fox - Seven (2026) FLAC", "cats": [3040]})
