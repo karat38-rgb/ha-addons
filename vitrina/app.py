@@ -4155,7 +4155,7 @@ def downloads_view():
                 ep_info = dict(ep_raw)
         pct = 100 if done else int(((t or {}).get("percentDone") or 0) * 100)
         tot_b = (t or {}).get("sizeWhenDone") or (t or {}).get("totalSize") or (r["size"] or 0)
-        left_b = (t or {}).get("leftUntilDone") if t is not None else tot_b
+        left_b = 0 if done else ((t or {}).get("leftUntilDone") if t is not None else tot_b)
         got_gb = round(max(0, tot_b - (left_b or 0)) / 2**30, 1) if tot_b else 0
         tot_gb = round(tot_b / 2**30, 1) if tot_b else 0
         releases = [v]
@@ -5653,9 +5653,9 @@ function rel(f,r){
    ${audio(r.audio)}
    ${vid?`<div class="vid tn">${esc(vid)}</div>`:''}
    <div class="t tn">${seedDot(r.sid||0)} <span>${r.sid||0} сид · ${esc(r.trackers.join(', '))} · ${ago(r.created)}</span></div>
-   <div class="acts">${BR?brActs(r):(r.vs==='Это ваша копия'?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${r.hash}" ${f.col?`data-col="${esc(f.col)}"`:''} ${r.vs&&f.have&&f.have.length?`data-repl="${esc(f.have.join('; '))}"`:''}>${r.downloaded?'В загрузках ✓':r.vs&&f.have&&f.have.length?'Заменить':'Скачать'}</button>`)+
+   <div class="acts">${BR?brActs(r):(f.dl&&r.tag!=='Другая раздача'?(f.dl.state&&f.dl.state.includes('Коллекции')?'<button class="btn dl" data-gocol="1">В Коллекцию ›</button>':''):(r.vs==='Это ваша копия'?'':`<button class="btn dl ${r.downloaded?'done':''}" data-dl="${r.hash}" ${f.col?`data-col="${esc(f.col)}"`:''} ${r.vs&&f.have&&f.have.length?`data-repl="${esc(f.have.join('; '))}"`:''}>${r.downloaded?'В загрузках ✓':r.vs&&f.have&&f.have.length?'Заменить':'Скачать'}</button>`))+
    `<button class="btn ico" data-share="${esc(rk)}" title="Поделиться" aria-label="Поделиться">↗</button>`+
-   (BR?'':`<button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button>`)}</div></div>`}
+   (BR||f.dl?'':`<button class="btn" data-hide="${r.hash}" data-film="${esc(f.key)}">Неинтересно</button>`)}</div></div>`}
 function brActs(r){return `<button class="btn dl" data-mag="${esc(r.magnet||'')}">Ссылка</button>`+
   (r.url?`<a class="btn" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" style="display:block;text-align:center;text-decoration:none">Открыть</a>`:'')}
 async function copyText(x){try{await navigator.clipboard.writeText(x);return true}catch(e){}
@@ -5754,10 +5754,10 @@ function card(f){
    <div class="meta"><div class="name">${esc(f.name)}</div>
    ${f.season?`<div class="season">${esc(f.season)}${f.new_season?' <span class="b accent">Новый сезон</span>':''}</div>`:''}
    <div class="sub tn">${esc(sub)}</div>
-   ${dl?`<div class="dlrow"><span class="dlchip ${esc(dl.kind||'dl')}">${esc(DL_LBL[dl.kind]||'Статус')}</span>${dl.tot_gb?`<span class="sub tn" style="margin:0">${dl.got_gb} / ${dl.tot_gb} ГБ</span>`:''}</div>
+   ${dl?`<div class="dlrow"><span class="dlchip ${esc(dl.kind||'dl')}">${esc(DL_LBL[dl.kind]||'Статус')}</span>${dl.tot_gb?`<span class="sub tn" style="margin:0">${dl.done?(dl.tot_gb+' ГБ'):(dl.got_gb+' / '+dl.tot_gb+' ГБ')}</span>`:''}</div>
    <div class="dlst tn ${dl.done?'ok':dl.problem?'bad':''}">${esc(dl.state)}</div>
    ${epGrid(dl.ep)}
-   <div class="dlbar ${esc(dl.kind||'dl')}"><i style="width:${pct}%"></i></div>
+   ${dl.done?'':`<div class="dlbar ${esc(dl.kind||'dl')}"><i style="width:${pct}%"></i></div>`}
    <div class="dlacts">${dl.can_turbo?`<button class="btn turbo${dl.turbo?' on':''}" data-turbo="${esc(dl.hash)}" data-serial="${dl.serial?1:0}">${dl.turbo?'⚡ Стоп турбо':'⚡ Турбо'}</button>`:''}${dl.problem?`<button class="btn" data-findalt="${esc(f.name)}">↻ Найти замену</button>`:''}${dl.cancel?`<button class="btn cancel" data-cancel="${esc(dl.hash)}" data-cname="${esc(f.name)}" data-cgb="${dl.got_gb||0}">Отменить</button>`:''}</div>
    ${dl.problem&&f.releases.length>1?'<div class="sub">Ниже — другие раздачи, можно взять вместо этой</div>':''}`:''}
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
@@ -5892,6 +5892,7 @@ document.addEventListener('click',async e=>{
   const t=e.target;
   if(t.id==='hidtog'){HID_OPEN=!HID_OPEN;document.getElementById('hidlist').classList.toggle('on',HID_OPEN);t.textContent=HID_OPEN?'Скрыть':'Показать';if(HID_OPEN)refreshHidden(true);return}
   if(t.dataset.gotrash){go('trash');return}
+  if(t.dataset.gocol){go('col');return}
   if(t.dataset.findalt){openSearch(t.dataset.findalt);return}
   if(t.dataset.share){const entry=CARD_IDX[t.dataset.share];if(entry)openShare(entry.f,entry.r);return}
   if(t.dataset.unhideFk!==undefined||t.dataset.unhideHx!==undefined){
