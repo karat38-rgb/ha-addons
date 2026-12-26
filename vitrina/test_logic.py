@@ -182,6 +182,128 @@ def run_all():
     check("12b. v4 recalcs plain TrueHD 7.1 ra -> 3", ra_after == 3, f"got {ra_after}")
     check("12c. v4 state flag saved", st_v4 is not None and st_v4["v"] == "1")
 
+    # 13. detect_kind(): аниме-фильм vs аниме-сериал
+    check("13a. anime movie Remux without seasons -> movie",
+          app.detect_kind({"types": ["anime", "movie"], "title": "Princess Mononoke UHD BDRemux 2160p"}) == "movie")
+    check("13b. anime with [Movie] without movie type -> movie",
+          app.detect_kind({"types": ["anime"], "title": "Violet Evergarden [Movie] 2160p"}) == "movie")
+    check("13c. anime with season 1 -> serial",
+          app.detect_kind({"types": ["anime"], "title": "Attack on Titan 1 сезон 2160p"}) == "serial")
+
+    # 14. parse_seasons(): односезонник с сериями без слова «сезон» -> [1]
+    check("14. parse_seasons spider-noir (1-8 серии из 8) -> [1]",
+          app.parse_seasons({"title": "Паук-Нуар (Цветная версия) (1-8 серии из 8) / Spider-Noir / 2026"}) == [1])
+
+    # 15. store(): фильм 2019 и сериал 2024 с одинаковым ключом не склеиваются
+    t_ser = {
+        "title": "Джентльмены (1 сезон: 1-8 серии из 8) / The Gentlemen / 2024",
+        "name": "Джентльмены", "originalname": "The Gentlemen", "relased": 2024,
+        "magnet": "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+        "size": 30 * 2**30, "quality": 2160, "videotype": "hdr", "voices": ["Дубляж"],
+        "seasons": [1], "trackerName": "test",
+    }
+    t_mov = {
+        "title": "Джентльмены / The Gentlemen / 2019 / 4K Blu-Ray Remux (2160p)",
+        "name": "Джентльмены", "originalname": "The Gentlemen", "relased": 2019,
+        "magnet": "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+        "size": 60 * 2**30, "quality": 2160, "videotype": "hdr", "voices": ["Дубляж"],
+        "trackerName": "test",
+    }
+    app.store([
+        ("тестджентльмены:thegentlemen", "serial", t_ser, [], "1111111111111111111111111111111111111111", 1710000000, 60, []),
+        ("тестджентльмены:thegentlemen", "movie", t_mov, [], "2222222222222222222222222222222222222222", 1580000000, 60, []),
+    ])
+    with app.db() as c:
+        fk_ser = c.execute("SELECT film_key FROM releases WHERE hash='1111111111111111111111111111111111111111'").fetchone()["film_key"]
+        fk_mov = c.execute("SELECT film_key FROM releases WHERE hash='2222222222222222222222222222222222222222'").fetchone()["film_key"]
+    check("15. store() separates serial and movie with same base key",
+          fk_ser == "тестджентльмены:thegentlemen" and fk_mov == "тестджентльмены:thegentlemen:movie",
+          f"ser={fk_ser!r} mov={fk_mov!r}")
+
+    # 16. films_view('top', 'serial'): фильтрует несезонные раздачи и показывает год сезона
+    with app.db() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO films(key,kind,name,orig,year,tmdb_id,tmdb_kind,tmdb_done,rating,votes,hidden,why) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("fv_ser:test", "serial", "Тест Сериал", "Test Series", 2026, 999001, "tv", 1, 8.5, 5000, 0, "[]"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO releases(hash,film_key,title,quality,size,ffprobe,voices,rv,ra,score,hidden,created,sid,year,seasons,episodes,why) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("h_s1", "fv_ser:test", "Test Series (1 сезон: 1-8 серии из 8) 2024", 2160, 30 * 2**30,
+             "[]", '["Дубляж"]', 31, 2, 60, 0, 1710000000, 10, 2024, "[1]", "[1,8,8]", "[]"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO releases(hash,film_key,title,quality,size,ffprobe,voices,rv,ra,score,hidden,created,sid,year,seasons,episodes,why) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("h_nos", "fv_ser:test", "Test Series Film 2019 BDRemux", 2160, 60 * 2**30,
+             "[]", '["Дубляж"]', 31, 4, 80, 0, 1580000000, 10, 2019, "[]", "null", "[]"),
+        )
+    fv_s = app.films_view("top", "serial")
+    fv_hits = [x for x in fv_s if x["key"].startswith("fv_ser:test")]
+    check("16a. films_view hides seasonless release in serials",
+          len(fv_hits) == 1 and fv_hits[0]["key"] == "fv_ser:test#1",
+          f"hits={[(x['key'], x['year']) for x in fv_hits]}")
+    check("16b. films_view shows season year 2024 instead of films.year 2026",
+          len(fv_hits) == 1 and fv_hits[0]["year"] == 2024,
+          f"got {fv_hits[0]['year'] if fv_hits else None}")
+
+    # 17. Миграция serial_clean_v1
+    with app.db() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO films(key,kind,name,orig,year,tmdb_id,tmdb_kind,tmdb_done,hidden) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            ("anime_mov:test", "serial", "Дикий робот", "The Wild Robot", 2024, 999002, "movie", 1, 0),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO releases(hash,film_key,title,quality,size,ffprobe,voices,rv,ra,score,hidden,created,sid,year,seasons,episodes) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("h_am", "anime_mov:test", "The Wild Robot 2024 UHD BDRemux", 2160, 50 * 2**30,
+             "[]", '["Дубляж"]', 33, 3, 60, 0, 1720000000, 10, 2024, "[]", "null"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO films(key,kind,name,orig,year,tmdb_id,tmdb_kind,tmdb_done,hidden) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            ("mixed_g:test", "serial", "Джентльмены", "The Gentlemen", 2026, 999003, "tv", 1, 0),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO releases(hash,film_key,title,quality,size,ffprobe,voices,rv,ra,score,hidden,created,sid,year,seasons,episodes) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("h_mg_s1", "mixed_g:test", "The Gentlemen S01 2024", 2160, 30 * 2**30,
+             "[]", '["Дубляж"]', 31, 2, 60, 0, 1710000000, 10, 2024, "[1]", "[1,8,8]"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO releases(hash,film_key,title,quality,size,ffprobe,voices,rv,ra,score,hidden,created,sid,year,seasons,episodes) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("h_mg_m", "mixed_g:test", "The Gentlemen 2019 BDRemux", 2160, 60 * 2**30,
+             "[]", '["Дубляж"]', 32, 4, 80, 0, 1580000000, 10, 2019, "[]", "null"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO films(key,kind,name,orig,year,tmdb_id,tmdb_kind,tmdb_done,hidden) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            ("spider_n:test", "serial", "Паук-Нуар", "Spider-Noir", 2026, 999004, "tv", 1, 0),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO releases(hash,film_key,title,quality,size,ffprobe,voices,rv,ra,score,hidden,created,sid,year,seasons,episodes) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("h_sn", "spider_n:test", "Паук-Нуар (1-8 серии из 8) 2026", 2160, 35 * 2**30,
+             "[]", '["Дубляж"]', 32, 2, 60, 0, 1770000000, 10, 2026, "[]", "[1,8,8]"),
+        )
+    app.serial_clean_v1()
+    with app.db() as c:
+        am_kind = c.execute("SELECT kind FROM films WHERE key='anime_mov:test'").fetchone()["kind"]
+        mg_mov_fk = c.execute("SELECT film_key FROM releases WHERE hash='h_mg_m'").fetchone()["film_key"]
+        mg_mov_row = c.execute("SELECT kind, year, tmdb_done FROM films WHERE key='mixed_g:test:movie'").fetchone()
+        sn_ss = c.execute("SELECT seasons FROM releases WHERE hash='h_sn'").fetchone()["seasons"]
+        st_sc = c.execute("SELECT v FROM state WHERE k='serial_clean_v1'").fetchone()
+    check("17a. serial_clean_v1 moves tmdb_kind=movie without seasons to movie", am_kind == "movie", f"got {am_kind!r}")
+    check("17b. serial_clean_v1 splits mixed movie into :movie film",
+          mg_mov_fk == "mixed_g:test:movie" and mg_mov_row is not None and mg_mov_row["kind"] == "movie"
+          and mg_mov_row["year"] == 2019 and mg_mov_row["tmdb_done"] == 0,
+          f"fk={mg_mov_fk!r} row={dict(mg_mov_row) if mg_mov_row else None}")
+    check("17c. serial_clean_v1 fills seasons='[1]' when episodes present", sn_ss == "[1]", f"got {sn_ss!r}")
+    check("17d. serial_clean_v1 state flag saved", st_sc is not None and st_sc["v"] == "1")
+
     if failed:
         print(f"\nFAILED {len(failed)} check(s).")
         sys.exit(1)

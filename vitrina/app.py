@@ -349,6 +349,8 @@ CONCERT_RE = re.compile(r"концерт|\bin concert\b|\bconcert\b|\blive (?:in
 
 CONCERT_MOVIE_RE = re.compile(r"\bin concert\b|\blive (?:in|at|from|on)\b|\bunplugged\b|\bworld tour\b|концертн\w* (?:тур|фильм)", re.I)
 CONCERT_EXCLUDE_RE = re.compile(r"\b(?:we|you|they|to|i)\s+live\s+(?:in|at|from|on)\b", re.I)
+HARD_SERIAL_TYPES = {"serial", "multserial", "docuserial"}
+MOVIE_MARKER_RE = re.compile(r"\b(?:bdremux|blu-?ray\s*remux|uhd\s*bdremux)\b|\[movie\]|\(фильм\)", re.I)
 
 
 def is_concert(t):
@@ -358,6 +360,23 @@ def is_concert(t):
     if types & {"tvshow", "documovie", "docuserial"}:
         return bool(CONCERT_RE.search(title))
     return "movie" in types and bool(CONCERT_MOVIE_RE.search(title)) and not CONCERT_EXCLUDE_RE.search(title)
+
+
+def detect_kind(t):
+    """Единое определение типа раздачи: concert / serial / movie.
+    Для неоднозначных типов tvshow/anime требуем явных сезонов/серий либо отсутствия признаков полнометражного фильма."""
+    if is_concert(t):
+        return "concert"
+    types = set(t.get("types") or [])
+    if types & HARD_SERIAL_TYPES:
+        return "serial"
+    if types & {"tvshow", "anime"}:
+        title = t.get("title") or ""
+        if parse_seasons(t) or parse_episodes(title):
+            return "serial"
+        if not (types & {"movie", "multfilm"}) and not MOVIE_MARKER_RE.search(title):
+            return "serial"
+    return "movie"
 
 
 def title_audio(title):
@@ -478,6 +497,8 @@ def parse_seasons(t):
             a = int(m[1]); b = int(m[2]) if m[2] else a
             if 0 < a <= b < 100:
                 return list(range(a, b + 1))
+    if parse_episodes(title) is not None:
+        return [1]
     return []
 
 
@@ -536,10 +557,9 @@ def sync_once():
                 if not t.get("title") or not t.get("magnet"):
                     continue
                 created = parse_dt(t.get("createTime"))
-                types = set(t.get("types") or [])
-                kind = "serial" if types & SERIAL_TYPES else "movie"
-                if is_concert(t):
-                    t["concert"], kind = True, "concert"
+                kind = detect_kind(t)
+                if kind == "concert":
+                    t["concert"] = True
                 ff = t.get("ffprobe") or []
                 f = classify(t, ff)
                 if not wanted(t, f, kind):
@@ -568,6 +588,9 @@ def store(rows):
     now = time.time()
     with LOCK, db() as c:
         for key, kind, t, ff, h, created, sc, why in rows:
+            existing_f = c.execute("SELECT kind FROM films WHERE key=?", (key,)).fetchone()
+            if existing_f and existing_f["kind"] != kind and kind != "concert" and existing_f["kind"] != "concert":
+                key = "%s:%s" % (key, kind)
             c.execute("""INSERT INTO films(key,kind,name,orig,year,first_seen) VALUES(?,?,?,?,?,?)
                          ON CONFLICT(key) DO NOTHING""",
                       (key, kind, t.get("name") or t.get("title"), t.get("originalname") or "",
@@ -761,6 +784,14 @@ def enrich_batch(todo):
                 dt = d.get("release_date") or d.get("first_air_date") or ""
                 if not f["year"] and dt[:4].isdigit():
                     upd["year"] = int(dt[:4])
+                if f["kind"] == "serial" and kind == "movie":
+                    with db() as c2:
+                        has_s = c2.execute(
+                            "SELECT 1 FROM releases WHERE film_key=? AND seasons IS NOT NULL AND seasons!='[]' LIMIT 1",
+                            (f["key"],),
+                        ).fetchone()
+                    if not has_s:
+                        upd["kind"] = "movie"
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 STATUS["last_error"] = "TMDB: ключ не принят (401)"
@@ -4455,7 +4486,14 @@ def films_view(tab, kind):
                 continue
             sig = ()
         else:
-            sig = tuple(json.loads(r["seasons"] or "[]"))
+            ss = json.loads(r["seasons"] or "[]")
+            ep = json.loads(r["episodes"] or "null")
+            if not ss:
+                if ep is not None:
+                    ss = [1]
+                else:
+                    continue
+            sig = tuple(ss)
         fk = canon.get(r["film_key"], r["film_key"])
         if fk is None:
             continue
@@ -4543,9 +4581,11 @@ def films_view(tab, kind):
                 v["episodes"] = episodes_label(ep, tv["episodes"] if tv and len(ss) == 1 else 0)
             views.append(v)
         hs = (hidden_s.get(key, set()) | dl_seasons.get(key, set())) - {0}
+        card_year = (int(tv["air"][:4]) if (tv and (tv["air"] or "")[:4].isdigit()) else (best["year"] or f["year"])) \
+            if kind == "serial" else f["year"]
         out.append({
             "key": key + ("#" + "-".join(map(str, sig)) if kind == "serial" else ""),
-            "name": f["name"], "orig": f["orig"], "year": f["year"],
+            "name": f["name"], "orig": f["orig"], "year": card_year,
             "poster": ("/poster/w342" + f["poster"]) if f["poster"] else "",
             "rating": f["rating"], "votes": f["votes"],
             "directors": json.loads(f["directors"] or "[]"), "genres": f["genres"],
@@ -4859,10 +4899,9 @@ def jacred_search_pull(q, nq):
         if not t.get("title") or not t.get("magnet"):
             continue
         created = parse_dt(t.get("createTime"))
-        types = set(t.get("types") or [])
-        kind = "serial" if types & SERIAL_TYPES else "movie"
-        if is_concert(t):
-            t["concert"], kind = True, "concert"
+        kind = detect_kind(t)
+        if kind == "concert":
+            t["concert"] = True
         ff = t.get("ffprobe") or []
         f = classify(t, ff)
         if not wanted(t, f, kind):
@@ -6264,10 +6303,64 @@ def recalc_rusatmos_ranks():
         log("пересчёт звука (v4): обновлено %d раздач, концертов исправлено %d" % (n, fixed_c))
 
 
+def serial_clean_v1():
+    """Разовая очистка сериалов (v1):
+    1) kind='serial' + tmdb_kind='movie' без сезонов -> movie;
+    2) разделение смешанных карточек (сезоны + несезонные фильмы) на сериал и '<key>:movie';
+    3) проставление seasons='[1]' для односезонников с сериями без номера сезона."""
+    if state_get("serial_clean_v1"):
+        return
+    moved_movies = split_films = fixed_s1 = 0
+    now = time.time()
+    with LOCK, db() as c:
+        for f in c.execute("SELECT key FROM films WHERE kind='serial' AND tmdb_kind='movie'").fetchall():
+            has_s = c.execute(
+                "SELECT 1 FROM releases WHERE film_key=? AND seasons IS NOT NULL AND seasons!='[]' LIMIT 1",
+                (f["key"],),
+            ).fetchone()
+            if not has_s:
+                c.execute("UPDATE films SET kind='movie' WHERE key=?", (f["key"],))
+                moved_movies += 1
+        for f in c.execute("SELECT key, name, orig FROM films WHERE kind='serial'").fetchall():
+            has_s = c.execute(
+                "SELECT 1 FROM releases WHERE film_key=? AND seasons IS NOT NULL AND seasons!='[]' LIMIT 1",
+                (f["key"],),
+            ).fetchone()
+            if not has_s:
+                continue
+            nos = c.execute(
+                "SELECT hash, year FROM releases WHERE film_key=? AND (seasons IS NULL OR seasons='[]') "
+                "AND (episodes IS NULL OR episodes='null')",
+                (f["key"],),
+            ).fetchall()
+            if not nos:
+                continue
+            yrs = [r["year"] for r in nos if r["year"]]
+            new_key = f["key"] + ":movie"
+            c.execute(
+                """INSERT INTO films(key,kind,name,orig,year,first_seen,tmdb_done)
+                   VALUES(?,?,?,?,?,?,0) ON CONFLICT(key) DO NOTHING""",
+                (new_key, "movie", f["name"], f["orig"], min(yrs) if yrs else 0, now),
+            )
+            for r in nos:
+                c.execute("UPDATE releases SET film_key=? WHERE hash=?", (new_key, r["hash"]))
+            split_films += 1
+        fixed_s1 = c.execute(
+            """UPDATE releases SET seasons='[1]'
+               WHERE (seasons IS NULL OR seasons='[]') AND episodes IS NOT NULL AND episodes!='null'
+                 AND film_key IN (SELECT key FROM films WHERE kind='serial')"""
+        ).rowcount
+        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('serial_clean_v1','1')")
+    if moved_movies or split_films or fixed_s1:
+        log("очистка сериалов (v1): в фильмы %d, разделено карточек %d, проставлен 1 сезон %d" % (
+            moved_movies, split_films, fixed_s1))
+
+
 def main_blackroom():
     init_db()
     load_concert_keys()
     recalc_rusatmos_ranks()
+    serial_clean_v1()
     log("Витрина Blackroom: только просмотр, данные присылает домашняя Витрина; TMDB %s" %
         ("ключ есть" if OPT["tmdb_api_key"] else "БЕЗ КЛЮЧА"))
     threading.Thread(target=fv_warm, daemon=True).start()
@@ -6282,6 +6375,7 @@ def main():
     init_db()
     load_concert_keys()
     recalc_rusatmos_ranks()
+    serial_clean_v1()
     log("Витрина: JacRed %s, Transmission %s, TMDB %s" % (
         OPT["jacred_url"], OPT["transmission_url"], "ключ есть" if OPT["tmdb_api_key"] else "БЕЗ КЛЮЧА"))
     threading.Thread(target=worker, daemon=True).start()
