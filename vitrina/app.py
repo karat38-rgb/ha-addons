@@ -5796,7 +5796,7 @@ a{color:inherit}
   <div class="row" id="kindrow"><div class="seg" id="tabs"><button data-v="week" class="on">Неделя</button><button data-v="month">Месяц</button><button data-v="top">Топ</button></div>
     <div class="seg" id="srt" style="display:none"><button data-v="rating" class="on">★</button><button data-v="year">Год</button></div>
     <div class="seg kseg" id="kseg"><button data-k="movie" class="on">Фильмы</button><button data-k="serial">Сериалы</button><button data-k="concert">Концерты</button></div></div>
-  <div class="chips" id="fchips" style="display:none"><button class="chip on" data-fc="all">Все</button><button class="chip" data-fc="dv">4K DV/HDR</button><button class="chip" data-fc="atmos">Atmos</button><button class="chip" data-fc="new">Нет у меня</button><button class="chip" data-fc="top">★ 7.8+</button></div>
+  <div class="chips" id="fchips" style="display:none"><button class="chip on" data-fc="all">Все</button><button class="chip" data-fc="dv">4K DV/HDR</button><button class="chip" data-fc="remux">4K Remux</button><button class="chip" data-fc="atmos">Atmos</button><button class="chip" data-fc="new">Нет у меня</button><button class="chip" data-fc="top">★ 7.8+</button></div>
   <div class="row" id="sndrow" style="display:none"><div class="seg" id="lvl"><button data-v="4" class="on">Atmos HD / DTS:X</button><button data-v="a">Любой Atmos</button><button data-v="3">Без потерь+</button></div></div>
 </div></header>
 <div id="topbars"></div>
@@ -5830,7 +5830,9 @@ function askDlg(title,sub,buttons){return new Promise(res=>{
 function seg(id,key){document.querySelectorAll('#'+id+' button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#'+id+' button').forEach(x=>x.classList.toggle('on',x===b));S[key]=b.dataset.v;load()})}
 seg('tabs','tab');seg('lvl','lvl');seg('srt','srt');
-document.querySelectorAll('#kseg button').forEach(b=>b.onclick=()=>{S.kind=b.dataset.k;load()});
+document.querySelectorAll('#kseg button').forEach(b=>b.onclick=()=>{S.kind=b.dataset.k;
+  if(S.kind==='concert'){FC='all';document.querySelectorAll('#fchips button').forEach(x=>x.classList.toggle('on',x.dataset.fc==='all'))}
+  load()});
 document.querySelectorAll('#fchips button').forEach(b=>b.onclick=()=>{FC=b.dataset.fc;
   document.querySelectorAll('#fchips button').forEach(x=>x.classList.toggle('on',x===b));
   if(DATA[curTK]&&!COL()&&S.tab!=='snd'&&S.tab!=='dl'){document.getElementById('list').innerHTML=filmsHTML(DATA[curTK].d);window.scrollTo(0,0)}});
@@ -6018,11 +6020,12 @@ function restorePos(){const p=POS[curTK];restoring=true;
     window.scrollTo(0,el?el.getBoundingClientRect().top+window.scrollY-hdrB()-(p.off||0):(p.y||0))}
   setTimeout(()=>{restoring=false},400)}
 function filmMatchChip(f){
-  if(FC==='all')return true;
+  if(S.kind==='concert'||FC==='all')return true;
   if(FC==='new')return !(f.have&&f.have.length);
   if(FC==='top')return (f.rating||0)>=7.8;
   const txt=(f.releases||[]).map(r=>(r.badges||[]).map(b=>b[1]).join(' ')).join(' ').toLowerCase();
   if(FC==='dv')return /2160p|4k/.test(txt)&&/dv|hdr/.test(txt);
+  if(FC==='remux')return /2160p|4k/.test(txt)&&/remux/.test(txt);
   if(FC==='atmos')return /atmos|dts:x/.test(txt);
   return true}
 function sndHTML(d){return d.length?`<div class="sub tn" style="padding:0 4px 6px">${d.length} ${S.kind==='serial'?'сериалов':S.kind==='concert'?'концертов':'фильмов'}</div>`+d.map(r=>`<div class="prow has" data-skey="${esc(r.key)}">
@@ -6104,7 +6107,7 @@ async function load1(L){
   document.getElementById('sndrow').style.display=S.tab==='snd'?'':'none';
   document.getElementById('tabs').style.display=S.tab==='snd'?'none':'';
   document.getElementById('srt').style.display=S.tab==='snd'?'':'none';
-  document.getElementById('fchips').style.display=(S.tab!=='snd'&&S.tab!=='dl')?'':'none';
+  document.getElementById('fchips').style.display=(S.tab!=='snd'&&S.tab!=='dl'&&S.kind!=='concert')?'':'none';
   document.querySelectorAll('#kseg button').forEach(b=>b.classList.toggle('on',b.dataset.k===S.kind));
   document.getElementById('htitle').textContent=TITLES[NAV()];
   document.querySelectorAll('#bnav button').forEach(x=>x.classList.toggle('on',x.dataset.nav===NAV()));
