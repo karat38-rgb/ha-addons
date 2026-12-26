@@ -489,6 +489,11 @@ FEEDS = [("", CONCERTS_UHD), ("", CONCERTS_HD), ("Blu-ray", CONCERTS_HD), ("", A
         [("", OST_LOSSLESS)] + [(q, MUSIC_ANY) for q in ("Atmos", "TrueHD", "DTS-HD", "DTS:X", "SACD", "DVD-Audio", "Multichannel", "5.1", "Blu-ray Audio", "LPCM")]
 
 
+RUTRACKER_RU_FEEDS = [
+    ("", "3040"), ("", "101183"), ("FLAC", "3040"), ("24-bit", "3040"),
+    ("Hi-Res", "3040"), ("SACD", "3040"), ("DVD-Audio", "3040"),
+    ("DTS-HD", "3000,3040"), ("Atmos", MUSIC_ANY), ("TrueHD", MUSIC_ANY),
+]
 GENERIC_FEEDS = [
     ("", "3040"), ("FLAC", "3040"), ("24-bit", "3040"), ("Hi-Res", "3040"),
     ("SACD", "3040"), ("DVD-Audio", "3040"), ("DTS-HD", "3000,3040"),
@@ -501,8 +506,9 @@ def active_feeds():
     indexers = [str(x).strip() for x in (OPT.get("jackett_indexers") or ["rutracker-ru"]) if str(x).strip()]
     if "rutracker" in indexers:
         return FEEDS, True
-    extra = [("Live", "101183"), ("Concert", "101183"), ("Blu-ray", "101183")] if "rutracker-ru" in indexers else \
-        [("", "3020"), ("Blu-ray", "3020"), ("2160p", "3020")]
+    if indexers == ["rutracker-ru"]:
+        return RUTRACKER_RU_FEEDS, False
+    extra = [("", "101183")] if "rutracker-ru" in indexers else [("", "3020"), ("Blu-ray", "3020"), ("2160p", "3020")]
     return GENERIC_FEEDS + extra, False
 
 
@@ -514,16 +520,22 @@ def backfill_queries():
 
 
 def run_queries(qs, label):
-    added = 0
+    added = ok_n = 0
+    last_err = None
     for i, (q, cats) in enumerate(qs):
         STATUS["syncing"] = "%s %d/%d" % (label, i + 1, len(qs))
         try:
             added += store(jackett(q, cats))
+            ok_n += 1
         except Exception as e:
-            STATUS["last_error"] = "Jackett: %s" % e
+            last_err = e
             log("запрос «%s» не прошёл: %s" % (q, e))
-            time.sleep(10)
+            time.sleep(5)
         time.sleep(2)
+    if ok_n == 0 and last_err is not None:
+        STATUS["last_error"] = "Jackett: %s" % last_err
+    elif ok_n > 0:
+        STATUS["last_error"] = None
     return added
 
 
@@ -2243,7 +2255,8 @@ async function load(keep){
     const k=S.tab==='top'?(S.kind==='fav'?'':S.kind):S.tab;
     const tab=S.tab==='top'&&S.kind==='fav'?'fav':S.tab;
     const d=await (await fetch(`/api/list?tab=${tab}&kind=${k}&f=${S.f[S.tab]||'good'}&period=${S.period}&cn=${S.cn}&sort=${S.sort}`)).json();
-    list(d,L,S.tab==='dl'?'Сейчас ничего не качается.':S.cn?`Среди ${S.cn==='ru'?'отечественных':'зарубежных'} здесь ничего нет — нажмите «Все» вверху.`:'Пока ничего. Раздачи подтягиваются с трекера раз в полчаса — первый сбор идёт несколько минут.')
+    const fnm=(FL.find(x=>x[0]===(S.f[S.tab]||'good'))||['',''])[1];
+    list(d,L,S.tab==='dl'?'Сейчас ничего не качается.':S.cn?`Среди ${S.cn==='ru'?'отечественных':'зарубежных'} здесь ничего нет — нажмите «Все» вверху.`:`Под фильтр «${fnm}» пока ничего нет — попробуйте «Без потерь 5.1+» или «Всё хорошее».`)
     if(keep)window.scrollTo(0,y)
   }catch(e){if(!keep)L.innerHTML='<div class="empty">Нет связи с витриной</div>'}
   status()}

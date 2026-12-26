@@ -34,6 +34,10 @@ def run_all():
     feeds, rt_bf = app.active_feeds()
     check("2a. rutracker-ru uses generic feeds without rt backfill", rt_bf is False and any(c == "101183" for _, c in feeds))
     check("2b. rutracker-ru never uses empty cat", all(bool(c) for _, c in feeds))
+    check("2c. rutracker-ru drops failing 400 queries",
+          not any(q in ("Live", "Concert", "Blu-ray", "Blu-ray Audio", "LPCM") for q, _ in feeds),
+          f"feeds={feeds}")
+    check("2d. rutracker-ru browses 101183 with empty q", ("", "101183") in feeds)
 
     # 3. parse()
     p_flac = app.parse({"title": "Fresh Fox - Seven (2026) FLAC", "cats": [3040]})
