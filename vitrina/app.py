@@ -3702,11 +3702,31 @@ def collection_view():
     for x in items:
         x.update({k: v for k, v in (best.get(x["id"]) or {}).items() if k != "keys"})
     now = time.time()
+    kept_tmdb, kept_ny = {}, {}
+    for lx in lib:
+        if not (lx.get("loc") and lx.get("path")):
+            continue
+        if lx.get("tmdb"):
+            kept_tmdb.setdefault(int(lx["tmdb"]), []).append(lx)
+        for nm_ in (lx.get("orig"), lx.get("title")):
+            if nm_ and lx.get("year"):
+                kept_ny.setdefault((norm_title(nm_), int(lx["year"])), []).append(lx)
     with db() as c:
         tr = c.execute("SELECT * FROM trash WHERE state IN ('pending','trash','restore','error') ORDER BY ts DESC").fetchall()
     trash = []
     for t in tr:
         x = json.loads(t["item"])
+        cand = kept_tmdb.get(int(x["tmdb"]), []) if x.get("tmdb") else []
+        if not cand and x.get("year"):
+            for nm_ in (x.get("orig"), x.get("title")):
+                if nm_:
+                    cand = kept_ny.get((norm_title(nm_), int(x["year"])), [])
+                    if cand:
+                        break
+        kept_str = ""
+        if cand:
+            kc = max(cand, key=lambda c_: (c_.get("a") or 0, c_.get("v") or 0, c_.get("gb") or 0))
+            kept_str = ("%s · %s ГБ" % (kc.get("label") or "", kc.get("gb") or 0)).strip(" ·")
         st = {"pending": "удаляю…" if not (t["loc"].startswith("pc:") and is_night()) else
               "удалю утром после 8:00 (ночью компьютер не трогаю)",
               "restore": "возвращаю…", "error": "не получилось: %s" % (t["msg"] or "")}.get(t["state"])
@@ -3722,6 +3742,7 @@ def collection_view():
             st = "новая копия (оставили старую) · " + st
         trash.append({"id": t["id"], "title": x.get("title") or x.get("path"), "year": x.get("year") or 0,
                       "replaced": bool(x.get("replaced")),
+                      "old_label": x.get("label") or "", "kept": kept_str,
                       "gb": x.get("gb") or 0, "where": WHERE.get(t["loc"], t["loc"]), "state": st,
                       "can_restore": t["state"] in ("pending", "error") or (t["state"] == "trash" and t["moved"] >= 1000),
                       "can_purge": t["state"] == "trash" and t["moved"] >= 1000})
@@ -5829,7 +5850,7 @@ function colHTML(d){
     const body=d.trash.length?`<div class="colh"><span>Корзина · ${d.trash.length} · <span class="tn">${gbs(g)}</span></span><button class="btn del" data-cpall="1" data-cg="${gbs(g)}" data-cn="${d.trash.length}">Очистить всё</button></div><div class="sub" style="padding:0 2px 10px">Удалённое лежит здесь на том же диске 7 дней (старые копии после замены — 30), потом удаляется навсегда.</div>`+trashHTML(d):'<div class="empty">Корзина пуста.</div>';
     return body+`<div class="hidbox" id="hidbox"><div class="hh"><div><b style="font-size:14px">Скрытые фильмы и раздачи</b><div class="sub" id="hidcnt">Загружаю…</div></div><button class="btn" id="hidtog" style="flex:none;padding:8px 12px;font-size:13px">Показать</button></div><div class="hidlist${HID_OPEN?' on':''}" id="hidlist"></div></div>`}
   return colItems(d)}
-function trashHTML(d){return d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' <span class="tn">('+t.year+')</span>':''}<div class="sub tn">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div></div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">${t.replaced?'Вернуть старую':'Вернуть'}</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить</button>`:''}</div></div>`).join('')}
+function trashHTML(d){return d.trash.map(t=>`<div class="crow trash"><div class="ct"><b>${esc(t.title)}</b>${t.year?' <span class="tn">('+t.year+')</span>':''}<div class="sub tn">${esc(t.state)} · ${t.gb} ГБ · ${esc(t.where)}</div>${t.old_label?`<div class="sub">Удалённая: ${esc(t.old_label)}</div>`:''}${t.kept?`<div class="have tn" style="margin-top:3px">✓ На диске осталась: ${esc(t.kept)}</div>`:`<div class="sub" style="color:var(--acc);margin-top:3px">Замены в коллекции нет</div>`}</div><div class="cbtns">${t.can_restore?`<button class="btn" data-crest="${t.id}">${t.replaced?'Вернуть старую':'Вернуть'}</button>`:''}${t.can_purge?`<button class="btn del" data-cpurge="${t.id}" data-ct="${esc(t.title+(t.year?' ('+t.year+')':''))}" data-cg="${t.gb}" data-cw="${esc(t.where)}">Удалить</button>`:''}</div></div>`).join('')}
 const dupKey=x=>((x.orig||x.title||'').toLowerCase().replace(/[^a-zа-яё0-9]/g,''))+'|'+(x.year||'');
 function colItems(d){
   const cnt={};for(const x of d.items){const k=dupKey(x);cnt[k]=(cnt[k]||0)+1}
