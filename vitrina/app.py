@@ -218,7 +218,8 @@ def audio_tracks(ff):
             "lang": lang, "codec": CODEC.get(codec, codec.upper()), "raw": codec,
             "ch": s.get("channels") or 0, "chl": channels_label(s.get("channels")),
             "kbps": kbps, "title": title,
-            "atmos": bool(re.search(r"\batmos\b", title, re.I)),
+            "atmos": bool(re.search(r"\batmos\b", title, re.I))
+                     or (codec in ("truehd", "eac3") and bool(re.search(r"rus\s?atmos", title, re.I))),
             "profile": s.get("profile") or "",
             "dtsx": bool(re.search(r"dts[:\- ]?x\b", title, re.I)),
         })
@@ -288,7 +289,7 @@ def track_voice(title):
 STUDIO_JUNK = re.compile(
     r"\b(dub|dubbing(?! /)|mvo|dvo|avo|russian|rus|ru|original|custom|rusatmos(?:\.ru)?|atmos|atmosphera|truehd|true-hd|"
     r"dolby|dts(?:-hd)?|ma|hd|x|e-ac-3|eac3|ac3|dd\+?|lpcm|pcm|flac|audio|uncompressed|from|uhd|4k|by|il|"
-    r"bluray|blu-ray|bdremux|remux|web-dl|web|eur|usa|uk|itunes|улучшено|дубляж|русский|многоголосый|профессиональный|кбит/с|kbps|п\.?м|д|dvd|r5)\b|"
+    r"bluray|blu-ray|bdremux|remux|web-dl|web|eur|usa|uk|itunes|улучшено|дубляж|русский|многоголосый|профессиональный|кбит/с|kbps|db|п\.?м|д|dvd|r5)\b|"
     r"\d+(\.\d+)*|@|[\[\]\(\)\|,:+]|-(?=\s)|(?<=\s)-", re.I)
 
 
@@ -1202,6 +1203,15 @@ def release_view(r):
         badges.append(["", "WEB-DL"])
     if not fl["ru_atmos"] and any(is_ru(a) and voice_ok(a) and a["atmos"] and a["raw"] == "eac3" for a in aud):
         badges.append(["", "RU DD+ Atmos"])          # Atmos есть, но звук сжатый
+    if not fl["ru_atmos"]:
+        ru_ll = [a for a in aud if is_ru(a) and voice_ok(a) and audio_rank(a) == 3]
+        if ru_ll:
+            has_dub_ll = any(track_voice(a["title"]) == "dub" for a in ru_ll)
+            has_mvo_ll = any(track_voice(a["title"]) == "mvo" for a in ru_ll)
+            if has_dub_ll:
+                badges.append(["accent", "RU Lossless"])
+            elif has_mvo_ll:
+                badges.append(["", "RU MVO Lossless"])
     if fl["en_atmos"]:
         badges.append(["", "EN " + ("Atmos" if any(a["atmos"] for a in aud if not is_ru(a)) else "TrueHD 7.1")])
     vi = video_info(ff, r["size"])
@@ -1375,11 +1385,11 @@ def episodes_label(ep, total_tmdb):
 
 
 def quality_key(r):
-    """Качество: сезон целиком (если известно), видео, звук."""
+    """Качество: сезон целиком (если известно), приоритет — лучший русский звук, затем видео."""
     ep = json.loads(r["episodes"] or "null") if "episodes" in r.keys() else None
     complete = 0 if (ep and (ep[0] > 1 or (ep[2] and ep[1] < ep[2]))) else 1
     v, a = release_rank(r)
-    return (complete, v, a)
+    return (complete, a, v)
 
 
 def rel_key(r):
@@ -4160,12 +4170,15 @@ def downloads_view():
         tot_gb = round(tot_b / 2**30, 1) if tot_b else 0
         releases = [v]
         if problem:
-            # другие раздачи того же фильма/сезона — можно взять вместо этой
+            # Предлагаем ТОЛЬКО замены с не худшим звуком (ra >= текущей):
+            # если выбран хороший звук, а сидов нет — ждём раздающих, не даунгрейдим.
+            min_a = r["ra"] or 0
             with db() as c:
                 alts = c.execute("SELECT * FROM releases WHERE film_key=? AND hidden=0 AND downloaded=0",
                                  (r["film_key"],)).fetchall()
-            alts = [a for a in alts if (json.loads(a["seasons"] or "[]") == ss if serial
-                                        else not (r["fyear"] and a["year"] and abs(a["year"] - r["fyear"]) > 1))]
+            alts = [a for a in alts if (a["ra"] or 0) >= min_a and (
+                json.loads(a["seasons"] or "[]") == ss if serial
+                else not (r["fyear"] and a["year"] and abs(a["year"] - r["fyear"]) > 1))]
             alts.sort(key=lambda a: (1 if (a["sid"] or 0) > 0 else 0,) + rel_key(a), reverse=True)
             for a in alts[:3]:
                 av = release_view(a)
@@ -5759,7 +5772,7 @@ function card(f){
    ${epGrid(dl.ep)}
    ${dl.done?'':`<div class="dlbar ${esc(dl.kind||'dl')}"><i style="width:${pct}%"></i></div>`}
    <div class="dlacts">${dl.can_turbo?`<button class="btn turbo${dl.turbo?' on':''}" data-turbo="${esc(dl.hash)}" data-serial="${dl.serial?1:0}">${dl.turbo?'⚡ Стоп турбо':'⚡ Турбо'}</button>`:''}${dl.problem?`<button class="btn" data-findalt="${esc(f.name)}">↻ Найти замену</button>`:''}${dl.cancel?`<button class="btn cancel" data-cancel="${esc(dl.hash)}" data-cname="${esc(f.name)}" data-cgb="${dl.got_gb||0}">Отменить</button>`:''}</div>
-   ${dl.problem&&f.releases.length>1?'<div class="sub">Ниже — другие раздачи, можно взять вместо этой</div>':''}`:''}
+   ${dl.problem?(f.releases.length>1?'<div class="sub">Ниже — только раздачи с не худшим звуком</div>':'<div class="sub">Жду раздающих — замены с худшим звуком не предлагаю</div>'):''}`:''}
    ${f.why.length?`<div class="why">${esc(f.why.slice(0,4).join(' · '))}</div>`:''}
    ${f.have&&f.have.length?`<div class="have">${f.col?'У вас':'У вас есть'}: ${esc(f.have.join('; '))}${f.have_dl?`<div class="sub" style="font-size:11px">${esc(f.have_dl)}</div>`:''}</div>`:''}
    ${f.have_audio?`<div class="hvaud"><div class="hvt">Ваши дорожки</div>${audio(f.have_audio)}${f.have_src?`<div class="hvs">${esc(f.have_src)}</div>`:''}</div>`:''}
@@ -6024,9 +6037,31 @@ PAGE_BR = (PAGE.replace("const BR=0;", "const BR=1;", 1)
 MANIFEST_BR = json.dumps(dict(json.loads(MANIFEST), name="Витрина Blackroom", short_name="Blackroom"))
 
 
+def recalc_rusatmos_ranks():
+    """Разовый пересчёт rv/ra для раздач с RUSATMOS в дорожках (ранее не распознавался как Atmos)."""
+    if state_get("rusatmos_recalc_v1"):
+        return
+    n = 0
+    with LOCK, db() as c:
+        rows = c.execute("SELECT hash, film_key, title, voices, quality, videotype, size, ffprobe, rv, ra FROM releases WHERE lower(ffprobe) LIKE '%rusatmos%' OR lower(ffprobe) LIKE '%rus atmos%'").fetchall()
+        for r in rows:
+            t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"),
+                 "quality": r["quality"], "videotype": r["videotype"], "size": r["size"],
+                 "concert": r["film_key"] in CONCERT_KEYS}
+            fl = classify(t, json.loads(r["ffprobe"] or "[]"))
+            v, a = rank_tf(t, fl)
+            if v != (r["rv"] or 0) or a != (r["ra"] or 0):
+                c.execute("UPDATE releases SET rv=?, ra=? WHERE hash=?", (v, a, r["hash"]))
+                n += 1
+        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('rusatmos_recalc_v1','1')")
+    if n:
+        log("пересчёт RUSATMOS: обновлено %d раздач" % n)
+
+
 def main_blackroom():
     init_db()
     load_concert_keys()
+    recalc_rusatmos_ranks()
     log("Витрина Blackroom: только просмотр, данные присылает домашняя Витрина; TMDB %s" %
         ("ключ есть" if OPT["tmdb_api_key"] else "БЕЗ КЛЮЧА"))
     threading.Thread(target=fv_warm, daemon=True).start()
@@ -6039,6 +6074,8 @@ def main():
     import signal
     signal.signal(signal.SIGTERM, on_stop)
     init_db()
+    load_concert_keys()
+    recalc_rusatmos_ranks()
     log("Витрина: JacRed %s, Transmission %s, TMDB %s" % (
         OPT["jacred_url"], OPT["transmission_url"], "ключ есть" if OPT["tmdb_api_key"] else "БЕЗ КЛЮЧА"))
     threading.Thread(target=worker, daemon=True).start()
