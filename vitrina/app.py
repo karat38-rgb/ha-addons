@@ -1263,16 +1263,25 @@ def audio_rank(a):
 
 
 def main_ru_track(aud, rel_title=""):
-    """Русская дорожка, по которой судим о звуке: дубляж, если есть; иначе многоголосый; иначе любая русская.
-    Авторские и двухголосые переводы не перебивают дубляж, даже если они без потерь."""
-    # одно-/двухголосые (авторские) не учитываем вовсе — решение Димы 06.12
+    """Русская дорожка, по которой судим о звуке: сначала класс звука (Atmos > Lossless 5.1 > 5.1 > 2.0),
+    при равном классе дубляж главнее многоголосого, затем Blu-Ray/лицензия, Atmos, каналы и битрейт.
+    Авторские (AVO) и двухголосые (DVO) переводы не учитываются."""
     ru = [a for a in aud if is_ru(a) and voice_ok(a)]
     dub = [a for a in ru if track_voice(a["title"]) == "dub"]
     mvo = [a for a in ru if track_voice(a["title"]) == "mvo"]
-    pool, kind = (dub, "дубляж") if dub else (mvo, "многоголосый") if mvo else (ru, "")
+    pool = (dub + mvo) if (dub or mvo) else ru
     if not pool:
         return None, ""
-    tr = max(pool, key=lambda a: (audio_rank(a), a["atmos"], a["ch"], a["kbps"] or 0))
+    tr = max(pool, key=lambda a: (
+        audio_rank(a),
+        1 if track_voice(a["title"]) == "dub" else 0,
+        1 if re.search(r"blu-?ray|\bbd\b|лиценз|license", a["title"] or "", re.I) else 0,
+        a["atmos"],
+        a["ch"],
+        a["kbps"] or 0,
+    ))
+    tv = track_voice(tr["title"])
+    kind = "дубляж" if tv == "dub" else "многоголосый" if tv == "mvo" else ""
     if not kind:
         # у дорожки не подписан перевод — берём из названия раздачи
         kind = "дубляж" if re.search(r"\bДБ\b|дубляж|\bDub\b", rel_title, re.I) else \
@@ -3625,6 +3634,10 @@ def col_best(lib, wait=False):
         x = by_key[k]
         hv, ha = x.get("v") or 0, x.get("a") or 0
         conc = any(fk in CONCERT_KEYS for fk in ks)
+        if not conc and x.get("ff"):
+            tr_, _ = main_ru_track(audio_tracks(x["ff"]), x.get("trel") or "")
+            if tr_:
+                ha = max(ha, audio_rank(tr_))
         # Если ваш файл совпадает по размеру с одной из раздач — не предлагаем её же и берём её ранг/подпись (если в файле пустые или общие теги)
         real_label = ""
         sz = (x.get("gb") or 0) * 2**30
@@ -6199,12 +6212,17 @@ MANIFEST_BR = json.dumps(dict(json.loads(MANIFEST), name="Витрина Blackro
 
 
 def recalc_rusatmos_ranks():
-    """Разовый пересчёт rv/ra/score/why для раздач с RUSATMOS в дорожках (ранее не распознавался как Atmos)."""
-    if state_get("rusatmos_recalc_v2"):
+    """Разовый пересчёт rv/ra/score/why для раздач с RUSATMOS и MVO/многоголосыми дорожками."""
+    if state_get("audio_recalc_v3"):
         return
     n = 0
     with LOCK, db() as c:
-        rows = c.execute("SELECT hash, film_key, title, voices, quality, videotype, size, ffprobe, rv, ra, score, why FROM releases WHERE lower(ffprobe) LIKE '%rusatmos%' OR lower(ffprobe) LIKE '%rus atmos%'").fetchall()
+        rows = c.execute(
+            "SELECT hash, film_key, title, voices, quality, videotype, size, ffprobe, rv, ra, score, why "
+            "FROM releases WHERE length(ffprobe) > 2 AND ("
+            "lower(ffprobe) LIKE '%rusatmos%' OR lower(ffprobe) LIKE '%rus atmos%' OR "
+            "lower(ffprobe) LIKE '%mvo%' OR lower(ffprobe) LIKE '%многогол%' OR lower(ffprobe) LIKE '%пм%')"
+        ).fetchall()
         for r in rows:
             t = {"title": r["title"], "voices": json.loads(r["voices"] or "[]"),
                  "quality": r["quality"], "videotype": r["videotype"], "size": r["size"],
@@ -6216,9 +6234,9 @@ def recalc_rusatmos_ranks():
             if v != (r["rv"] or 0) or a != (r["ra"] or 0) or sc != (r["score"] or 0) or why_j != (r["why"] or "[]"):
                 c.execute("UPDATE releases SET rv=?, ra=?, score=?, why=? WHERE hash=?", (v, a, sc, why_j, r["hash"]))
                 n += 1
-        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('rusatmos_recalc_v2','1')")
+        c.execute("INSERT OR REPLACE INTO state(k,v) VALUES('audio_recalc_v3','1')")
     if n:
-        log("пересчёт RUSATMOS: обновлено %d раздач" % n)
+        log("пересчёт звука (v3): обновлено %d раздач" % n)
 
 
 def main_blackroom():
