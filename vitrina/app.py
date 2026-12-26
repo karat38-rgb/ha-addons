@@ -1128,15 +1128,16 @@ BR_GET = {"/", "/index.html", "/manifest.webmanifest", "/icon.png", "/apple-touc
 SID = {"v": ""}
 
 
-def transmission(method, args):
+def transmission(method, args, timeout=None):
     o = OPT
+    tmo = timeout if timeout is not None else (90 if method == "torrent-remove" else 20)
     auth = (o["transmission_user"], o["transmission_password"]) if o["transmission_password"] else None
     for _ in range(3):
         with SID_LOCK:
             sid = SID["v"]
         try:
             return http_json(o["transmission_url"], {"method": method, "arguments": args},
-                             headers={"X-Transmission-Session-Id": sid}, timeout=20, auth=auth)
+                             headers={"X-Transmission-Session-Id": sid}, timeout=tmo, auth=auth)
         except urllib.error.HTTPError as e:
             if e.code == 409:
                 new_sid = e.headers.get("X-Transmission-Session-Id", "")
@@ -1148,6 +1149,21 @@ def transmission(method, args):
                 raise RuntimeError("Transmission не принял логин или пароль")
             raise
     raise RuntimeError("Transmission не выдал ключ сессии")
+
+
+def tr_remove_safe(tid, h, delete_data=True):
+    """Удаление раздачи с увеличенным таймаутом (90 с): если роутер долго удалял большой файл
+    и ответил таймаутом, проверяем, не пропал ли торрент уже — иначе ложная ошибка в замене."""
+    try:
+        return transmission("torrent-remove", {"ids": [tid], "delete-local-data": delete_data}, timeout=90)
+    except (TimeoutError, OSError, urllib.error.URLError) as e:
+        log("Transmission torrent-remove %s: %s — проверяю, удалилась ли раздача" % (h[:8], e))
+        time.sleep(5)
+        ts = torrents_status_now()
+        if ts is not None and h.lower() not in ts:
+            log("Transmission torrent-remove %s: раздача уже удалена после таймаута" % h[:8])
+            return {"result": "success"}
+        raise
 
 
 # ---------------------------------------------------------------- выдача
@@ -2431,7 +2447,7 @@ def replace_job(j, t, rel):
     #    при «рядом» остаются на месте до выбора Димы
     # 4. раздача перенесена на компьютер — с роутера убираем (и её постер с описанием)
     if new_loc.startswith("pc:"):
-        transmission("torrent-remove", {"ids": [t["id"]], "delete-local-data": True})
+        tr_remove_safe(t["id"], h, True)
         router_leftovers(files)
 
     # 5. медиатека: старые копии долой, новая — на их место
@@ -3245,7 +3261,7 @@ def offload_one(t, upd_, lc):
                     if alt:
                         x["path"] = place(xp)
             state_set("library", json.dumps(lib, ensure_ascii=False))
-        transmission("torrent-remove", {"ids": [t["id"]], "delete-local-data": True})
+        tr_remove_safe(t["id"], h, True)
         for f in files:
             zidoo_note("router:download", f["name"], dest, place(f["name"]), t.get("doneDate"))
         router_leftovers(files)
