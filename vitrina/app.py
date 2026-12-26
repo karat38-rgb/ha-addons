@@ -3598,10 +3598,29 @@ def col_best(lib, wait=False):
         short = re.sub(r", (?:RUS )?", " · ", release_label(b), count=1)
         if conc and not b["ra"] and "звук не указан" in short:
             short = short.replace(" · звук не указан", "") + " (звук не указан)"
-        if better and not worse:
-            vs, cls = "Есть лучше: " + short, "up"
-        elif better:
-            vs, cls = "Есть лучше по " + " и ".join(better) + ", но хуже по " + " и ".join(worse), "mix"
+        if ba > ha and bv > hv:
+            vs, cls = "Есть лучше по звуку и видео: " + short, "up"
+        elif ba > ha and bv == hv:
+            vs, cls = "Есть лучше по звуку: " + short, "up"
+        elif ba > ha and bv < hv:
+            vs, cls = "Лучше по звуку (хуже видео): " + short, "mix"
+        elif bv > hv:
+            cur_l = (x.get("label") or "").lower()
+            new_l = short.lower()
+            vdiff = []
+            if "4k" in new_l and "4k" not in cur_l:
+                vdiff.append("4K")
+            if "dv" in new_l and "dv" not in cur_l:
+                vdiff.append("Dolby Vision")
+            elif "hdr" in new_l and "hdr" not in cur_l and "dv" not in cur_l:
+                vdiff.append("HDR")
+            if "remux" in new_l and "remux" not in cur_l:
+                vdiff.append("Remux")
+            vd = ", ".join(vdiff) or "видео"
+            if ba == ha:
+                vs, cls = "По звуку то же самое · лучше видео (%s)" % vd, "vid"
+            else:
+                vs, cls = "У вас звук лучше · есть видео (%s)" % vd, "vid"
         else:
             vs, cls = "У вас лучшая", "ok"
         fresh = max(r["created"] or 0 for r in rs)
@@ -3609,8 +3628,8 @@ def col_best(lib, wait=False):
         n = len(rs)
         out[k] = {"bkey": main, "vs": vs, "vcls": cls, "nrel": n, "fresh": days, "keys": sorted(set(ks))}
         dts, _ = dl_of(x, dates)
-        if cls != "ok" and dts and (b["created"] or 0) > dts:
-            out[k]["after"] = 1         # лучшая раздача вышла уже после того, как вы скачали свою
+        if cls in ("up", "mix") and dts and (b["created"] or 0) > dts:
+            out[k]["after"] = 1         # лучшая по звуку раздача вышла уже после того, как вы скачали свою
     COL_BEST.update(ts=time.time(), sig=sig, data=out)
     return out
 
@@ -5512,7 +5531,7 @@ main{padding:12px 12px calc(env(safe-area-inset-bottom) + 96px)}
 .hvaud{margin:6px 0 4px;padding:8px 10px;border-radius:10px;background:var(--ok2)}
 .hvaud .hvt{font-size:12px;font-weight:600;color:var(--ok);margin-bottom:4px}.hvaud .hvs{font-size:11.5px;color:var(--muted);margin-top:4px}
 .cbadge{display:inline-block;margin-top:4px;font-size:11.5px;font-weight:600;line-height:1.3;padding:2px 7px;border-radius:6px;background:#262a34;color:var(--muted)}
-.cbadge.up{background:var(--ok2);color:var(--ok)}.cbadge.mix{background:var(--acc2);color:var(--acc)}
+.cbadge.up{background:var(--ok2);color:var(--ok)}.cbadge.mix{background:var(--acc2);color:var(--acc)}.cbadge.vid{background:#232732;color:#9aa1ad}
 .cbtns{display:flex;flex-direction:column;gap:6px;flex:none}
 .cbtns .btn{padding:8px 12px;font-size:13px}
 .cpair{border-color:rgba(232,163,61,.5)}.cpair .pwtxt{font-size:12px;color:var(--acc);margin-top:3px;font-weight:600}
@@ -5860,10 +5879,10 @@ function colItems(d){
   const q=COLQ.trim().toLowerCase();
   const base=COLF==='dup'?dups:COLF==='up'?ups:d.items;
   const list=q?base.filter(x=>(x.title+' '+(x.orig||'')).toLowerCase().includes(q)):base;
-  const filt=`<div class="cfilt"><input id="colq" value="${esc(COLQ)}" placeholder="Поиск по коллекции…" autocomplete="off"><div class="seg" style="flex:none"><button class="${COLF==='all'?'on':''}" data-colf="all">Все (${d.items.length})</button><button class="${COLF==='dup'?'on':''}" data-colf="dup">Дубли${dupFilms?' ('+dupFilms+')':''}</button><button class="${COLF==='up'?'on':''}" data-colf="up">Есть лучше${ups.length?' ('+ups.length+')':''}</button></div></div>`;
+  const filt=`<div class="cfilt"><input id="colq" value="${esc(COLQ)}" placeholder="Поиск по коллекции…" autocomplete="off"><div class="seg" style="flex:none"><button class="${COLF==='all'?'on':''}" data-colf="all">Все (${d.items.length})</button><button class="${COLF==='dup'?'on':''}" data-colf="dup">Дубли${dupFilms?' ('+dupFilms+')':''}</button><button class="${COLF==='up'?'on':''}" data-colf="up">Лучше звук${ups.length?' ('+ups.length+')':''}</button></div></div>`;
   return `<div class="colh"><span>Мои фильмы · ${d.items.length} · <span class="tn">${gbs(d.total_gb)}</span></span></div>`+filt+
     (list.length?list.map(x=>{const isPC=/Компьютер/.test(x.where||'');const ltag=isPC?'ПК':'SSD';
-      return `${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="" onerror="this.style.visibility='hidden'">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' <span class="tn">('+x.year+')</span>':''}<div class="sub"><span class="loc${isPC?' pc':''}">${ltag}</span>${esc(x.label)}</div><div class="sub tn">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · '+x.dl:''}</div>${x.pair?`<div class="pwtxt">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'?' · '+(x.fresh?x.fresh+' дн.':'сегодня'):''}${x.after?' · после загрузки':''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`}).join(''):'<div class="empty">Ничего не нашлось.</div>')}
+      return `${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="" onerror="this.style.visibility='hidden'">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' <span class="tn">('+x.year+')</span>':''}<div class="sub"><span class="loc${isPC?' pc':''}">${ltag}</span>${esc(x.label)}</div><div class="sub tn">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · '+x.dl:''}</div>${x.pair?`<div class="pwtxt">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'&&x.vcls!=='vid'?' · '+(x.fresh?x.fresh+' дн.':'сегодня'):''}${x.after?' · после загрузки':''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`}).join(''):'<div class="empty">Ничего не нашлось.</div>')}
 function wireCol(){const cq=document.getElementById('colq');if(cq)cq.oninput=e=>{COLQ=e.target.value;if(DATA[curTK]){const pos=cq.selectionStart;document.getElementById('list').innerHTML=colHTML(DATA[curTK].d);wireCol();const nq=document.getElementById('colq');if(nq){nq.focus();try{nq.setSelectionRange(pos,pos)}catch(e){}}}};
   const hc=document.getElementById('hidcnt');if(hc)refreshHidden(HID_OPEN)}
 async function refreshHidden(loadList){const hc=document.getElementById('hidcnt'),hl=document.getElementById('hidlist'),tg=document.getElementById('hidtog');if(!hc)return;
