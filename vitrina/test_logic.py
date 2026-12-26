@@ -385,6 +385,10 @@ def run_all():
           app._pack_movie_name({"title": "Железный человек 2", "release_date": "2010-04-28"}, "4K DV Remux", ".mkv")
           == "Железный человек 2 (2010) 4K DV Remux.mkv")
 
+    # 21. Demo-папки пропускаются при сканировании дисков
+    check("21a. LIB_SKIP_DIR_RE skips Demo NEW", bool(app.LIB_SKIP_DIR_RE.search("Demo NEW")))
+    check("21b. LIB_SKIP_DIR_RE keeps normal movie folder", not app.LIB_SKIP_DIR_RE.search("Железный человек (2008) 4K DV Remux"))
+
     if failed:
         print(f"\nFAILED {len(failed)} check(s).")
         sys.exit(1)

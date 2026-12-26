@@ -3729,6 +3729,7 @@ def col_key(x):
 LIB_SYNC_LOCK = threading.Lock()
 LIB_SYNC_TS = 0.0
 LIB_SKIP_DIRS = {TRASH_DIR, "Музыка", "Music", "System Volume Information", "$RECYCLE.BIN", "@eaDir"}
+LIB_SKIP_DIR_RE = re.compile(r"\bdemos?\b|сэмпл|трейлер", re.I)
 LIB_MIN_BYTES = 1 * 2**30
 LIB_SERIAL_DIR_RE = re.compile(r"\bS\d{1,2}\b|сезон\s*\d|\bseason\s*\d", re.I)
 
@@ -3804,7 +3805,7 @@ def _scan_loc_files(loc):
                 continue
             rel = (sub + "/" + nm) if sub else nm
             if ent.is_dir():
-                if LIB_SERIAL_DIR_RE.search(nm):
+                if LIB_SERIAL_DIR_RE.search(nm) or LIB_SKIP_DIR_RE.search(nm):
                     continue
                 if depth == 0:
                     try:
@@ -3934,9 +3935,9 @@ def library_sync(force=False):
                             meta.update(_parse_nfo(fr.read(16384).decode("utf-8", "ignore")))
                     except OSError:
                         pass
-                    # точное совпадение по размеру с раздачей в БД
+                    # точное совпадение по размеру с раздачей в БД (только для полнометражных файлов >= 5 ГБ)
                     tol = max(0.15 * 2**30, sz * 0.003)
-                    matches = [r for r in all_rels if abs((r["size"] or 0) - sz) <= tol]
+                    matches = [r for r in all_rels if abs((r["size"] or 0) - sz) <= tol] if sz >= 5 * 2**30 else []
                     entry = {
                         "tmdb": meta.get("tmdb"), "title": meta.get("title") or path, "orig": meta.get("orig") or "",
                         "year": meta.get("year") or None, "v": meta["v"], "a": meta["a"], "label": meta["label"],
