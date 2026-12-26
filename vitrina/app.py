@@ -5636,7 +5636,7 @@ a{color:inherit}
 <script>
 const BR=0;
 const BR_URL='https://blackroom-kino.duckdns.org';
-const S={tab:'week',kind:'movie',lvl:'4',srt:'rating',dl:'dl'};let pend=null,FC='all',COLF='all',COLQ='',LAST_ST=null,HID_OPEN=false;
+const S={tab:'week',kind:'movie',lvl:'4',srt:'rating',dl:'dl'};let pend=null,FC='all',COLF='all',COLQ='',LAST_ST=null,HID_OPEN=false,DL_DONE_OPEN=false;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(t,undoFn,ms){const e=document.getElementById('toast');e.innerHTML='';const sp=document.createElement('span');sp.textContent=t;e.appendChild(sp);
   if(undoFn){const b=document.createElement('button');b.textContent='Отменить';b.onclick=()=>{e.classList.remove('on');undoFn()};e.appendChild(b)}
@@ -5861,7 +5861,9 @@ function ssdBlock(){if(BR||!LAST_ST||LAST_ST.ssd_free_gb==null)return '';
     <div class="ssdsub"><span>Автоперенос на ПК: &lt; 200 ГБ → до 300 ГБ</span><span>Днём 08:00–23:00</span></div>${hint}</div>`}
 function filmsHTML(d){
   if(S.tab==='dl'){const tr='<a class="trl" href="/transmission/web/">Открыть Transmission ›</a><div class="sub" style="padding:0 4px 6px">Работает дома и с включённым WireGuard, пароль не нужен</div>'+ssdBlock();
-    return tr+(d.length?d.map(card).join(''):'<div class="empty">Сейчас ничего не качается.</div>')}
+    const act=d.filter(x=>!(x.dl&&x.dl.done)),fin=d.filter(x=>x.dl&&x.dl.done);
+    const doneBox=fin.length?`<button class="more" id="dldonetog" style="margin-top:8px;border:1px solid var(--line);border-radius:14px;background:var(--card)">Недавно завершено (${fin.length}) ${DL_DONE_OPEN?'▴':'▾'}</button><div class="extra${DL_DONE_OPEN?' open':''}" id="dldonelist" style="margin-top:10px">${fin.map(card).join('')}</div>`:'';
+    return tr+(act.length?act.map(card).join(''):'<div class="empty">Активных загрузок нет.</div>')+doneBox}
   const list=d.filter(filmMatchChip);
   return list.length?list.map(card).join(''):(d.length?'<div class="empty">Под выбранный фильтр ничего не подошло.</div>':'<div class="empty">Пока ничего подходящего. Новые раздачи подтягиваются раз в полчаса.</div>')}
 function colHTML(d){
@@ -5943,6 +5945,7 @@ async function status(){try{const s=await (await fetch('/api/status')).json();LA
   const dc=document.getElementById('dlcnt');if(dc&&s.dl_active!==undefined){dc.textContent=s.dl_active||'';dc.classList.toggle('warn',!!s.dl_err)}}catch(e){}}
 document.addEventListener('click',async e=>{
   const t=e.target;
+  if(t.id==='dldonetog'){DL_DONE_OPEN=!DL_DONE_OPEN;const l=document.getElementById('dldonelist');if(l)l.classList.toggle('open',DL_DONE_OPEN);t.textContent=t.textContent.replace(/[▾▴]/,DL_DONE_OPEN?'▴':'▾');return}
   if(t.id==='hidtog'){HID_OPEN=!HID_OPEN;document.getElementById('hidlist').classList.toggle('on',HID_OPEN);t.textContent=HID_OPEN?'Скрыть':'Показать';if(HID_OPEN)refreshHidden(true);return}
   if(t.dataset.gotrash){go('trash');return}
   if(t.dataset.gocol){go('col');return}
