@@ -15,6 +15,7 @@ PORT = int(os.environ.get("VM_PORT", "8098"))
 DEFAULTS = {
     "jackett_url": "http://192.168.1.117:9118",
     "jackett_api_key": "",
+    "jackett_indexers": ["rutracker-ru"],
     "transmission_url": "http://192.168.1.1:8090/transmission/rpc",
     "transmission_user": "vitrina",
     "transmission_password": "",
@@ -161,26 +162,56 @@ RU_FORUMS = {9, 81, 106, 208, 239, 281, 402, 424, 425, 441, 469, 475, 539, 667, 
 FOREIGN_FORUMS = {7, 101, 119, 166, 189, 209, 313, 399, 428, 429, 431, 446, 484, 489, 499, 521, 525, 731, 785, 786, 877, 909, 930, 986, 1038, 1039, 1172, 1247, 1248, 1264, 1274, 1330, 1331, 1340, 1362, 1444, 1457, 1665, 1698, 1714, 1715, 1716, 1732, 1756, 1783, 1788, 1789, 1790, 1795, 1799, 2041, 2042, 2080, 2183, 2258, 2267, 2268, 2286, 2287, 2288, 2289, 2351, 2362, 2365, 2366, 2378, 2379, 2388, 2413, 2465, 2497, 2508, 2540}      # вся музыка и музыкальное видео (без аудиокниг)
 
 
+def _map_cats(idx, cats):
+    """Перевод категорий/форумов RuTracker в категории выбранного индексатора Jackett."""
+    if idx == "rutracker":
+        return cats if isinstance(cats, str) else ",".join(str(100000 + c) for c in cats)
+    if isinstance(cats, str):
+        return cats
+    if idx == "rutracker-ru":
+        if any(c in CONCERTS_HD + CONCERTS_UHD for c in cats):
+            return "101183"
+        return "3040"
+    if any(c in CONCERTS_HD + CONCERTS_UHD for c in cats):
+        return "3020"
+    return "3000,3010,3040"
+
+
 def jackett(q, cats):
-    """Поиск Rutracker через Jackett. cats — список номеров форумов или готовая строка Torznab."""
+    """Поиск по одному или нескольким индексаторам Jackett (OPT['jackett_indexers']).
+    Ошибку одного индексатора логируем, не прерывая остальные; исключение — только если упали все."""
     if not OPT["jackett_api_key"]:
         raise RuntimeError("не задан ключ Jackett")
-    cat = cats if isinstance(cats, str) else ",".join(str(100000 + c) for c in cats)
-    u = OPT["jackett_url"] + "/api/v2.0/indexers/rutracker/results/torznab/api?" + urllib.parse.urlencode(
-        {"apikey": OPT["jackett_api_key"], "t": "search", "q": q, "cat": cat})
-    root = ET.fromstring(http_get(u, timeout=240))
+    indexers = [str(x).strip() for x in (OPT.get("jackett_indexers") or ["rutracker-ru"]) if str(x).strip()]
+    if not indexers:
+        indexers = ["all"]
     out = []
-    for it in root.iter("item"):
-        a = {x.get("name"): x.get("value") for x in it.findall(TZ + "attr")}
-        cats_ = [int(x.text) for x in it.findall("category") if (x.text or "").isdigit()]
+    last_err = None
+    ok_any = False
+    for idx in indexers:
+        cat = _map_cats(idx, cats)
+        u = "%s/api/v2.0/indexers/%s/results/torznab/api?" % (OPT["jackett_url"], urllib.parse.quote(idx)) + urllib.parse.urlencode(
+            {"apikey": OPT["jackett_api_key"], "t": "search", "q": q, "cat": cat})
         try:
-            pub = parsedate_to_datetime(it.findtext("pubDate")).timestamp()
-        except Exception:
-            pub = NOW()
-        out.append({"title": it.findtext("title") or "", "url": it.findtext("comments") or it.findtext("guid") or "",
-                    "link": it.findtext("link") or "", "size": int(it.findtext("size") or 0),
-                    "seeders": int(a.get("seeders") or 0), "grabs": int(it.findtext("grabs") or a.get("grabs") or 0),
-                    "pub": pub, "cats": cats_})
+            root = ET.fromstring(http_get(u, timeout=180))
+            ok_any = True
+        except Exception as e:
+            last_err = e
+            log("Jackett[%s] «%s»: %s" % (idx, q, e))
+            continue
+        for it in root.iter("item"):
+            a = {x.get("name"): x.get("value") for x in it.findall(TZ + "attr")}
+            cats_ = [int(x.text) for x in it.findall("category") if (x.text or "").isdigit()]
+            try:
+                pub = parsedate_to_datetime(it.findtext("pubDate")).timestamp()
+            except Exception:
+                pub = NOW()
+            out.append({"title": it.findtext("title") or "", "url": it.findtext("comments") or it.findtext("guid") or "",
+                        "link": it.findtext("link") or "", "size": int(it.findtext("size") or 0),
+                        "seeders": int(a.get("seeders") or 0), "grabs": int(it.findtext("grabs") or a.get("grabs") or 0),
+                        "pub": pub, "cats": cats_, "indexer": idx})
+    if not ok_any and last_err is not None:
+        raise last_err
     return out
 
 
@@ -247,7 +278,7 @@ def parse(it):
     cats = it["cats"]
     low = t.lower()
     forum = next((c - 100000 for c in cats if c > 100000), 0)
-    concert = 3020 in cats or forum in CONCERTS_HD + CONCERTS_UHD
+    concert = 3020 in cats or 101183 in cats or forum in CONCERTS_HD + CONCERTS_UHD
     r = {"title": t, "cat": forum, "kind": "concert" if concert else "music", "artist": "", "album": "",
          "year": None, "genre": "", "src": "", "res": "", "hdr": ""}
     if concert:
@@ -399,12 +430,21 @@ def store(items):
     n = 0
     with LOCK, db() as c:
         for it in items:
-            if not it["url"] or not any(3000 <= x < 3100 and x != 3030 for x in it["cats"]):
+            cats_ = it.get("cats") or []
+            ok_cat = any(3000 <= x < 3100 and x != 3030 for x in cats_) or (101183 in cats_)
+            if not ok_cat and not cats_:
+                ok_cat = bool(re.search(r"\b(?:flac|sacd|dsd|dvd-?a|hi-?res|truehd|dts-?hd|atmos|lpcm|concert|live)\b", it["title"], re.I))
+            if not it["url"] or not ok_cat:
                 continue
-            if any(x - 100000 in NOT_MUSIC for x in it["cats"]) or re.search(r"RUS\(|\bMVO\b|\bAVO\b|дубляж|кар[ао]оке|karaoke|минусовк", it["title"], re.I):
+            if 101183 in cats_ and (it.get("size") or 0) and it["size"] < 500 * 1024 * 1024 \
+                    and not re.search(r"concert|концерт|\blive\b|tour", it["title"], re.I):
                 continue
-            m = re.search(r"t=(\d+)", it["url"])
-            tid = m.group(1) if m else it["url"]
+            if any(x - 100000 in NOT_MUSIC for x in cats_) or re.search(r"RUS\(|\bMVO\b|\bAVO\b|дубляж|кар[ао]оке|karaoke|минусовк", it["title"], re.I):
+                continue
+            m = re.search(r"(?:t=|id=)(\d+)", it["url"])
+            raw_id = m.group(1) if m else it["url"]
+            idx = it.get("indexer") or "rutracker"
+            tid = raw_id if idx == "rutracker" else "%s:%s" % (idx, raw_id)
             p = parse(it)
             old = c.execute("SELECT tid FROM rel WHERE tid=?", (tid,)).fetchone()
             if old:
@@ -447,6 +487,23 @@ def reparse_all():
 PARSER_VER = "6"
 FEEDS = [("", CONCERTS_UHD), ("", CONCERTS_HD), ("Blu-ray", CONCERTS_HD), ("", ATMOS)] + [("", [c]) for c in MCH + HIRES] + \
         [("", OST_LOSSLESS)] + [(q, MUSIC_ANY) for q in ("Atmos", "TrueHD", "DTS-HD", "DTS:X", "SACD", "DVD-Audio", "Multichannel", "5.1", "Blu-ray Audio", "LPCM")]
+
+
+GENERIC_FEEDS = [
+    ("", "3040"), ("FLAC", "3040"), ("24-bit", "3040"), ("Hi-Res", "3040"),
+    ("SACD", "3040"), ("DVD-Audio", "3040"), ("DTS-HD", "3000,3040"),
+    ("Atmos", MUSIC_ANY), ("TrueHD", MUSIC_ANY), ("DTS:X", MUSIC_ANY),
+    ("Blu-ray Audio", MUSIC_ANY), ("LPCM", MUSIC_ANY),
+]
+
+
+def active_feeds():
+    indexers = [str(x).strip() for x in (OPT.get("jackett_indexers") or ["rutracker-ru"]) if str(x).strip()]
+    if "rutracker" in indexers:
+        return FEEDS, True
+    extra = [("Live", "101183"), ("Concert", "101183"), ("Blu-ray", "101183")] if "rutracker-ru" in indexers else \
+        [("", "3020"), ("Blu-ray", "3020"), ("2160p", "3020")]
+    return GENERIC_FEEDS + extra, False
 
 
 def backfill_queries():
@@ -506,8 +563,9 @@ def worker():
             if state_get("parser") != PARSER_VER:
                 reparse_all()
                 state_set("parser", PARSER_VER)
-            n = run_queries(FEEDS, "свежие")
-            if not state_get("backfilled"):
+            feeds, use_rt_backfill = active_feeds()
+            n = run_queries(feeds, "свежие")
+            if use_rt_backfill and not state_get("backfilled"):
                 n += run_queries(backfill_queries(), "история")
                 state_set("backfilled", "1")
             for a in favorites():

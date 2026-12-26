@@ -1,7 +1,7 @@
 name: Витрина Музыка
-version: "0.1.18"
+version: "0.1.19"
 slug: vitrina_music
-description: Концерты и альбомы с отличным звуком (Atmos, DTS-HD MA, TrueHD, многоканальный, Hi-Res) с Rutracker через Jackett, кнопка «Скачать» в Transmission.
+description: Концерты и альбомы с отличным звуком (Atmos, DTS-HD MA, TrueHD, многоканальный, Hi-Res, FLAC) через Jackett, кнопка «Скачать» в Transmission.
 arch:
   - amd64
   - aarch64
@@ -16,6 +16,8 @@ webui: "http://[HOST]:[PORT:8098]/"
 options:
   jackett_url: http://192.168.1.117:9118
   jackett_api_key: ""
+  jackett_indexers:
+    - rutracker-ru
   transmission_url: http://192.168.1.1:8090/transmission/rpc
   transmission_user: vitrina
   transmission_password: ""
@@ -47,6 +49,8 @@ options:
 schema:
   jackett_url: url
   jackett_api_key: password
+  jackett_indexers:
+    - str
   transmission_url: url
   transmission_user: str
   transmission_password: password
