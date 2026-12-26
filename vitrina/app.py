@@ -3586,19 +3586,28 @@ def col_best(lib, wait=False):
         x = by_key[k]
         hv, ha = x.get("v") or 0, x.get("a") or 0
         conc = any(fk in CONCERT_KEYS for fk in ks)
-        # Если ваш файл совпадает по размеру с одной из раздач — не предлагаем её же и берём её ранг (если в файле пустые теги)
+        # Если ваш файл совпадает по размеру с одной из раздач — не предлагаем её же и берём её ранг/подпись (если в файле пустые или общие теги)
+        real_label = ""
         sz = (x.get("gb") or 0) * 2**30
         if sz:
             tol = max(0.15 * 2**30, sz * 0.003)
             same = [r for r in rs if abs((r["size"] or 0) - sz) <= tol]
             if same:
+                sm = max(same, key=lambda r: ((r["ra"] or ha) if conc else (r["ra"] or 0), r["rv"] or 0, len(r["ffprobe"] or "")))
                 hv = max(hv, max((r["rv"] or 0) for r in same))
                 ha = max(ha, max(((r["ra"] or ha) if conc else (r["ra"] or 0)) for r in same))
+                if len(sm["ffprobe"] or "") > 2:
+                    rl_ = release_label(sm)
+                    if "?" not in rl_:
+                        real_label = rl_
                 rs = [r for r in rs if abs((r["size"] or 0) - sz) > tol]
                 if not rs:
-                    out[k] = {"bkey": main, "vs": "У вас лучшая", "vcls": "ok", "nrel": len(same),
-                              "fresh": int((now - max(r["created"] or 0 for r in same)) // 86400),
-                              "keys": sorted(set(ks))}
+                    ent = {"bkey": main, "vs": "У вас лучшая", "vcls": "ok", "nrel": len(same),
+                           "fresh": int((now - max(r["created"] or 0 for r in same)) // 86400),
+                           "keys": sorted(set(ks))}
+                    if real_label:
+                        ent["real_label"] = real_label
+                    out[k] = ent
                     continue
         # у концертов звук в раздаче часто не указан — тогда сравниваем только видео
         rank_fn = (lambda r: (r["rv"] or 0, (r["ra"] or ha) if conc else (r["ra"] or 0)))
@@ -3619,7 +3628,7 @@ def col_best(lib, wait=False):
         elif ba > ha and bv < hv:
             vs, cls = "Лучше по звуку (хуже видео): " + short, "mix"
         elif bv > hv:
-            cur_l = (x.get("label") or "").lower()
+            cur_l = (real_label or x.get("label") or "").lower()
             new_l = short.lower()
             vdiff = []
             if "4k" in new_l and "4k" not in cur_l:
@@ -3640,7 +3649,8 @@ def col_best(lib, wait=False):
         fresh = max(r["created"] or 0 for r in rs)
         days = int((now - fresh) // 86400) if fresh else 999
         n = len(rs)
-        out[k] = {"bkey": main, "vs": vs, "vcls": cls, "nrel": n, "fresh": days, "keys": sorted(set(ks))}
+        out[k] = {"bkey": main, "vs": vs, "vcls": cls, "nrel": n, "fresh": days, "keys": sorted(set(ks)),
+                  **({"real_label": real_label} if real_label else {})}
         dts, _ = dl_of(x, dates)
         if cls in ("up", "mix") and dts and (b["created"] or 0) > dts:
             out[k]["after"] = 1         # лучшая по звуку раздача вышла уже после того, как вы скачали свою
@@ -3665,14 +3675,22 @@ def col_card(cid):
         return {"error": "Раздач этого фильма на трекерах нет"}
     d["col"] = cid
     sz = (x.get("gb") or 0) * 2**30
-    # ваши дорожки: из самого файла (опись) или из раздачи, с которой файл совпал по размеру
-    if not x.get("ff") and sz:
+    # ваши дорожки: из самого файла (опись) или из раздачи, с которой файл совпал по размеру (также если в MKV пустые теги)
+    cur_aud = audio_tracks(x.get("ff") or [])
+    cur_unsigned = not cur_aud or not any(a["lang"] or a["title"] for a in cur_aud)
+    if cur_unsigned and sz:
         with db() as c:
             q = ",".join("?" * len(e["keys"]))
-            for r in c.execute("SELECT title, size, ffprobe FROM releases WHERE film_key IN (%s)" % q, e["keys"]):
+            matches = []
+            for r in c.execute("SELECT title, size, ffprobe, rv, ra FROM releases WHERE film_key IN (%s)" % q, e["keys"]):
                 if abs((r["size"] or 0) - sz) <= max(0.15 * 2**30, sz * 0.003) and len(r["ffprobe"] or "") > 2:
-                    x = dict(x, ff=json.loads(r["ffprobe"]), tsrc="раздача", trel=r["title"])
-                    break
+                    ra_ = audio_tracks(json.loads(r["ffprobe"]))
+                    if any(a["lang"] or a["title"] for a in ra_):
+                        matches.append(r)
+            if matches:
+                bm = max(matches, key=lambda r: (r["ra"] or 0, r["rv"] or 0, len(r["ffprobe"] or "")))
+                x = dict(x, ff=json.loads(bm["ffprobe"]),
+                         tsrc="раздача_теги" if cur_aud else "раздача", trel=bm["title"])
     if x.get("ff"):
         aud = audio_tracks(x["ff"])
         trel = x.get("trel") or ""
@@ -3682,12 +3700,14 @@ def col_card(cid):
         d["have_audio"] = [{"ru": is_ru(a) and voice_ok(a), "codec": a["codec"], "ch": a["chl"], "kbps": a["kbps"],
                             "title": a["title"], "lang": a["lang"],
                             "nice": track_nice(a, rel_voice if is_ru(a) else "") if is_ru(a) else ""} for a in aud]
-        d["have_src"] = ("Дорожки — по раздаче, с которой ваш файл совпал по размеру" if x.get("tsrc") == "раздача"
+        d["have_src"] = ("Дорожки уточнены по точной раздаче (в самом MKV теги не заполнены)" if x.get("tsrc") == "раздача_теги"
+                         else "Дорожки — по раздаче, с которой ваш файл совпал по размеру" if x.get("tsrc") == "раздача"
                          else "Дорожки — из самого файла") + \
-            ((". Раздача: «%s»" if x.get("tsrc") == "раздача" else ". По размеру совпадает с раздачей «%s»") % trel if trel else "") + \
+            ((". Раздача: «%s»" if x.get("tsrc") in ("раздача", "раздача_теги") else ". По размеру совпадает с раздачей «%s»") % trel if trel else "") + \
             (". В файле язык и перевод не подписаны" if aud and not any(a["lang"] or a["title"] for a in aud) else "")
     dts, dsrc = dl_of(x)
-    d["have"] = ["%s · %s ГБ · %s" % (x.get("label") or "", x.get("gb"), WHERE.get(x.get("loc"), x.get("loc") or "")) +
+    show_lbl = e.get("real_label") or x.get("label") or ""
+    d["have"] = ["%s · %s ГБ · %s" % (show_lbl, x.get("gb"), WHERE.get(x.get("loc"), x.get("loc") or "")) +
                  (" · скачан " + dl_txt(dts) if dts else "")]
     if dts:
         d["have_dl"] = "Дата скачивания — " + dsrc + (
@@ -3733,7 +3753,10 @@ def collection_view():
     items.sort(key=lambda x: (not x.get("pair"), (x["title"] or "").lower().replace("ё", "е"), x.get("pair_role") != "new"))
     best = col_best(lib)
     for x in items:
-        x.update({k: v for k, v in (best.get(x["id"]) or {}).items() if k != "keys"})
+        be = best.get(x["id"]) or {}
+        x.update({k: v for k, v in be.items() if k not in ("keys", "real_label")})
+        if be.get("real_label"):
+            x["label"] = be["real_label"]
     now = time.time()
     kept_tmdb, kept_ny = {}, {}
     for lx in lib:
