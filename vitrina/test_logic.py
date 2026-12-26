@@ -6,15 +6,11 @@
 """
 import json
 import os
+import re
 import sys
 import tempfile
-
-_TMP = tempfile.mkdtemp(prefix="vitrina_test_")
-os.environ["VITRINA_DATA"] = _TMP
-os.environ["BLACKROOM"] = "0"
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import app  # noqa: E402
+import urllib.parse
+import urllib.request
 
 
 def ff_track(codec, ch, lang="rus", title="", bps=None, profile=""):
@@ -31,6 +27,13 @@ def ff_track(codec, ch, lang="rus", title="", bps=None, profile=""):
 
 
 def run_all():
+    tmp = tempfile.mkdtemp(prefix="vitrina_test_")
+    os.environ["VITRINA_DATA"] = tmp
+    os.environ["BLACKROOM"] = "0"
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    global app
+    import app as _app
+    app = _app
     app.init_db()
     failed = []
 
@@ -304,11 +307,191 @@ def run_all():
     check("17c. serial_clean_v1 fills seasons='[1]' when episodes present", sn_ss == "[1]", f"got {sn_ss!r}")
     check("17d. serial_clean_v1 state flag saved", st_sc is not None and st_sc["v"] == "1")
 
+    # 18. Концерты не отсеиваются кино-фильтрами (min_score, tmdb_id, min_year)
+    import time as _t
+    with app.db() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO films(key,kind,name,orig,year,tmdb_done,film_score,hidden,why,genres) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("pf_pompeii:test", "concert", "Pink Floyd: Live at Pompeii", "Pink Floyd: Live at Pompeii",
+             1972, 0, 0, 0, "[]", "музыка"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO releases(hash,film_key,title,quality,size,ffprobe,voices,rv,ra,score,hidden,created,sid,year,seasons,episodes,why) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("h_pf72", "pf_pompeii:test", "Pink Floyd: Live at Pompeii (1972) BDRemux 1080p", 1080, 28 * 2**30,
+             "[]", "[]", 21, 0, 10, 0, _t.time() - 3600, 10, 1972, "[]", "[]", "[]"),
+        )
+    app.load_concert_keys()
+    fc_top = app.films_view("top", "concert")
+    fc_week = app.films_view("week", "concert")
+    check("18a. concert with score<25 and tmdb_done=0 shown in top & week",
+          any(x["key"] == "pf_pompeii:test" for x in fc_top) and any(x["key"] == "pf_pompeii:test" for x in fc_week),
+          f"top={[x['key'] for x in fc_top]} week={[x['key'] for x in fc_week]}")
+    check("18b. film_rejected ignores min_year for concerts",
+          app.film_rejected({"tmdb_done": 1, "genres": "ужасы", "rating": 5.0, "votes": 10, "year": 1972}, "concert") is False)
+    sv_c3 = app.sound_view("3", "rating", "concert")
+    check("18c. sound_view level=3 includes Blu-ray/Remux concert without ffprobe",
+          any(x["key"] == "pf_pompeii:test" for x in sv_c3), f"got {[x['key'] for x in sv_c3]}")
+
     if failed:
         print(f"\nFAILED {len(failed)} check(s).")
         sys.exit(1)
     print("\nALL CHECKS PASSED.")
 
 
+def run_live(base_url="http://192.168.1.117:8099"):
+    """Живой read-only аудит всех вкладок Витрины (запускать после деплоя и перед сдачей)."""
+    base_url = base_url.rstrip("/")
+    failed = []
+    junk_re = re.compile(r"(?:\b(?:krat\d*|thd|core|dublyazh)\b|(?<![а-яё])дублированный\b|-?\d+(?:\.\d+)?\s*db\b|_\{|№)", re.I)
+
+    def get(path, timeout=30):
+        with urllib.request.urlopen(base_url + path, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def check(name, problems):
+        if problems:
+            failed.append((name, problems))
+            print(f"FAIL: {name} ({len(problems)})")
+            for p in problems[:5]:
+                print(f"      - {p}")
+        else:
+            print(f"OK:   {name}")
+
+    # 1. /api/status
+    st = get("/api/status")
+    st_bad = []
+    if st.get("last_error") is not None:
+        st_bad.append(f"last_error={st.get('last_error')!r}")
+    if st.get("tmdb") is not True:
+        st_bad.append(f"tmdb={st.get('tmdb')!r}")
+    check("L1. /api/status healthy", st_bad)
+
+    # 2. Сериалы: без пустого season, без явных фильмов без серий, год сезона совпадает с заголовком r0
+    no_season, movie_in_serial, bad_year = [], [], []
+    seen_s = set()
+    for tab in ("week", "month", "top"):
+        items = get(f"/api/films?tab={tab}&kind=serial")
+        for x in items:
+            key = x.get("key")
+            if key in seen_s:
+                continue
+            seen_s.add(key)
+            name, yr, season = x.get("name") or "", x.get("year") or 0, x.get("season") or ""
+            r0 = (x.get("releases") or [{}])[0]
+            rt = r0.get("title") or ""
+            if not season:
+                no_season.append(f"{tab}: {key} {name!r} ({yr})")
+            if not (r0.get("episodes") or "") and re.search(r"\b(?:bdremux|blu-?ray\s*remux|uhd\s*bdremux)\b|\[movie\]|\(фильм\)", rt, re.I) \
+                    and not re.search(r"сезон|season|\bS\d{1,2}\b|сери[ия]", rt, re.I):
+                movie_in_serial.append(f"{tab}: {key} {name!r} | {rt[:70]}")
+            if yr and not re.search(r"\b(?:19|20)\d{2}\s*[-–]\s*(?:19|20)\d{2}\b", rt):
+                yrs = [int(y) for y in re.findall(r"(?:\(|/\s*)((?:19|20)\d{2})(?:\)|\s*/)", rt)]
+                uniq_yrs = sorted(set(yrs))
+                if len(uniq_yrs) == 1 and abs(uniq_yrs[0] - yr) > 1:
+                    bad_year.append(f"{tab}: {key} card={yr} title={uniq_yrs[0]} | {rt[:65]}")
+    check("L2a. serials all have season", no_season)
+    check("L2b. serials contain no movie remuxes without episodes", movie_in_serial)
+    check("L2c. serials season year matches single title year", bad_year)
+
+    # 3. Концерты: нет драм/мелодрам/комедий/триллеров/боевиков без «музык»
+    bad_conc = []
+    for tab in ("week", "month", "top"):
+        for x in get(f"/api/films?tab={tab}&kind=concert"):
+            gl = (x.get("genres") or "").lower()
+            if gl and "музык" not in gl and any(g in gl for g in ("мелодрам", "драм", "комед", "триллер", "боевик")):
+                bad_conc.append(f"{tab}: {x.get('key')} {x.get('name')!r} [{gl}]")
+    check("L3. concerts have no non-music dramas/movies", bad_conc)
+    top_conc = get("/api/films?tab=top&kind=concert")
+    check("L3b. concerts top tab is non-empty", [] if len(top_conc) > 0 else ["top/concert returned 0 items"])
+
+    # 4. Звук level=4 & level=3
+    s4_bad, s_junk = [], []
+    for lv in ("4", "3"):
+        for x in get(f"/api/sound?level={lv}&kind=movie"):
+            rel = x.get("rel") or ""
+            if junk_re.search(rel):
+                s_junk.append(f"lv{lv}: {x.get('title')!r} -> {rel}")
+            if lv == "4":
+                has_at = bool(re.search(r"atmos|dts[:\- ]?x\b", rel, re.I))
+                if not has_at and re.search(r"truehd\s*7\.1|dts-?hd", rel, re.I):
+                    s4_bad.append(f"{x.get('title')!r} -> {rel}")
+    check("L4a. sound level=4 has no plain TrueHD 7.1 / DTS-HD MA", s4_bad)
+    check("L4b. sound labels have no junk tokens", s_junk)
+
+    # 5. Все ленты: бейджи RU Atmos vs дорожки audio, мусор в nice, 2.0 vs 5.1/lossless MVO
+    badge_bad, nice_junk, mvo_deg = [], [], []
+    for tab, kind in (("top", "movie"), ("top", "serial"), ("month", "movie")):
+        for x in get(f"/api/films?tab={tab}&kind={kind}"):
+            for r in (x.get("releases") or [])[:2]:
+                badges = [b[1] for b in (r.get("badges") or [])]
+                aud = r.get("audio") or []
+                ru_aud = [a for a in aud if a.get("ru")]
+                for a in ru_aud:
+                    nc = a.get("nice") or ""
+                    if junk_re.search(nc):
+                        nice_junk.append(f"{tab}/{kind}: {x.get('name')!r} -> {nc!r}")
+                if any(re.search(r"\bRU\??\s+Atmos\b", b) for b in badges):
+                    ok_at = any(
+                        (a.get("codec") or "") in ("TrueHD", "DD+")
+                        and re.search(r"atmos|rus\s?atmos", a.get("title") or "", re.I)
+                        for a in ru_aud
+                    )
+                    if not ok_at:
+                        badge_bad.append(f"{tab}/{kind}: {x.get('name')!r} badges={badges}")
+                has_mvo_51 = any(
+                    a.get("ch") in ("5.1", "6.1", "7.1", "7.1.4")
+                    and re.search(r"mvo|многогол|hdrezka|lostfilm|tvshows|red head|jaskier|союз видео", a.get("title") or "", re.I)
+                    for a in ru_aud
+                )
+                if has_mvo_51 and any(re.search(r"\b2\.0\b", b) for b in badges):
+                    mvo_deg.append(f"{tab}/{kind}: {x.get('name')!r} badges={badges}")
+    check("L5a. RU Atmos badge matches actual TrueHD/DD+ Atmos track", badge_bad)
+    check("L5b. audio nice labels have no junk tokens", nice_junk)
+    check("L5c. 5.1/lossless MVO not degraded to 2.0 badge", mvo_deg)
+
+    # 6. Коллекция: нет ложных up (Atmos -> не-Atmos или одинаковая подпись)
+    col_bad = []
+    col_data = get("/api/collection")
+    for x in col_data.get("items") or []:
+        if x.get("vcls") == "up":
+            cur = (x.get("label") or "").lower()
+            vs = (x.get("vs") or "").lower()
+            cur_at = "atmos" in cur or "dts:x" in cur or "dts-x" in cur
+            new_at = "atmos" in vs or "dts:x" in vs or "dts-x" in vs
+            if cur_at and not new_at:
+                col_bad.append(f"{x.get('title')!r}: have={x.get('label')!r} vs={x.get('vs')!r}")
+    check("L6. collection vcls=up never downgrades Atmos/DTS:X", col_bad)
+
+    # 7. Загрузки: нет done=True при got_gb==0 и size_gb>0
+    dl_bad = []
+    for x in get("/api/films?tab=dl"):
+        dl = x.get("dl") or {}
+        if dl.get("done") is True and (dl.get("size_gb") or 0) > 0 and (dl.get("got_gb") or 0) == 0:
+            dl_bad.append(f"{x.get('name')!r}: size={dl.get('size_gb')} got={dl.get('got_gb')}")
+    check("L7. downloads done items have got_gb > 0", dl_bad)
+
+    # 8. Поиск + скрытые: Довод открывается через /api/card?full=1
+    srch_bad = []
+    hits = get("/api/search?q=" + urllib.parse.quote("Довод"))
+    if not hits:
+        srch_bad.append("search returned no results for 'Довод'")
+    else:
+        for h in hits[:3]:
+            card = get("/api/card?key=" + urllib.parse.quote(h["key"]) + "&full=1")
+            if card.get("error") or not (card.get("releases") or []):
+                srch_bad.append(f"{h['key']} (hidden={h.get('hidden')}): {card.get('error') or 'no releases'}")
+    check("L8. search hidden film opens in /api/card?full=1", srch_bad)
+
+    if failed:
+        print(f"\nLIVE AUDIT FAILED: {len(failed)} check(s).")
+        sys.exit(1)
+    print("\nALL LIVE CHECKS PASSED.")
+
+
 if __name__ == "__main__":
-    run_all()
+    if len(sys.argv) > 1 and sys.argv[1] == "--live":
+        run_live(sys.argv[2] if len(sys.argv) > 2 else "http://192.168.1.117:8099")
+    else:
+        run_all()

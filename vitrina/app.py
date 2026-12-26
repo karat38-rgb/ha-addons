@@ -752,8 +752,8 @@ def enrich():
         return
     while True:
         with db() as c:
-            todo = c.execute("""SELECT * FROM films WHERE tmdb_done=0 AND hidden=0 AND key IN
-                                (SELECT film_key FROM releases WHERE created>=? OR ra>=3) LIMIT 100""",
+            todo = c.execute("""SELECT * FROM films WHERE tmdb_done=0 AND hidden=0 AND (kind='concert' OR key IN
+                                (SELECT film_key FROM releases WHERE created>=? OR ra>=3)) LIMIT 100""",
                              (time.time() - OPT["lookback_days"] * 86400,)).fetchall()
         if not todo or not enrich_batch(todo):
             return
@@ -1402,7 +1402,7 @@ def owned(f, lib):
 
 def film_rejected(f, kind="movie"):
     """Жёсткие правила: жанры, слабые комедии, старое кино кроме признанной классики."""
-    if not f["tmdb_done"]:
+    if kind == "concert" or not f["tmdb_done"]:
         return False
     genres = [g.strip().lower() for g in (f["genres"] or "").split(",") if g.strip()]
     if any(g.lower() in genres for g in OPT["exclude_genres"]):
@@ -4417,7 +4417,7 @@ def fv_warm():
     """Главные ленты держим собранными: открываются сразу."""
     time.sleep(60)
     while True:
-        for ck in (("top", "movie"), ("week", "movie"), ("month", "movie"), ("top", "serial"), ("week", "serial"), ("week", "concert")):
+        for ck in (("top", "movie"), ("week", "movie"), ("month", "movie"), ("top", "serial"), ("week", "serial"), ("week", "concert"), ("top", "concert")):
             with FV_LOCK:
                 hit = FV_CACHE.get(ck)
             if not hit or time.time() - hit[0] > 1800:
@@ -4504,7 +4504,7 @@ def films_view(tab, kind):
         f = films[key]
         if film_rejected(f, kind):
             continue
-        if tab == "top" and not (f["tmdb_done"] and f["tmdb_id"]):
+        if tab == "top" and kind != "concert" and not (f["tmdb_done"] and f["tmdb_id"]):
             continue           # без TMDB нет ни рейтинга, ни жанров — во «Все времена» не берём
         if kind == "serial":
             if f["tmdb_done"] and ((f["rating"] or 0) < 7.8 or (f["votes"] or 0) < 500):
@@ -4533,10 +4533,13 @@ def films_view(tab, kind):
         if quality_key(fresh[0]) == quality_key(best):
             best = fresh[0]          # свежая не хуже лучшей — её и показываем первой
         total = (f["film_score"] or 0) + best["score"]
-        if total < OPT["min_score"] and tab != "month":
+        if total < OPT["min_score"] and tab != "month" and kind != "concert":
             continue
         newest = max(r["created"] for r in fresh)
-        skey = (-total, -(f["rating"] or 0)) if tab == "top" else (-newest,)
+        if tab == "top" and kind == "concert":
+            skey = (-release_rank(best)[1], -release_rank(best)[0], -(f["rating"] or 0), -newest)
+        else:
+            skey = (-total, -(f["rating"] or 0)) if tab == "top" else (-newest,)
         cands.append((skey, key, sig, f, rs, fresh, best, total, newest, have, hv, ha))
 
     cands.sort(key=lambda x: x[0])
@@ -4796,8 +4799,12 @@ def sound_view(level, sort, kind):
         rows = c.execute("""SELECT r.film_key, r.year, r.ra, r.rv, r.size, r.sid, r.hash, r.title, r.voices, r.quality,
                                    r.videotype, r.ffprobe, r.score, r.episodes, r.seasons
                             FROM releases r JOIN films f ON f.key=r.film_key
-                            WHERE (r.ra>=? OR (? AND lower(r.ffprobe) LIKE '%atmos%')) AND r.hidden=0 AND f.hidden=0
-                              AND f.kind=?""", (4 if any_atmos else level, any_atmos, kind)).fetchall()
+                            WHERE (r.ra>=?
+                                   OR (? AND lower(r.ffprobe) LIKE '%atmos%')
+                                   OR (? AND f.kind='concert' AND (lower(r.title) LIKE '%atmos%' OR lower(r.title) LIKE '%dts:x%' OR lower(r.title) LIKE '%dts-x%'))
+                                   OR (? AND f.kind='concert' AND (lower(r.title) LIKE '%remux%' OR lower(r.title) LIKE '%blu-ray%' OR lower(r.title) LIKE '%bluray%' OR lower(r.title) LIKE '%bdmv%')))
+                              AND r.hidden=0 AND f.hidden=0 AND f.kind=?""",
+                         (4 if any_atmos else level, any_atmos, any_atmos or level == 4, (not any_atmos and level == 3), kind)).fetchall()
         keys = {r["film_key"] for r in rows}
         films = {f["key"]: f for f in c.execute("SELECT * FROM films WHERE key IN (%s)" % ",".join("?" * len(keys)),
                                                    tuple(keys))} if keys else {}
@@ -4812,12 +4819,12 @@ def sound_view(level, sort, kind):
              "videotype": r["videotype"], "size": r["size"]}
         aud = classify(t, json.loads(r["ffprobe"] or "[]"))["aud"]
         if kind == "concert":
-            ca, ctr, _ = concert_audio(aud, r["title"] or "")
+            ca, ctr, cnm = concert_audio(aud, r["title"] or "")
             if any_atmos:
                 good = [a for a in aud if a["atmos"] or audio_rank(a) == 4]
                 if not good and ca < 4:
                     continue
-            elif ca < level:
+            elif ca < level and not (level == 3 and cnm == "звук с диска (обычно без потерь)"):
                 continue
         else:
             tr, tkind = main_ru_track(aud, r["title"] or "")
