@@ -533,6 +533,49 @@ def run_all():
           cb.get("ha") == 4 and cb.get("vcls") == "ok" and not cb.get("real_label"),
           f"got {cb}")
 
+    # 25. Явная формулировка «На трекере лучше звук» и сравнение всех дублей (не только pair)
+    with app.db() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO releases(hash,film_key,title,quality,size,ffprobe,voices,rv,ra,score,hidden,created,sid) "
+            "VALUES('h_mx_1080','mx_reload:test','Матрица: Перезагрузка 2003 1080p Remux',1080,?,?,?,21,3,50,0,1700000000,10)",
+            (int(35 * 2**30), json.dumps([ff_track("truehd", 8, "rus", "Дубляж", bps=4200000)]), '["Дубляж"]'),
+        )
+    mx2_old = {"loc": "pc:1 5Gb", "path": "Matrix - Trilogy/The Matrix- Reloaded.mkv",
+               "title": "Матрица: Перезагрузка", "orig": "The Matrix Reloaded", "year": 2003,
+               "tmdb": 604, "gb": 70.1, "v": 33, "a": 2, "label": "4K DV Remux, RUS 5.1"}
+    app.state_set("library", json.dumps([mx2_old], ensure_ascii=False))
+    app.COL_BEST.update(ts=0, sig="", data={})
+    cb_old = app.col_best([mx2_old], wait=True).get(app.col_key(mx2_old)) or {}
+    check("25a. col_best mix label explicitly says 'На трекере лучше звук'",
+          cb_old.get("vcls") == "mix" and (cb_old.get("vs") or "").startswith("На трекере лучше звук"),
+          f"got {cb_old}")
+
+    dup_items = [
+        {"id": "pc:1 5Gb|old.mkv", "title": "Матрица", "orig": "The Matrix", "year": 1999, "gb": 52.5,
+         "bkey": "матрица:thematrix", "ha": 2, "hv": 33, "label": "4K DV Remux, RUS 5.1",
+         "vs": "На трекере лучше звук (хуже видео): 1080p Remux", "vcls": "mix", "after": 1, "fresh": 10},
+        {"id": "router:download|new.mkv", "title": "Матрица", "orig": "The Matrix", "year": 1999, "gb": 58.8,
+         "bkey": "матрица:thematrix", "ha": 4, "hv": 33,
+         "label": "4K DV Remux, RUS дубляж TrueHD Atmos (RusAtmos)", "vs": "У вас лучшая", "vcls": "ok"},
+    ]
+    app._apply_dup_badges(dup_items, {})
+    check("25b. _apply_dup_badges marks weaker non-pair duplicate as 'Есть дубль лучше' (vid)",
+          dup_items[0]["vcls"] == "vid" and "есть дубль лучше" in dup_items[0]["vs"].lower()
+          and "58.8" in dup_items[0]["vs"] and dup_items[0].get("after") is None
+          and dup_items[1]["vcls"] == "ok" and dup_items[1]["vs"] == "У вас лучшая",
+          f"got {dup_items}")
+
+    pair_items = [
+        {"id": "a", "title": "Изгой-один", "year": 2016, "gb": 66.9, "pair": "p1", "pair_role": "old",
+         "bkey": "rogue1", "ha": 2, "hv": 33, "vs": "Старая копия: хуже по звуку, чем новая", "vcls": "vid"},
+        {"id": "b", "title": "Изгой-один", "year": 2016, "gb": 48.9, "pair": "p1", "pair_role": "new",
+         "bkey": "rogue1", "ha": 4, "hv": 32, "vs": "Новая копия: лучше по звуку · видео проще (HDR vs DV)", "vcls": "ok"},
+    ]
+    app._apply_dup_badges(pair_items, {})
+    check("25c. _apply_dup_badges leaves active pair badges untouched",
+          pair_items[0]["vs"] == "Старая копия: хуже по звуку, чем новая"
+          and pair_items[1]["vs"] == "Новая копия: лучше по звуку · видео проще (HDR vs DV)")
+
     if failed:
         print(f"\nFAILED {len(failed)} check(s).")
         sys.exit(1)
@@ -697,6 +740,29 @@ def run_live(base_url="http://192.168.1.117:8099"):
             if "rusatmos" not in lbl.lower() or x.get("ha") != 4 or x.get("vcls") != "ok":
                 mx_aud_bad.append(f"{x.get('title')!r} ({x.get('gb')}G): ha={x.get('ha')} vcls={x.get('vcls')} lbl={lbl!r}")
     check("L6d. Matrix 1-4 inherit RusAtmos audio directly from quadrology release", mx_aud_bad)
+
+    # L6e. Нет двусмысленной формулировки «Лучше по звуку» без «На трекере»
+    ambig_vs = [
+        f"{x.get('title')!r}: {x.get('vs')!r}"
+        for x in col_data.get("items") or []
+        if (x.get("vs") or "").startswith("Лучше по звуку")
+    ]
+    check("L6e. collection has no ambiguous 'Лучше по звуку' prefix", ambig_vs)
+
+    # L6f. У слабых дублей (без pair) при наличии лучшей локальной копии не предлагается трекер
+    dup_bad = []
+    by_bk = {}
+    for x in col_data.get("items") or []:
+        if not x.get("pair") and x.get("bkey"):
+            by_bk.setdefault(x["bkey"], []).append(x)
+    for bk, grp in by_bk.items():
+        if len(grp) < 2:
+            continue
+        max_ha = max((it.get("ha") or 0) for it in grp)
+        for it in grp:
+            if (it.get("ha") or 0) < max_ha and it.get("vcls") in ("up", "mix"):
+                dup_bad.append(f"{it.get('title')!r} ({it.get('gb')}G): vcls={it.get('vcls')} vs={it.get('vs')!r}")
+    check("L6f. weaker non-pair duplicates point to better local copy instead of tracker", dup_bad)
 
     # 7. Загрузки: нет done=True при got_gb==0 и size_gb>0
     dl_bad = []

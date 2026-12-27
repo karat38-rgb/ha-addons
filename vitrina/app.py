@@ -4416,11 +4416,11 @@ def col_best(lib, wait=False):
         if conc and not b["ra"] and "звук не указан" in short:
             short = short.replace(" · звук не указан", "") + " (звук не указан)"
         if ba > ha and bv > hv:
-            vs, cls = "Есть лучше по звуку и видео: " + short, "up"
+            vs, cls = "На трекере лучше звук и видео: " + short, "up"
         elif ba > ha and bv == hv:
-            vs, cls = "Есть лучше по звуку: " + short, "up"
+            vs, cls = "На трекере лучше звук: " + short, "up"
         elif ba > ha and bv < hv:
-            vs, cls = "Лучше по звуку (хуже видео): " + short, "mix"
+            vs, cls = "На трекере лучше звук (хуже видео): " + short, "mix"
         elif bv > hv:
             cur_l = (real_label or x.get("label") or "").lower()
             new_l = short.lower()
@@ -4542,6 +4542,48 @@ def _pair_badge(role, new_a, new_v, old_a, old_v):
     return "Старая копия", "vid"
 
 
+def _apply_dup_badges(items, raw_by_id):
+    """Для всех не-pair дублей одного фильма: слабые копии указывают на лучшую локальную копию вместо трекера."""
+    by_grp = {}
+    for x in items:
+        if x.get("pair"):
+            continue
+        gk = x.get("bkey") or (
+            (norm_title(x.get("orig") or x.get("title") or "") + "|" + str(x.get("year") or 0))
+            if (x.get("orig") or x.get("title")) and x.get("year") else ""
+        )
+        if gk:
+            by_grp.setdefault(gk, []).append(x)
+
+    def _ha(it):
+        return it.get("ha") if it.get("ha") is not None else (raw_by_id.get(it.get("id"), {}).get("a") or 0)
+
+    def _hv(it):
+        return it.get("hv") if it.get("hv") is not None else (raw_by_id.get(it.get("id"), {}).get("v") or 0)
+
+    for grp in by_grp.values():
+        if len(grp) < 2:
+            continue
+        best_x = max(grp, key=lambda it: (_ha(it), _hv(it), it.get("gb") or 0))
+        b_ha, b_hv = _ha(best_x), _hv(best_x)
+        short_best = re.sub(r", (?:RUS )?", " · ", best_x.get("label") or "", count=1)
+        b_gb = best_x.get("gb") or 0
+        for it in grp:
+            if it is best_x:
+                continue
+            i_ha, i_hv = _ha(it), _hv(it)
+            if i_ha < b_ha:
+                it["vs"] = "Есть дубль лучше: %s (%.1f ГБ)" % (short_best, b_gb)
+                it["vcls"] = "vid"
+                it["after"] = None
+                it["fresh"] = 999
+            elif i_ha == b_ha and i_hv < b_hv:
+                it["vs"] = "Есть дубль с видео лучше (%.1f ГБ)" % b_gb
+                it["vcls"] = "vid"
+                it["after"] = None
+                it["fresh"] = 999
+
+
 def collection_view():
     lib = json.loads(state_get("library", "[]"))
     dates = json.loads(state_get("lib_dates", "{}"))
@@ -4595,6 +4637,7 @@ def collection_view():
         od["vs"], od["vcls"] = _pair_badge("old", na, nv, oa, ov)
         nw["after"] = od["after"] = None
         nw["fresh"] = od["fresh"] = 999
+    _apply_dup_badges(items, raw_by_id)
     now = time.time()
     kept_tmdb, kept_ny = {}, {}
     for lx in lib:
