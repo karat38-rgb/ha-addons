@@ -2838,6 +2838,33 @@ def _pack_movie_name(dp, q, ext):
     return safe_name("%s %s" % (p_title, q)) + ext
 
 
+def _apply_release_meta(entry, rel):
+    """Привязывает описание, ffprobe и ранги видео/звука скачанной раздачи (включая сборники) к файлу в коллекции."""
+    rget = (lambda k, d=None: rel.get(k, d)) if isinstance(rel, dict) else (lambda k, d=None: rel[k] if k in rel.keys() else d)
+    entry["v"] = max(entry.get("v") or 0, rget("rv") or 0)
+    if rget("ra"):
+        entry["a"] = rget("ra")
+    entry["tsrc"] = "раздача"
+    if rget("title"):
+        entry["trel"] = rget("title")
+    if rget("hash"):
+        entry["thash"] = rget("hash")
+    ff_raw = rget("ffprobe") or ""
+    if len(ff_raw) > 2:
+        entry["ff"] = json.loads(ff_raw)
+        rl_ = release_label(rel)
+        if "?" not in rl_:
+            entry["label"] = rl_
+    return entry
+
+
+def _find_torrent_rel_for_path(path, tor_by_top, rel_by_hash):
+    """Находит запись releases по имени верхней папки/файла завершённой раздачи Transmission."""
+    top = (path or "").split("/")[0]
+    h = tor_by_top.get(top)
+    return rel_by_hash.get(h) if h else None
+
+
 def name_pack(t, rel, f, vids):
     """Сборник из нескольких фильмов (трилогия/квадрология): каждый файл получает СВОЁ однозначное имя,
     СВОЙ .nfo и СВОЮ обложку из TMDB-коллекции (никогда не вешаем обложку 1-й части на 2-ю)."""
@@ -2893,6 +2920,18 @@ def name_pack(t, rel, f, vids):
         f_meta = {"name": dp.get("title") or f["name"], "orig": dp.get("original_title") or "", "overview": dp.get("overview") or ""}
         _write_movie_sidecars("router:download", cur_rel, dp, f_meta, overwrite_wrong_tmdb=True)
         done.append(cur_rel.rsplit("/", 1)[-1])
+    # привязываем реальный ffprobe/ранг/описание родительского сборника ко всем файлам в медиатеке
+    with LIB_LOCK:
+        lib = json.loads(state_get("library", "[]"))
+        changed = False
+        for x in lib:
+            xp = x.get("path") or ""
+            if x.get("loc") == "router:download" and (xp == folder_now or xp.startswith(folder_now + "/")):
+                _apply_release_meta(x, rel)
+                changed = True
+        if changed:
+            state_set("library", json.dumps(lib, ensure_ascii=False))
+            COL_BEST["ts"] = 0
     return "коллекция (%d/%d): %s" % (len(done), len(vids), ", ".join(done))
 
 
@@ -4012,14 +4051,31 @@ def library_sync(force=False):
     try:
         LIB_SYNC_TS = now
         active_dl = set()
+        done_tor = {}
+        rel_by_hash = {}
         if OPT.get("transmission_password"):
             try:
-                res = transmission("torrent-get", {"fields": ["name", "percentDone"]})
+                res = transmission("torrent-get", {"fields": ["name", "percentDone", "hashString"]})
                 for t in (res.get("arguments") or {}).get("torrents") or []:
-                    if (t.get("percentDone") or 0) < 1 and t.get("name"):
-                        active_dl.add(t["name"])
+                    nm_ = t.get("name")
+                    if not nm_:
+                        continue
+                    if (t.get("percentDone") or 0) < 1:
+                        active_dl.add(nm_)
+                    elif t.get("hashString"):
+                        done_tor[nm_] = t["hashString"].lower()
             except Exception as e:
                 log("сверка дисков (Transmission):", e)
+        if done_tor:
+            hs_ = sorted(set(done_tor.values()))
+            with db() as c:
+                for r in c.execute(
+                    "SELECT r.hash, r.film_key, r.title, r.size, r.rv, r.ra, r.ffprobe, r.voices, r.quality, r.videotype, "
+                    "f.tmdb_id, f.tmdb_kind, f.name, f.orig, f.year "
+                    "FROM releases r LEFT JOIN films f ON f.key=r.film_key WHERE r.hash IN (%s)" % ",".join("?" * len(hs_)),
+                    hs_,
+                ).fetchall():
+                    rel_by_hash[r["hash"]] = r
 
         online = pc_online()
         targets = ["router:download"] + (DISKS if online else [])
@@ -4071,6 +4127,12 @@ def library_sync(force=False):
                                     added += 1   # сохраняем обновлённую медиатеку
                             except OSError:
                                 pass
+                        # прямая привязка к скачанной раздаче Transmission (в т.ч. для файлов внутри сборников)
+                        if loc == "router:download" and not x.get("thash") and (not x.get("ff") or x.get("tsrc") != "раздача"):
+                            trel_row = _find_torrent_rel_for_path(path, done_tor, rel_by_hash)
+                            if trel_row:
+                                _apply_release_meta(x, trel_row)
+                                added += 1
                         new_lib.append(x)
                         seen_keys.add((loc, path))
                         kept += 1
@@ -4107,31 +4169,33 @@ def library_sync(force=False):
                             meta.update(_parse_nfo(fr.read(16384).decode("utf-8", "ignore")))
                     except OSError:
                         pass
-                    # точное совпадение по размеру с раздачей в БД (только для полнометражных >= 5 ГБ и совпавшего названия!)
-                    tol = max(0.15 * 2**30, sz * 0.003)
-                    matches = [r for r in all_rels if abs((r["size"] or 0) - sz) <= tol and _title_matches_release(path, meta, r)] if sz >= 5 * 2**30 else []
                     entry = {
                         "tmdb": meta.get("tmdb"), "title": meta.get("title") or path, "orig": meta.get("orig") or "",
                         "year": meta.get("year") or None, "v": meta["v"], "a": meta["a"], "label": meta["label"],
                         "gb": round(sz / 2**30, 1), "path": path, "loc": loc, "tsrc": "диск",
                     }
-                    if matches:
-                        bm = max(matches, key=lambda r: (len(r["ffprobe"] or "") > 2, r["ra"] or 0, r["rv"] or 0))
-                        entry["v"] = max(entry["v"], bm["rv"] or 0)
-                        entry["a"] = bm["ra"] or entry["a"]
-                        entry["tsrc"] = "раздача"
-                        entry["trel"] = bm["title"]
-                        if not entry.get("tmdb") and bm["tmdb_id"] and bm["tmdb_kind"] == "movie":
-                            entry["tmdb"] = bm["tmdb_id"]
-                        if not entry.get("orig") and bm["orig"]:
-                            entry["orig"] = bm["orig"]
-                        if not entry.get("year") and bm["year"]:
-                            entry["year"] = bm["year"]
-                        if len(bm["ffprobe"] or "") > 2:
-                            entry["ff"] = json.loads(bm["ffprobe"])
-                            rl_ = release_label(bm)
-                            if "?" not in rl_:
-                                entry["label"] = rl_
+                    trel_row = _find_torrent_rel_for_path(path, done_tor, rel_by_hash) if loc == "router:download" else None
+                    if trel_row:
+                        _apply_release_meta(entry, trel_row)
+                        if not entry.get("tmdb") and trel_row["tmdb_id"] and trel_row["tmdb_kind"] == "movie":
+                            entry["tmdb"] = trel_row["tmdb_id"]
+                        if not entry.get("orig") and trel_row["orig"]:
+                            entry["orig"] = trel_row["orig"]
+                        if not entry.get("year") and trel_row["year"]:
+                            entry["year"] = trel_row["year"]
+                    else:
+                        # точное совпадение по размеру с раздачей в БД (только для полнометражных >= 5 ГБ и совпавшего названия!)
+                        tol = max(0.15 * 2**30, sz * 0.003)
+                        matches = [r for r in all_rels if abs((r["size"] or 0) - sz) <= tol and _title_matches_release(path, meta, r)] if sz >= 5 * 2**30 else []
+                        if matches:
+                            bm = max(matches, key=lambda r: (len(r["ffprobe"] or "") > 2, r["ra"] or 0, r["rv"] or 0))
+                            _apply_release_meta(entry, bm)
+                            if not entry.get("tmdb") and bm["tmdb_id"] and bm["tmdb_kind"] == "movie":
+                                entry["tmdb"] = bm["tmdb_id"]
+                            if not entry.get("orig") and bm["orig"]:
+                                entry["orig"] = bm["orig"]
+                            if not entry.get("year") and bm["year"]:
+                                entry["year"] = bm["year"]
                     new_lib.append(entry)
                     added += 1
 
@@ -4306,10 +4370,15 @@ def col_best(lib, wait=False):
             tr_, _ = main_ru_track(audio_tracks(x["ff"]), x.get("trel") or "")
             if tr_:
                 ha = max(ha, audio_rank(tr_))
-        # Если ваш файл совпадает по размеру с одной из раздач — не предлагаем её же и берём её ранг/подпись (если в файле пустые или общие теги)
+        # Если у файла уже привязана точная скачанная раздача (в т.ч. из сборника) — не перетираем её случайным совпадением по размеру!
+        has_exact_rel = bool(x.get("thash")) or (x.get("tsrc") == "раздача" and bool(x.get("ff")))
         real_label = ""
         sz = (x.get("gb") or 0) * 2**30
-        if sz:
+        if has_exact_rel:
+            th_ = x.get("thash") or ""
+            if th_:
+                rs = [r for r in rs if r["hash"] != th_]
+        elif sz:
             tol = max(0.15 * 2**30, sz * 0.003)
             same = [r for r in rs if abs((r["size"] or 0) - sz) <= tol]
             if same:
@@ -4329,6 +4398,10 @@ def col_best(lib, wait=False):
                         ent["real_label"] = real_label
                     out[k] = ent
                     continue
+        if not rs:
+            out[k] = {"bkey": main, "vs": "У вас лучшая", "vcls": "ok", "nrel": 1, "fresh": 999,
+                      "keys": sorted(set(ks)), "hv": hv, "ha": ha}
+            continue
         # у концертов звук в раздаче часто не указан — тогда сравниваем только видео
         rank_fn = (lambda r: (r["rv"] or 0, (r["ra"] or ha) if conc else (r["ra"] or 0)))
         # сначала — улучшение по звуку (без ухудшения видео, затем с любым видео);
@@ -4401,7 +4474,8 @@ def col_card(cid):
     # ваши дорожки: из самого файла (опись) или из раздачи, с которой файл совпал по размеру (также если в MKV пустые теги)
     cur_aud = audio_tracks(x.get("ff") or [])
     cur_unsigned = not cur_aud or not any(a["lang"] or a["title"] for a in cur_aud)
-    if cur_unsigned and sz:
+    has_exact_rel = bool(x.get("thash")) or (x.get("tsrc") == "раздача" and not cur_unsigned)
+    if cur_unsigned and sz and not has_exact_rel:
         with db() as c:
             q = ",".join("?" * len(e["keys"]))
             matches = []
@@ -4424,6 +4498,7 @@ def col_card(cid):
                             "title": a["title"], "lang": a["lang"],
                             "nice": track_nice(a, rel_voice if is_ru(a) else "") if is_ru(a) else ""} for a in aud]
         d["have_src"] = ("Дорожки уточнены по точной раздаче (в самом MKV теги не заполнены)" if x.get("tsrc") == "раздача_теги"
+                         else "Дорожки — из описания скачанной раздачи" if x.get("thash")
                          else "Дорожки — по раздаче, с которой ваш файл совпал по размеру" if x.get("tsrc") == "раздача"
                          else "Дорожки — из самого файла") + \
             ((". Раздача: «%s»" if x.get("tsrc") in ("раздача", "раздача_теги") else ". По размеру совпадает с раздачей «%s»") % trel if trel else "") + \
@@ -4440,7 +4515,8 @@ def col_card(cid):
         sizes = {r["hash"]: r["size"] or 0 for r in c.execute(
             "SELECT hash, size FROM releases WHERE hash IN (%s)" % ",".join("?" * len(hs)), hs)} if hs else {}
     for v in d["releases"]:
-        if sz and abs(sizes.get(v["hash"], 0) - sz) <= max(0.15 * 2**30, sz * 0.003):
+        if (x.get("thash") and v["hash"] == x.get("thash")) or (
+                not x.get("thash") and sz and abs(sizes.get(v["hash"], 0) - sz) <= max(0.15 * 2**30, sz * 0.003)):
             v["vs"] = "Это ваша копия"
     return d
 

@@ -487,6 +487,52 @@ def run_all():
           app._pack_base_query("Матрица 1-4 UHD DV by 542") == "Матрица",
           f"got {app._pack_base_query('Матрица 1-4 UHD DV by 542')!r}")
 
+    # 24. Прямая привязка описания/ffprobe скачанной раздачи (в т.ч. сборников) к файлам в коллекции
+    mx_rel = {
+        "hash": "f99edb3d16451a80283463eda2a9e8ea1fccacc9", "film_key": "матрицаквадрология:матрицаквадрология",
+        "title": "Матрица. Квадрология / The Matrix. Quadrology / 1999-2021 / UHD BDRemux 2160p | 4K | HDR | Dolby Vision Profile 8 | D",
+        "rv": 33, "ra": 4, "quality": 2160, "videotype": "hdr", "voices": '["Дубляж"]', "size": int(265.9 * 2**30),
+        "ffprobe": json.dumps([
+            ff_track("truehd", 8, "rus", "Dub TrueHD RusATMOS", bps=4972000),
+            ff_track("eac3", 8, "rus", "Dub RusATMOS E-AC-3 Custom by 542", bps=1664000),
+            ff_track("truehd", 8, "eng", "Original TrueHD", bps=4419000),
+        ]),
+    }
+    e_mx = {"loc": "router:download", "path": "Матрица 1-4 UHD DV by 542/Матрица (1999) 4K DV Remux.mkv",
+            "title": "Матрица", "year": 1999, "v": 33, "a": 0, "label": "4K DV Remux, RUS ?", "tsrc": "диск"}
+    app._apply_release_meta(e_mx, mx_rel)
+    check("24a. _apply_release_meta binds thash, ra=4, ffprobe and RusAtmos label from pack",
+          e_mx.get("thash") == mx_rel["hash"] and e_mx.get("a") == 4 and e_mx.get("tsrc") == "раздача"
+          and "RusAtmos" in (e_mx.get("label") or "") and len(e_mx.get("ff") or []) == 3,
+          f"got {e_mx}")
+    found_rel = app._find_torrent_rel_for_path(
+        "Матрица 1-4 UHD DV by 542/Матрица - Перезагрузка (2003) 4K DV Remux.mkv",
+        {"Матрица 1-4 UHD DV by 542": mx_rel["hash"]},
+        {mx_rel["hash"]: mx_rel},
+    )
+    check("24b. _find_torrent_rel_for_path matches file inside pack folder to parent torrent release",
+          found_rel is not None and found_rel["hash"] == mx_rel["hash"])
+    # col_best не должен перетирать label/ha записи с thash случайной раздачей похожего размера
+    with app.db() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO films(key,kind,name,orig,year,tmdb_id,tmdb_kind,tmdb_done,hidden) "
+            "VALUES('mx_reload:test','movie','Матрица: Перезагрузка','The Matrix Reloaded',2003,604,'movie',1,0)"
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO releases(hash,film_key,title,quality,size,ffprobe,voices,rv,ra,score,hidden,created,sid) "
+            "VALUES('h_mx_dd','mx_reload:test','Матрица: Перезагрузка 2003 4K HDR Remux',2160,?,?,?,32,2,50,0,1700000000,10)",
+            (int(76.3 * 2**30), json.dumps([ff_track("ac3", 6, "rus", "Дубляж", bps=640000)]), '["Дубляж"]'),
+        )
+    app.SEARCH_IDX.update(rows=app._search_index(), ts=9999999999)
+    app.COL_BEST.update(ts=0, sig="", data={})
+    mx2_entry = dict(e_mx, path="Матрица 1-4 UHD DV by 542/Матрица - Перезагрузка (2003) 4K DV Remux.mkv",
+                     title="Матрица: Перезагрузка", orig="The Matrix Reloaded", year=2003, tmdb=604, gb=76.3)
+    app.state_set("library", json.dumps([mx2_entry], ensure_ascii=False))
+    cb = app.col_best([mx2_entry], wait=True).get(app.col_key(mx2_entry)) or {}
+    check("24c. col_best trusts bound thash/ff over equal-size DD 5.1 release",
+          cb.get("ha") == 4 and cb.get("vcls") == "ok" and not cb.get("real_label"),
+          f"got {cb}")
+
     if failed:
         print(f"\nFAILED {len(failed)} check(s).")
         sys.exit(1)
@@ -641,6 +687,16 @@ def run_live(base_url="http://192.168.1.117:8099"):
             if any(w in bk for w in ("заклятие", "гемини", "дикийробот", "человекпаук", "conjuring", "gemini", "wildrobot", "spiderman")):
                 mx_bad.append(f"{x.get('title')!r} ({x.get('year')}) -> {bk}")
     check("L6c. Matrix 1-4 have no bogus size-matched TMDB/bkey", mx_bad)
+
+    # L6d. Матрица 1-4 на SSD роутера должны иметь реальный RusAtmos из описания раздачи, а не RUS ? / DD 5.1
+    mx_aud_bad = []
+    for x in col_data.get("items") or []:
+        cid = x.get("id") or ""
+        if "Матрица 1-4" in cid:
+            lbl = x.get("label") or ""
+            if "rusatmos" not in lbl.lower() or x.get("ha") != 4 or x.get("vcls") != "ok":
+                mx_aud_bad.append(f"{x.get('title')!r} ({x.get('gb')}G): ha={x.get('ha')} vcls={x.get('vcls')} lbl={lbl!r}")
+    check("L6d. Matrix 1-4 inherit RusAtmos audio directly from quadrology release", mx_aud_bad)
 
     # 7. Загрузки: нет done=True при got_gb==0 и size_gb>0
     dl_bad = []
