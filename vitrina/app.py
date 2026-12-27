@@ -2786,6 +2786,50 @@ def _collection_parts(tmdb_id):
     return coll.get("name") or bc.get("name") or "", parts
 
 
+def _pack_base_query(text):
+    """Очищает название сборника до базового имени франшизы: 'Матрица. Квадрология' -> 'Матрица'."""
+    s = re.sub(r"[\(\[].*?[\)\]]", " ", text or "")
+    s = re.sub(r"\b(?:квадролог\w*|трилог\w*|дилог\w*|пенталог\w*|антолог\w*|коллекц\w*|сага|все\s+части|"
+               r"quadrilogy|trilogy|anthology|collection|saga|complete)\b", " ", s, flags=re.I)
+    s = re.sub(r"\b\d+\s*[-–]\s*\d+\b", " ", s)
+    s = re.sub(r"\b(?:uhd|dv|dovi|dolby|vision|hdr10\+?|hdr|4k|2160p|1080[pi]|720p|"
+               r"blu-?ray|remux|bdremux|web-?dl|hevc|x26[45]|by\s*\S+)\b", " ", s, flags=re.I)
+    s = re.sub(r"\b(?:19|20)\d{2}\b", " ", s)
+    s = re.sub(r"[.:/\"'«»—–_\-]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _find_collection_tmdb(name, orig, folder, n_vids=2):
+    """Находит TMDB-коллекцию для сборника без tmdb_id (например, 'Матрица. Квадрология')."""
+    cands = []
+    for raw in (name, orig, folder):
+        q = _pack_base_query(raw)
+        if q and len(q) >= 2 and q.lower() not in {c.lower() for c in cands}:
+            cands.append(q)
+    for q in cands:
+        try:
+            res = (tmdb("/search/collection", query=q).get("results") or [])
+            if res:
+                # сначала проверяем коллекцию, у которой хватает частей
+                for c_hit in res[:3]:
+                    coll = tmdb("/collection/%s" % c_hit["id"])
+                    parts = sorted(coll.get("parts") or [], key=lambda p: p.get("release_date") or "9999")
+                    if len(parts) >= n_vids:
+                        return coll.get("name") or c_hit.get("name") or "", parts
+        except Exception as e:
+            log("сборник TMDB /search/collection '%s': %s" % (q, e))
+    for q in cands:
+        try:
+            res = (tmdb("/search/movie", query=q).get("results") or [])
+            for hit in res[:3]:
+                cn, parts = _collection_parts(hit["id"])
+                if len(parts) >= n_vids:
+                    return cn, parts
+        except Exception as e:
+            log("сборник TMDB /search/movie '%s': %s" % (q, e))
+    return "", []
+
+
 def _pack_movie_name(dp, q, ext):
     p_title = dp.get("title") or dp.get("original_title") or ""
     p_year = (dp.get("release_date") or "")[:4]
@@ -2798,8 +2842,13 @@ def name_pack(t, rel, f, vids):
     """Сборник из нескольких фильмов (трилогия/квадрология): каждый файл получает СВОЁ однозначное имя,
     СВОЙ .nfo и СВОЮ обложку из TMDB-коллекции (никогда не вешаем обложку 1-й части на 2-ю)."""
     q = release_label(rel).split(",")[0]
-    coll_name, parts = _collection_parts(f["tmdb_id"])
     top = vids[0]["name"].split("/")[0]
+    if f["tmdb_id"] and f["tmdb_kind"] == "movie":
+        coll_name, parts = _collection_parts(f["tmdb_id"])
+    else:
+        coll_name, parts = _find_collection_tmdb(f["name"] or "", f["orig"] or "", top, len(vids))
+    if not parts:
+        return "не найдена коллекция в TMDB"
     folder_now = top
     # Папку сборника НЕ переименовываем в «Железный человек (2008)»; если в имени нет признака сборника — ставим имя коллекции
     if coll_name and not re.search(r"1[-–]\d|трилог|квадролог|коллекц|антолог|дилог|trilogy|quadrilogy|collection|saga", top, re.I):
@@ -2897,7 +2946,7 @@ def repair_pack(loc, folder, tmdb_id, rename=False):
                                 if (dp.get("release_date") or "")[:4].isdigit():
                                     x["year"] = int(dp["release_date"][:4])
                         state_set("library", json.dumps(lib, ensure_ascii=False))
-                    zidoo_note(loc, rel_path, loc, new_rel)
+                    zidoo_note(loc, rel_path, loc, new_rel, 0)
                     rel_path, renamed_to = new_rel, new_fn
                 except OSError as e:
                     log("repair_pack rename error:", e)
@@ -2917,6 +2966,8 @@ def name_one(t, rel, f):
     vids = [x for x in files if x["name"].lower().endswith(VIDEO_EXT) and x["length"] >= 5 * 2**30]
     if "/BDMV/" not in mv["name"] and len(vids) > 1:
         return name_pack(t, rel, f, vids)
+    if not (f["tmdb_id"] and f["tmdb_kind"] == "movie"):
+        return "нет tmdb_id"
     q = release_label(rel).split(",")[0]
     title = safe_name("%s (%s) %s" % (f["name"] or f["orig"], f["year"] or "", q)) if f["year"] else safe_name("%s %s" % (f["name"], q))
     top = files[0]["name"].split("/")[0]
@@ -3299,7 +3350,7 @@ def naming_tick():
         return
     with db() as c:
         rows = c.execute("""SELECT r.*, f.name fname FROM releases r JOIN films f ON f.key=r.film_key
-                            WHERE r.downloaded=1 AND f.kind='movie' AND f.tmdb_id AND f.tmdb_kind='movie'
+                            WHERE r.downloaded=1 AND f.kind='movie'
                               AND (r.seasons IS NULL OR r.seasons IN ('', '[]'))
                               AND r.hash NOT IN (SELECT hash FROM named)""").fetchall()
     if not rows:
@@ -3732,6 +3783,115 @@ LIB_SKIP_DIRS = {TRASH_DIR, "Музыка", "Music", "System Volume Information"
 LIB_SKIP_DIR_RE = re.compile(r"\bdemos?\b|сэмпл|трейлер", re.I)
 LIB_MIN_BYTES = 1 * 2**30
 LIB_SERIAL_DIR_RE = re.compile(r"\bS\d{1,2}\b|сезон\s*\d|\bseason\s*\d", re.I)
+LIB_STOP_WORDS = {
+    "the", "and", "of", "for", "with", "from", "part", "edition", "cut", "extended", "imax", "directors",
+    "director", "unrated", "special", "remastered", "collection", "trilogy", "quadrilogy", "anthology", "saga",
+    "complete", "movie", "film", "uhd", "hdr", "hdr10", "dv", "dovi", "dolby", "vision", "remux", "bdremux",
+    "bluray", "web", "dl", "hevc", "x265", "x264", "2160p", "1080p", "1080i", "720p", "4k", "by", "rus", "eng",
+    "трилогия", "квадрология", "дилогия", "пенталогия", "антология", "коллекция", "сага", "часть", "фильм",
+    "версия", "расширенная", "режиссерская", "издание", "сезон", "из", "по", "на", "и", "в", "с", "3d",
+}
+LIB_PACK_RE = re.compile(
+    r"трилог|квадролог|коллекц|антолог|дилог|пенталог|сага|trilogy|quadrilogy|collection|anthology|saga|"
+    r"\b(?:19|20)\d{2}\s*[-–]\s*(?:19|20)\d{2}\b",
+    re.I,
+)
+
+
+def _sig_words(s):
+    s = (s or "").lower().replace("ё", "е").replace("&", " and ")
+    return {w for w in re.findall(r"[0-9a-zа-я]{2,}", s) if w not in LIB_STOP_WORDS and not w.isdigit()}
+
+
+def _rel_title_parts(rel_row):
+    out = []
+    for k in ("name", "orig"):
+        v = (rel_row.get(k) if isinstance(rel_row, dict) else rel_row[k]) or ""
+        if v:
+            out.append(v)
+    raw = (rel_row.get("title") if isinstance(rel_row, dict) else rel_row["title"]) or ""
+    head = re.split(r"[\(\[]", raw, 1)[0]
+    for part in head.split("/"):
+        p = part.strip()
+        if p and not re.fullmatch(r"\d{4}", p):
+            out.append(p)
+    return out
+
+
+def _title_matches_release(path, meta, rel_row):
+    """Проверяет, что файл на диске действительно относится к раздаче (защита от ложного совпадения по размеру)."""
+    rt_tmdb = rel_row.get("tmdb_id") if isinstance(rel_row, dict) else rel_row["tmdb_id"]
+    rt_kind = rel_row.get("tmdb_kind") if isinstance(rel_row, dict) else rel_row["tmdb_kind"]
+    if meta.get("tmdb") and rt_tmdb and rt_kind == "movie":
+        return int(meta["tmdb"]) == int(rt_tmdb)
+    raw_title = (rel_row.get("title") if isinstance(rel_row, dict) else rel_row["title"]) or ""
+    is_pack = bool(LIB_PACK_RE.search(raw_title))
+    fy = meta.get("year") or 0
+    ry = (rel_row.get("year") if isinstance(rel_row, dict) else rel_row["year"]) or 0
+    if not ry:
+        ym = re.search(r"[\(\[/\s]((?:19|20)\d{2})[\)\]/\s]", " " + raw_title + " ")
+        ry = int(ym.group(1)) if ym else 0
+    if not is_pack and 1900 <= fy <= 2100 and 1900 <= ry <= 2100 and abs(int(fy) - int(ry)) > 1:
+        return False
+    fcands = [c for c in (meta.get("title") or "", meta.get("orig") or "", _guess_meta_from_name(path)["title"]) if c]
+    rcands = _rel_title_parts(rel_row)
+    fnorms = {norm_title(c) for c in fcands if len(norm_title(c)) >= 2}
+    rnorms = {norm_title(c) for c in rcands if len(norm_title(c)) >= 2}
+    if not fnorms or not rnorms:
+        return False
+    if fnorms & rnorms:
+        return True
+    for fn in fnorms:
+        for rn in rnorms:
+            short_, long_ = (fn, rn) if len(fn) <= len(rn) else (rn, fn)
+            if len(short_) >= 5 and short_ in long_:
+                if not is_pack:
+                    fp = _extract_part_num(path)
+                    rp = _extract_part_num(rcands[0]) if rcands else None
+                    if fp and rp and fp != rp:
+                        continue
+                return True
+    fwords = {norm_title(w) for c in fcands for w in _sig_words(c)} - {""}
+    rwords = {norm_title(w) for c in rcands for w in _sig_words(c)} - {""}
+    common = fwords & rwords
+    if common and (len(common) >= 2 or len(common) / max(1, min(len(fwords), len(rwords))) >= 0.5):
+        return True
+    return False
+
+
+def lib_clean_mismatch_v1():
+    """Разовая чистка state['library']: сбрасывает записи tsrc='раздача', где размер совпал с чужим фильмом."""
+    if state_get("lib_clean_mismatch_v1"):
+        return
+    fixed = 0
+    with LIB_LOCK:
+        lib = json.loads(state_get("library", "[]"))
+        for x in lib:
+            if x.get("tsrc") != "раздача" or not x.get("trel"):
+                continue
+            path = x.get("path") or ""
+            meta = _guess_meta_from_name(path)
+            rel_r = {"title": x["trel"], "name": "", "orig": "", "year": 0, "tmdb_id": None, "tmdb_kind": "movie"}
+            if not _title_matches_release(path, meta, rel_r):
+                x["title"] = meta["title"]
+                x["orig"] = ""
+                x["year"] = meta["year"] or None
+                x["tmdb"] = None
+                x["trel"] = ""
+                x["tsrc"] = "диск"
+                x["v"] = meta["v"]
+                x["a"] = meta["a"]
+                x["label"] = meta["label"]
+                x.pop("ff", None)
+                fixed += 1
+        if fixed:
+            state_set("library", json.dumps(lib, ensure_ascii=False))
+            COL_BEST["ts"] = 0
+            with FV_LOCK:
+                FV_CACHE.clear()
+        state_set("lib_clean_mismatch_v1", "1")
+    if fixed:
+        log("чистка коллекции (v1): сброшено %d ложных совпадений по размеру" % fixed)
 
 
 def _parse_nfo(xml_text):
@@ -3899,6 +4059,18 @@ def library_sync(force=False):
                     if path in disk_map[loc]:
                         if not x.get("gb"):
                             x["gb"] = round(disk_map[loc][path] / 2**30, 1)
+                        # если ранее не было tmdb (например, после чистки или переименования сборника) — подтянем свежий .nfo
+                        if not x.get("tmdb"):
+                            try:
+                                sc = smb(LOCS[loc][0])
+                                nfo_rel = os.path.splitext(path)[0] + ".nfo"
+                                with sc.open_file(unc(loc, nfo_rel), "rb") as fr:
+                                    nm = _parse_nfo(fr.read(16384).decode("utf-8", "ignore"))
+                                if nm.get("tmdb"):
+                                    x.update(nm)
+                                    added += 1   # сохраняем обновлённую медиатеку
+                            except OSError:
+                                pass
                         new_lib.append(x)
                         seen_keys.add((loc, path))
                         kept += 1
@@ -3935,9 +4107,9 @@ def library_sync(force=False):
                             meta.update(_parse_nfo(fr.read(16384).decode("utf-8", "ignore")))
                     except OSError:
                         pass
-                    # точное совпадение по размеру с раздачей в БД (только для полнометражных файлов >= 5 ГБ)
+                    # точное совпадение по размеру с раздачей в БД (только для полнометражных >= 5 ГБ и совпавшего названия!)
                     tol = max(0.15 * 2**30, sz * 0.003)
-                    matches = [r for r in all_rels if abs((r["size"] or 0) - sz) <= tol] if sz >= 5 * 2**30 else []
+                    matches = [r for r in all_rels if abs((r["size"] or 0) - sz) <= tol and _title_matches_release(path, meta, r)] if sz >= 5 * 2**30 else []
                     entry = {
                         "tmdb": meta.get("tmdb"), "title": meta.get("title") or path, "orig": meta.get("orig") or "",
                         "year": meta.get("year") or None, "v": meta["v"], "a": meta["a"], "label": meta["label"],
@@ -4273,9 +4445,31 @@ def col_card(cid):
     return d
 
 
+def _pair_badge(role, new_a, new_v, old_a, old_v):
+    """Прямая понятная плашка сравнения двух копий одного фильма (new vs old) без путаницы с трекером."""
+    new_a, new_v, old_a, old_v = new_a or 0, new_v or 0, old_a or 0, old_v or 0
+    if role == "new":
+        if new_a > old_a:
+            suf = " · видео проще (HDR vs DV)" if (old_v == 33 and new_v == 32) else (" · видео проще" if new_v < old_v else "")
+            return "Новая копия: лучше по звуку" + suf, "ok"
+        if new_a == old_a:
+            if new_v > old_v:
+                return "Новая копия: звук такой же · лучше видео", "vid"
+            if new_v < old_v:
+                return "Новая копия: звук такой же · видео проще", "vid"
+            return "Новая копия: звук и видео такие же", "vid"
+        return "Новая копия: хуже по звуку, чем старая!", "mix"
+    if new_a > old_a:
+        return "Старая копия: хуже по звуку, чем новая", "vid"
+    if new_a < old_a:
+        return "Старая копия: лучше по звуку, чем новая", "ok"
+    return "Старая копия", "vid"
+
+
 def collection_view():
     lib = json.loads(state_get("library", "[]"))
     dates = json.loads(state_get("lib_dates", "{}"))
+    raw_by_id = {col_key(x): x for x in lib}
     tm = {x.get("tmdb") for x in lib if x.get("tmdb")}
     posters = {int(k): "/poster/w342" + v for k, v in json.loads(state_get("lib_posters", "{}")).items() if v}
     if tm:
@@ -4308,6 +4502,23 @@ def collection_view():
         x.update({k: v for k, v in be.items() if k not in ("keys", "real_label")})
         if be.get("real_label"):
             x["label"] = be["real_label"]
+    # Для активных пар показываем прямое сравнение «новая vs старая» вместо сравнения каждой с трекером
+    by_pair = {}
+    for x in items:
+        if x.get("pair"):
+            by_pair.setdefault(x["pair"], {})[x.get("pair_role")] = x
+    for pr in by_pair.values():
+        nw, od = pr.get("new"), pr.get("old")
+        if not (nw and od):
+            continue
+        na = nw.get("ha") if nw.get("ha") is not None else (raw_by_id.get(nw["id"], {}).get("a") or 0)
+        nv = nw.get("hv") if nw.get("hv") is not None else (raw_by_id.get(nw["id"], {}).get("v") or 0)
+        oa = od.get("ha") if od.get("ha") is not None else (raw_by_id.get(od["id"], {}).get("a") or 0)
+        ov = od.get("hv") if od.get("hv") is not None else (raw_by_id.get(od["id"], {}).get("v") or 0)
+        nw["vs"], nw["vcls"] = _pair_badge("new", na, nv, oa, ov)
+        od["vs"], od["vcls"] = _pair_badge("old", na, nv, oa, ov)
+        nw["after"] = od["after"] = None
+        nw["fresh"] = od["fresh"] = 999
     now = time.time()
     kept_tmdb, kept_ny = {}, {}
     for lx in lib:
@@ -6551,7 +6762,7 @@ function colListHTML(d){
   const base=COLF==='dup'?dups:COLF==='up'?ups:d.items;
   const list=q?base.filter(x=>(x.title+' '+(x.orig||'')).toLowerCase().includes(q)):base;
   return list.length?list.map(x=>{const isPC=/Компьютер/.test(x.where||'');const ltag=isPC?'ПК':'SSD';
-    return `${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="" onerror="colImgErr(this)">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' <span class="tn">('+x.year+')</span>':''}<div class="sub"><span class="loc${isPC?' pc':''}">${ltag}</span>${esc(x.label)}</div><div class="sub tn">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · '+x.dl:''}</div>${x.pair?`<div class="pwtxt">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.bkey?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${x.fresh<=30&&x.vcls!=='ok'&&x.vcls!=='vid'?' · '+(x.fresh?x.fresh+' дн.':'сегодня'):''}${x.after?' · после загрузки':''} ›</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`}).join(''):'<div class="empty">Ничего не нашлось.</div>'}
+    return `${x.pair&&x.pair_role==='new'?`<div class="pchoice"><b>Две копии «${esc(x.title)}» — какую оставить?</b>${x.pair_days>=14?' <span class="wait">· ждёт решения</span>':''}<div class="sub">Новая скачана рядом: ${esc(x.pair_why)}. Ненужная уйдёт в «Корзину» на 30 дней.</div><div class="pb"><button class="btn" data-cpair="${esc(x.pair)}" data-keep="new">Оставить новую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="old">Оставить старую</button><button class="btn" data-cpair="${esc(x.pair)}" data-keep="both">Оставить обе</button></div></div>`:''}<div class="crow${x.pair?' cpair':''}"${x.bkey?` data-cid="${esc(x.id)}" data-ctitle="${esc(x.title)}"`:''}>${x.poster?`<img src="${x.poster}" loading="lazy" alt="" onerror="colImgErr(this)">`:'<div class="np"></div>'}<div class="ct"><b>${esc(x.title)}</b>${x.year?' <span class="tn">('+x.year+')</span>':''}<div class="sub"><span class="loc${isPC?' pc':''}">${ltag}</span>${esc(x.label)}</div><div class="sub tn">${x.gb} ГБ · ${esc(x.where)}${x.dl?' · '+x.dl:''}</div>${x.pair&&!x.vs?`<div class="pwtxt">${x.pair_role==='new'?'Новая копия':'Старая копия'}</div>`:''}${x.vs?`<div class="cbadge ${x.vcls}">${esc(x.vs)}${!x.pair&&x.fresh<=30&&x.vcls!=='ok'&&x.vcls!=='vid'?' · '+(x.fresh?x.fresh+' дн.':'сегодня'):''}${x.after?' · после загрузки':''}${x.bkey?' ›':''}</div>`:''}</div><button class="btn del" data-cdel="${esc(x.id)}" data-ct="${esc(x.title+(x.year?' ('+x.year+')':''))}" data-cg="${x.gb}" data-cw="${esc(x.where)}">Удалить</button></div>`}).join(''):'<div class="empty">Ничего не нашлось.</div>'}
 function colItems(d){
   const cnt={};for(const x of d.items){const k=dupKey(x);cnt[k]=(cnt[k]||0)+1}
   const dupFilms=Object.values(cnt).filter(v=>v>1).length;
@@ -6877,6 +7088,7 @@ def main():
     load_concert_keys()
     recalc_rusatmos_ranks()
     serial_clean_v1()
+    lib_clean_mismatch_v1()
     log("Витрина: JacRed %s, Transmission %s, TMDB %s" % (
         OPT["jacred_url"], OPT["transmission_url"], "ключ есть" if OPT["tmdb_api_key"] else "БЕЗ КЛЮЧА"))
     threading.Thread(target=worker, daemon=True).start()

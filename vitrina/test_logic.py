@@ -398,6 +398,95 @@ def run_all():
           and app.H._tr_is_static("POST", "/transmission/rpc") is False
           and app.H._tr_is_static("POST", "/transmission/web/") is False)
 
+    # 23. Защита от ложных совпадений по размеру в library_sync + чистка + пары + сборники без tmdb_id
+    bad_sz_pairs = [
+        ("Матрица 1-4 UHD DV by 542/Матрица 1.UHD.DV.BluRay.Remux.by 542.mkv",
+         {"title": "Заклятие 3: По воле дьявола / The Conjuring: The Devil Made Me Do It / 2021", "name": "Заклятие 3: По воле дьявола", "orig": "The Conjuring: The Devil Made Me Do It", "year": 2021, "tmdb_id": 423108, "tmdb_kind": "movie"}),
+        ("Матрица 1-4 UHD DV by 542/Матрица 2.UHD.DV.BluRay.Remux.by 542.mkv",
+         {"title": "Гемини / Gemini Man / 2019", "name": "Гемини", "orig": "Gemini Man", "year": 2019, "tmdb_id": 453405, "tmdb_kind": "movie"}),
+        ("Матрица 1-4 UHD DV by 542/Матрица 3.UHD.DV.BluRay.Remux.by 542.mkv",
+         {"title": "Дикий робот / The Wild Robot / 2024", "name": "Дикий робот", "orig": "The Wild Robot", "year": 2024, "tmdb_id": 1184918, "tmdb_kind": "movie"}),
+        ("Матрица 1-4 UHD DV by 542/Матрица 4.UHD.DV.BluRay.Remux.by 542.mkv",
+         {"title": "Человек-паук (Паутина вселенных) / Spider-Man: Across the Spider-Verse / 2023", "name": "Человек-паук: Паутина вселенных", "orig": "Spider-Man: Across the Spider-Verse", "year": 2023, "tmdb_id": 569094, "tmdb_kind": "movie"}),
+        ("Гравитация 3D (Dolby Atmos).iso",
+         {"title": "Книга джунглей / The Jungle Book (2016) UHD WEB-DL 2160p", "name": "Книга джунглей", "orig": "The Jungle Book", "year": 2016, "tmdb_id": 278927, "tmdb_kind": "movie"}),
+        ("Люди Икс - Дни минувшего будущего (2014) 4K HDR Remux.mkv",
+         {"title": "Стартрек: Бесконечность / Star Trek Beyond / 2016", "name": "Стартрек: Бесконечность", "orig": "Star Trek Beyond", "year": 2016, "tmdb_id": 188927, "tmdb_kind": "movie"}),
+        ("Три тысячи лет желаний (2022) 4K DV Remux.mkv",
+         {"title": "Джентльмены / The Gentlemen / 2019", "name": "Джентльмены", "orig": "The Gentlemen", "year": 2019, "tmdb_id": 522627, "tmdb_kind": "movie"}),
+        ("Я, робот (2004) 1080p Remux.mkv",
+         {"title": "Главный герой / Free Guy / 2021", "name": "Главный герой", "orig": "Free Guy", "year": 2021, "tmdb_id": 550988, "tmdb_kind": "movie"}),
+    ]
+    for pth, rel_r in bad_sz_pairs:
+        meta = app._guess_meta_from_name(pth)
+        check(f"23a. _title_matches_release rejects {pth.split('/')[-1][:24]!r}",
+              app._title_matches_release(pth, meta, rel_r) is False)
+
+    good_sz_pairs = [
+        ("Матрица 1-4 UHD DV by 542/Матрица 1.UHD.DV.BluRay.Remux.by 542.mkv",
+         {"title": "Матрица / The Matrix / 1999", "name": "Матрица", "orig": "The Matrix", "year": 1999, "tmdb_id": 603, "tmdb_kind": "movie"}),
+        ("Изгой-один - Звёздные войны. Истории (2016) 4K HDR Remux.mkv",
+         {"title": "Изгой-один: Звездные войны. Истории / Rogue One: A Star Wars Story / 2016", "name": "Изгой-один: Звёздные войны. Истории", "orig": "Rogue One: A Star Wars Story", "year": 2016, "tmdb_id": 330459, "tmdb_kind": "movie"}),
+        ("Пираты Карибского моря - Сундук мертвеца (2006) 4K HDR Remux.mkv",
+         {"title": "Пираты Карибского моря: Сундук мертвеца / Pirates of the Caribbean: Dead Man's Chest / 2006", "name": "Пираты Карибского моря: Сундук мертвеца", "orig": "Pirates of the Caribbean: Dead Man's Chest", "year": 2006, "tmdb_id": 58, "tmdb_kind": "movie"}),
+        ("Железный человек (2008) 4K DV Remux/Железный Человек 2.UHD.DV.BluRay.Remux.by 542.mkv",
+         {"title": "Железный человек (Трилогия) / Iron Man: Trilogy / 2008-2013", "name": "Железный человек", "orig": "Iron Man", "year": 2008, "tmdb_id": 1726, "tmdb_kind": "movie"}),
+        ("James Bond/007 - Спектр (2015) 4K DV Remux.mkv",
+         {"title": "Джеймс Бонд 007: СПЕКТР / James Bond 007: Spectre / 2015", "name": "007: Спектр", "orig": "Spectre", "year": 2015, "tmdb_id": 206647, "tmdb_kind": "movie"}),
+        ("Дюна - Часть вторая (2024) 4K DV Remux.mkv",
+         {"title": "Дюна: Часть вторая / Dune: Part Two / 2024", "name": "Дюна: Часть вторая", "orig": "Dune: Part Two", "year": 2024, "tmdb_id": 693134, "tmdb_kind": "movie"}),
+        ("StarWars.Saga/Звёздные войны - Эпизод 3 - Месть ситхов (2005).mkv",
+         {"title": "Звездные войны: Эпизод 3 - Месть Ситхов / Star Wars Episode III - Revenge of the Sith / 2005", "name": "Звёздные войны: Эпизод 3 - Месть ситхов", "orig": "Star Wars: Episode III - Revenge of the Sith", "year": 2005, "tmdb_id": 1895, "tmdb_kind": "movie"}),
+    ]
+    for pth, rel_r in good_sz_pairs:
+        meta = app._guess_meta_from_name(pth)
+        check(f"23b. _title_matches_release accepts {pth.split('/')[-1][:24]!r}",
+              app._title_matches_release(pth, meta, rel_r) is True)
+
+    # 23c. lib_clean_mismatch_v1 сбрасывает битые записи и не трогает валидные
+    test_lib = [
+        {"loc": "router:download", "path": "Матрица 1-4 UHD DV by 542/Матрица 1.UHD.DV.BluRay.Remux.by 542.mkv",
+         "title": "Матрица 1", "year": 2021, "tmdb": 423108, "tsrc": "раздача",
+         "trel": "Заклятие 3: По воле дьявола / The Conjuring: The Devil Made Me Do It / 2021",
+         "v": 33, "a": 4, "label": "4K DV Remux, RUS дубляж AI TrueHD Atmos", "ff": [{"codec_type": "audio"}]},
+        {"loc": "pc:Films1", "path": "Изгой-один - Звёздные войны. Истории (2016) 4K HDR Remux.mkv",
+         "title": "Изгой-один: Звёздные войны. Истории", "year": 2016, "tmdb": 330459, "tsrc": "раздача",
+         "trel": "Изгой-один: Звездные войны. Истории / Rogue One: A Star Wars Story / 2016",
+         "v": 32, "a": 4, "label": "4K HDR Remux, RUS дубляж TrueHD Atmos (RusAtmos)"},
+    ]
+    app.state_set("library", json.dumps(test_lib, ensure_ascii=False))
+    app.state_set("lib_clean_mismatch_v1", "")
+    app.lib_clean_mismatch_v1()
+    cleaned_lib = json.loads(app.state_get("library", "[]"))
+    c_mx = cleaned_lib[0]
+    c_r1 = cleaned_lib[1]
+    check("23c. lib_clean_mismatch_v1 clears Conjuring 3 from Matrix 1",
+          c_mx.get("tmdb") is None and not c_mx.get("trel") and "ff" not in c_mx and c_mx.get("year") is None,
+          f"got {c_mx}")
+    check("23d. lib_clean_mismatch_v1 keeps valid Rogue One",
+          c_r1.get("tmdb") == 330459 and c_r1.get("tsrc") == "раздача", f"got {c_r1}")
+
+    # 23e. Прямое сравнение в pair (Изгой-один / Сундук мертвеца)
+    vs_new, cls_new = app._pair_badge("new", 4, 32, 2, 33)
+    vs_old, cls_old = app._pair_badge("old", 4, 32, 2, 33)
+    check("23e. pair badge clear on new Atmos vs old DV DD 5.1",
+          cls_new == "ok" and "лучше по звуку" in vs_new.lower() and "hdr vs dv" in vs_new.lower()
+          and cls_old == "vid" and "хуже по звуку" in vs_old.lower() and "лучше по звуку" not in vs_old.lower(),
+          f"new=({vs_new!r}, {cls_new}) old=({vs_old!r}, {cls_old})")
+    vs_new_w, cls_new_w = app._pair_badge("new", 2, 33, 4, 32)
+    vs_old_w, cls_old_w = app._pair_badge("old", 2, 33, 4, 32)
+    check("23f. pair badge warns if new copy has worse audio than old",
+          cls_new_w == "mix" and "хуже по звуку" in vs_new_w.lower() and cls_old_w == "ok",
+          f"new=({vs_new_w!r}, {cls_new_w}) old=({vs_old_w!r}, {cls_old_w})")
+
+    # 23g. _pack_base_query чистит имя сборника для поиска коллекции в TMDB
+    check("23g. _pack_base_query('Матрица. Квадрология') == 'Матрица'",
+          app._pack_base_query("Матрица. Квадрология") == "Матрица",
+          f"got {app._pack_base_query('Матрица. Квадрология')!r}")
+    check("23h. _pack_base_query('Матрица 1-4 UHD DV by 542') == 'Матрица'",
+          app._pack_base_query("Матрица 1-4 UHD DV by 542") == "Матрица",
+          f"got {app._pack_base_query('Матрица 1-4 UHD DV by 542')!r}")
+
     if failed:
         print(f"\nFAILED {len(failed)} check(s).")
         sys.exit(1)
@@ -527,6 +616,31 @@ def run_live(base_url="http://192.168.1.117:8099"):
             if cur_at and not new_at:
                 col_bad.append(f"{x.get('title')!r}: have={x.get('label')!r} vs={x.get('vs')!r}")
     check("L6. collection vcls=up never downgrades Atmos/DTS:X", col_bad)
+
+    # L6b. В парах старая копия с меньшим рангом звука никогда не помечается «Лучше по звуку»
+    pair_bad = []
+    by_pair = {}
+    for x in col_data.get("items") or []:
+        if x.get("pair"):
+            by_pair.setdefault(x["pair"], {})[x.get("pair_role")] = x
+    for pid, pr in by_pair.items():
+        nw, od = pr.get("new"), pr.get("old")
+        if nw and od and (nw.get("ha") or 0) > (od.get("ha") or 0):
+            if od.get("vcls") in ("up", "mix") or "лучше по звуку" in (od.get("vs") or "").lower():
+                pair_bad.append(f"{od.get('title')!r} old: vs={od.get('vs')!r} vcls={od.get('vcls')!r}")
+            if "у вас звук лучше" in (nw.get("vs") or "").lower():
+                pair_bad.append(f"{nw.get('title')!r} new: vs={nw.get('vs')!r}")
+    check("L6b. collection pair badges clearly label new vs old audio", pair_bad)
+
+    # L6c. Матрица 1-4 не должны ссылаться на чужие фильмы (Заклятие 3, Гемини, Дикий робот, Человек-паук)
+    mx_bad = []
+    for x in col_data.get("items") or []:
+        cid = x.get("id") or ""
+        if "Матрица 1-4" in cid or re.match(r"Матрица [1-4]\b", x.get("title") or ""):
+            bk = (x.get("bkey") or "").lower()
+            if any(w in bk for w in ("заклятие", "гемини", "дикийробот", "человекпаук", "conjuring", "gemini", "wildrobot", "spiderman")):
+                mx_bad.append(f"{x.get('title')!r} ({x.get('year')}) -> {bk}")
+    check("L6c. Matrix 1-4 have no bogus size-matched TMDB/bkey", mx_bad)
 
     # 7. Загрузки: нет done=True при got_gb==0 и size_gb>0
     dl_bad = []
